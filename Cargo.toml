@@ -1,0 +1,17 @@
+[workspace]
+resolver = "2"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+# Versions below are the exact set resolved by the parent-authorized fetch
+# against the crates.io index on 2026-12-01 (see Cargo.lock):rusqlite 0.36.0,
+# thiserror 2.0.21, tempfile 3.27.0 — pinned so the offline-validated engine
+# build stays reproducible.
+[workspace.dependencies]
+rusqlite = { version = "=0.36.0", features = ["bundled"] }
+tempfile = "=3.27.0"
+thiserror = "=2.0.21"
