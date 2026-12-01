@@ -6,8 +6,15 @@
 //! each file into declarations (`mq_code_symbols`) plus deferred import refs
 //! (`mq_unresolved_refs`), the per-file write path with content-hash churn
 //! detection, and the `fileDrift` reconcile. Nothing here resolves an import
-//! or draws an edge — resolution is deferred (D13) and language packs beyond
-//! TS/JS/TSX are T6.
+//! or draws an edge — resolution is deferred (D13).
+//!
+//! Task T6 (F3b/c) adds the remaining D14 language packs beside the anchor:
+//! [`langs`] holds the shared extraction state ([`Pack`], canonical body,
+//! comments/docstrings, qualified names) plus one extractor per pack — Rust,
+//! Go, Python (Cargo feature `pack-b`) and C/C++, Java, C#, Ruby, PHP
+//! (`pack-c`). The anchor's TS/TSX/JS walker stays in this module and is never
+//! feature-gated. Each pack's conventions (kinds, separators, visibility) are
+//! documented in its own module.
 //!
 //! Contracts
 //! - **Filesystem-first change detection** (D13): [`scan_changed_files`] walks
@@ -47,7 +54,8 @@
 //!
 //! Grammar packs (D14) are selected lazily by [`Lang`]: a parser is only
 //! instantiated when a file of that language is parsed, so adding a pack never
-//! loads another grammar's tables.
+//! loads another grammar's tables. A pack whose Cargo feature is off is not
+//! recognized at all — see the [`langs`] docs for the lean-build command.
 //!
 //! Symbol scope: declarations are extracted from the module, namespace, type
 //! and class containers. Function bodies are leaves — locals and parameters are
@@ -66,6 +74,10 @@ use std::path::{Component, Path};
 use rusqlite::{Connection, OptionalExtension, params};
 use tree_sitter::{Node, Parser, Tree};
 
+mod langs;
+
+pub use crate::codegraph::langs::Lang;
+use crate::codegraph::langs::{ANONYMOUS, Pack, body_of, collect_comments, unquote};
 use crate::scope::sha256;
 use crate::scope::ScopeId;
 use crate::store::scope_bindings::ensure_scope;
@@ -93,10 +105,6 @@ pub const MAX_UNRESOLVED_PER_FILE: usize = 2000;
 
 /// D13 result cap: files one [`persist_batch`] sync may index.
 pub const MAX_FILES_PER_SYNC: usize = 10000;
-
-/// Name given to a declaration that carries no identifier of its own (e.g.
-/// `export default function () {}`); its qualified name anchors on the file.
-const ANONYMOUS: &str = "<anonymous>";
 
 /// Deterministic code-graph failure (no guessing, fail closed).
 #[derive(Debug, thiserror::Error)]
@@ -129,63 +137,26 @@ pub enum CodeGraphError {
     TooManyFiles { count: usize, cap: usize },
 }
 
-/// Language of one source file — the grammar pack selector (D14).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Lang {
-    /// TypeScript (`.ts`).
-    Ts,
-    /// TSX (`.tsx`). `.jsx` maps here too: JSX syntax needs the JSX-capable
-    /// grammar, and the TSX dialect is a superset of JS-with-JSX.
-    Tsx,
-    /// JavaScript (`.js`, `.mjs`, `.cjs`).
-    Js,
-}
+// `Lang` is re-exported from the shared pack layer (`langs`), which owns the
+// anchor grammars together with every T6 pack and their feature gates.
 
-impl Lang {
-    /// Grammar pack for a path, or `None` when the extension is outside the
-    /// anchor pack's allow-list (the file is then not indexed at all).
-    pub fn from_path(path: &Path) -> Option<Lang> {
-        match path.extension()?.to_str()? {
-            "ts" => Some(Lang::Ts),
-            "tsx" | "jsx" => Some(Lang::Tsx),
-            "js" | "mjs" | "cjs" => Some(Lang::Js),
-            _ => None,
-        }
-    }
-
-    /// Database literal of the language (see the `mq_files.language` contract).
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Lang::Ts => "ts",
-            Lang::Tsx => "tsx",
-            Lang::Js => "js",
-        }
-    }
-
-    /// Lazily loaded grammar for this pack (D14: only the requested language's
-    /// tables are handed to the parser).
-    fn language(self) -> tree_sitter::Language {
-        match self {
-            Lang::Ts => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
-            Lang::Tsx => tree_sitter_typescript::LANGUAGE_TSX.into(),
-            Lang::Js => tree_sitter_javascript::LANGUAGE.into(),
-        }
-    }
-}
-
-/// Frozen v1 symbol-kind vocabulary the anchor pack produces (migration 005
-/// CHECK list; the full cross-language list grows with the T6 packs).
+/// Frozen v1 symbol-kind vocabulary the packs produce (migration 005 CHECK
+/// list). `struct`, `trait` and `module` join the anchor's kinds for the T6
+/// packs; the DDL already carries them, so no migration is needed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SymbolKind {
     Function,
     Method,
     Class,
+    Struct,
     Interface,
+    Trait,
     Enum,
     TypeAlias,
     Variable,
     Constant,
     Namespace,
+    Module,
     Field,
     Property,
     Component,
@@ -198,12 +169,15 @@ impl SymbolKind {
             SymbolKind::Function => "function",
             SymbolKind::Method => "method",
             SymbolKind::Class => "class",
+            SymbolKind::Struct => "struct",
             SymbolKind::Interface => "interface",
+            SymbolKind::Trait => "trait",
             SymbolKind::Enum => "enum",
             SymbolKind::TypeAlias => "type_alias",
             SymbolKind::Variable => "variable",
             SymbolKind::Constant => "constant",
             SymbolKind::Namespace => "namespace",
+            SymbolKind::Module => "module",
             SymbolKind::Field => "field",
             SymbolKind::Property => "property",
             SymbolKind::Component => "component",
@@ -448,8 +422,15 @@ pub fn parse_file(path: &Path, rel_path: &str, lang: Lang) -> Result<ParsedFile,
         .map_err(|err| CodeGraphError::Parser(format!("{}: {err}", path.display())))?;
 
     let mut parser = Parser::new();
+    let language = lang.language().ok_or_else(|| {
+        CodeGraphError::Parser(format!(
+            "{}: language pack {} is not enabled at build time",
+            path.display(),
+            lang.as_str()
+        ))
+    })?;
     parser
-        .set_language(&lang.language())
+        .set_language(&language)
         .map_err(|err| CodeGraphError::Parser(err.to_string()))?;
     let tree = parser
         .parse(&source, None)
@@ -458,71 +439,37 @@ pub fn parse_file(path: &Path, rel_path: &str, lang: Lang) -> Result<ParsedFile,
     Ok(extract(&source, &tree, rel_path, lang))
 }
 
-/// Extract symbols + deferred imports from one parsed tree.
+/// Extract symbols + deferred imports from one parsed tree: the anchor pack's
+/// own walker for TS/TSX/JS, the shared pack layer for every T6 language.
 fn extract(source: &str, tree: &Tree, rel_path: &str, lang: Lang) -> ParsedFile {
+    if !matches!(lang, Lang::Ts | Lang::Tsx | Lang::Js) {
+        return langs::extract(source, tree, rel_path, lang);
+    }
+
     let mut comments = Vec::new();
     let mut errors_count = 0i64;
     collect_comments(tree.root_node(), &mut comments, &mut errors_count);
     comments.sort_unstable();
 
     let mut walker = Walker {
-        source,
-        rel_path,
+        pack: Pack::new(source, rel_path, comments),
         lang,
-        comments,
-        symbols: Vec::new(),
-        imports: Vec::new(),
     };
     let mut containers = Vec::new();
     walker.walk(tree.root_node(), &mut containers, false);
-    ParsedFile {
-        symbols: walker.symbols,
-        imports: walker.imports,
-        errors_count,
-    }
+    walker.pack.finish(errors_count)
 }
 
-/// One comment range with its line positions (docstring lookup) — tree order,
-/// so the vector is sorted by start byte.
-type CommentSpan = (usize, usize, usize, usize);
-
-/// Collect every comment span and count ERROR/MISSING nodes in one pass.
-fn collect_comments(node: Node<'_>, comments: &mut Vec<CommentSpan>, errors: &mut i64) {
-    if node.is_error() || node.is_missing() {
-        *errors += 1;
-    }
-    if node.kind() == "comment" {
-        comments.push((
-            node.start_byte(),
-            node.end_byte(),
-            node.start_position().row,
-            node.end_position().row,
-        ));
-    }
-    let mut cursor = node.walk();
-    if cursor.goto_first_child() {
-        loop {
-            collect_comments(cursor.node(), comments, errors);
-            if !cursor.goto_next_sibling() {
-                break;
-            }
-        }
-    }
-}
-
-/// Declaration walker: container tracking + export propagation.
+/// Anchor-pack declaration walker: container tracking + export propagation
+/// over the shared [`Pack`] extraction state.
 struct Walker<'a> {
-    source: &'a str,
-    rel_path: &'a str,
+    pack: Pack<'a>,
     lang: Lang,
-    comments: Vec<CommentSpan>,
-    symbols: Vec<ParsedSymbol>,
-    imports: Vec<ParsedImport>,
 }
 
 impl Walker<'_> {
     fn text(&self, node: Node<'_>) -> &str {
-        &self.source[node.byte_range()]
+        self.pack.text(node)
     }
 
     fn walk(&mut self, node: Node<'_>, containers: &mut Vec<String>, exported: bool) {
@@ -619,13 +566,8 @@ impl Walker<'_> {
         if specifier.is_empty() {
             return;
         }
-        self.imports.push(ParsedImport {
-            ref_kind: "import",
-            ref_name: specifier,
-            ref_qualifier: first_binding(node, self.source),
-            from_line: source.start_position().row as i64 + 1,
-            from_col: source.start_position().column as i64,
-        });
+        let qualifier = first_binding(node, self.pack.source());
+        self.pack.push_import(specifier, qualifier, source);
     }
 
     /// `const|let|var` statement: one symbol per declarator. A function or class
@@ -723,76 +665,10 @@ impl Walker<'_> {
         exported: bool,
         body: Option<Node<'_>>,
     ) {
-        let qualified_name = if name == ANONYMOUS {
-            format!("{}::{name}", self.rel_path)
-        } else if containers.is_empty() {
-            name.clone()
-        } else {
-            format!("{}.{name}", containers.join("."))
-        };
-        let body_node = body.unwrap_or(node);
-        let body_hash = sha256::hex(
-            canonical_body(
-                self.source,
-                body_node.start_byte(),
-                body_node.end_byte(),
-                &self.comments,
-            )
-            .as_bytes(),
-        );
-        let start = node.start_position();
-        let end = node.end_position();
-        self.symbols.push(ParsedSymbol {
-            kind,
-            name: name.clone(),
-            qualified_name,
-            body_hash,
-            start_line: start.row as i64 + 1,
-            end_line: end.row as i64 + 1,
-            start_col: start.column as i64,
-            end_col: end.column as i64,
-            docstring: self.docstring_for(start.row),
-            signature: self.signature_for(node, body),
-            visibility: self.visibility_for(node, &name),
-            is_exported: exported,
-        });
-    }
-
-    /// Text from the declaration start to its body (whitespace collapsed): the
-    /// call-shaped part a reader scans, never the body itself.
-    fn signature_for(&self, node: Node<'_>, body: Option<Node<'_>>) -> Option<String> {
-        let start = node.start_byte();
-        let end = match body {
-            Some(body) => body.start_byte(),
-            None => {
-                let text = self.text(node);
-                start + text.find('\n').unwrap_or(text.len())
-            }
-        };
-        let signature = self.source[start..end.max(start)]
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ");
-        (!signature.is_empty()).then_some(signature)
-    }
-
-    /// The comment block that ends on the line directly above the declaration
-    /// (a trailing comment on that line is not a docstring).
-    fn docstring_for(&self, row: usize) -> Option<String> {
-        let (start, end, _, _) = *self.comments.iter().rev().find(|(start, _, _, end_row)| {
-            *end_row + 1 == row && self.leading_on_line(*start)
-        })?;
-        let text = clean_comment(&self.source[start..end]);
-        (!text.is_empty()).then_some(text)
-    }
-
-    /// Is `byte` the first non-whitespace byte of its line?
-    fn leading_on_line(&self, byte: usize) -> bool {
-        let line_start = self.source[..byte]
-            .rfind('\n')
-            .map(|index| index + 1)
-            .unwrap_or(0);
-        self.source[line_start..byte].trim().is_empty()
+        let qualified_name = self.pack.qualified(containers, ".", ".", &name);
+        let visibility = self.visibility_for(node, &name);
+        self.pack
+            .push_symbol(node, kind, name, qualified_name, exported, body, visibility);
     }
 
     /// TS/JS visibility: `#private` members plus TS accessibility modifiers.
@@ -817,11 +693,6 @@ impl Walker<'_> {
     }
 }
 
-/// `body` field of a declaration, when the grammar has one.
-fn body_of(node: Node<'_>) -> Option<Node<'_>> {
-    node.child_by_field_name("body")
-}
-
 /// Does this subtree contain a JSX element (component detection, TSX pack)?
 fn contains_jsx(node: Node<'_>) -> bool {
     if matches!(
@@ -837,12 +708,6 @@ fn contains_jsx(node: Node<'_>) -> bool {
         }
     }
     false
-}
-
-/// Import specifier without its quotes.
-fn unquote(text: &str) -> String {
-    text.trim_matches(|ch| ch == '"' || ch == '\'' || ch == '`')
-        .to_owned()
 }
 
 /// First imported binding of an import statement (`import x`, `{ a }`,
@@ -877,82 +742,6 @@ fn find_identifier(node: Node<'_>, source: &str) -> Option<String> {
         }
     }
     None
-}
-
-/// Canonical body text (see the module docs): comment ranges removed, every
-/// line end-trimmed, lines that held only a comment dropped, leading/trailing
-/// blank lines dropped. Whitespace inside the body is preserved.
-fn canonical_body(source: &str, start: usize, end: usize, comments: &[CommentSpan]) -> String {
-    if start >= end {
-        return String::new();
-    }
-    let first = comments.partition_point(|(_, comment_end, _, _)| *comment_end <= start);
-    let last = comments.partition_point(|(comment_start, _, _, _)| *comment_start < end);
-    let relevant = &comments[first..last];
-
-    let mut lines: Vec<String> = Vec::new();
-    let mut line_start = start;
-    loop {
-        let line_end = match source[line_start..end].find('\n') {
-            Some(offset) => line_start + offset,
-            None => end,
-        };
-        let mut visible = String::new();
-        let mut covered = false;
-        for (offset, ch) in source[line_start..line_end].char_indices() {
-            let absolute = line_start + offset;
-            let in_comment = relevant
-                .iter()
-                .any(|(comment_start, comment_end, _, _)| {
-                    absolute >= *comment_start && absolute < *comment_end
-                });
-            if in_comment {
-                covered = true;
-            } else {
-                visible.push(ch);
-            }
-        }
-        let trimmed = visible.trim_end();
-        if !(covered && trimmed.trim().is_empty()) {
-            lines.push(trimmed.to_owned());
-        }
-        if line_end >= end {
-            break;
-        }
-        line_start = line_end + 1;
-        if line_start >= end {
-            break;
-        }
-    }
-
-    let start_of_text = lines
-        .iter()
-        .position(|line| !line.is_empty())
-        .unwrap_or(lines.len());
-    let end_of_text = lines
-        .iter()
-        .rposition(|line| !line.is_empty())
-        .map_or(start_of_text, |index| index + 1);
-    lines[start_of_text..end_of_text].join("\n")
-}
-
-/// Docstring text of a comment node: marker and leading `*` gutters stripped.
-fn clean_comment(text: &str) -> String {
-    let text = text.trim();
-    let text = text
-        .strip_prefix("/**")
-        .or_else(|| text.strip_prefix("/*"))
-        .or_else(|| text.strip_prefix("//"))
-        .unwrap_or(text);
-    let text = text.strip_suffix("*/").unwrap_or(text);
-    text.lines()
-        .map(|line| {
-            let line = line.trim();
-            line.strip_prefix('*').unwrap_or(line).trim()
-        })
-        .filter(|line| !line.is_empty())
-        .collect::<Vec<_>>()
-        .join("\n")
 }
 
 /// Store one parsed file: churn detection, symbol reuse, deferred refs.
