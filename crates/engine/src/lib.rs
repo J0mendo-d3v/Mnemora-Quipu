@@ -12,6 +12,11 @@
 //! config → git → fail-closed, worktrees sharing one identity — plus migration
 //! 002 and the Engram binding helpers in
 //! [`store::scope_bindings`] (D15).
+//!
+//! F1c (task T3 [S9,S13]) adds the freshness/lifecycle substrate — migration
+//! 003 (`mq_episode_refs`, typed `mq_review_candidates`, bounded
+//! `mq_access_log`, `mq_facts.occurrence_count`) with its helpers in
+//! [`store::freshness`] (D24-H2/H3, D25, D27-PA5/PA7/PA9).
 
 pub mod scope;
 pub mod store;

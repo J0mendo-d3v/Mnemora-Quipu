@@ -18,6 +18,11 @@ const MIGRATIONS: &[(i64, &str, &str)] = &[
         "002_scope_bindings",
         include_str!("migrations/002_scope_bindings.sql"),
     ),
+    (
+        3,
+        "003_freshness_lifecycle",
+        include_str!("migrations/003_freshness_lifecycle.sql"),
+    ),
 ];
 
 /// Highest migration version compiled into this binary.

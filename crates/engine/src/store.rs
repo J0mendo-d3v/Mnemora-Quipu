@@ -26,6 +26,7 @@ use std::time::{Duration, Instant};
 
 use rusqlite::TransactionBehavior;
 
+pub mod freshness;
 pub(crate) mod migrations;
 pub mod scope_bindings;
 
