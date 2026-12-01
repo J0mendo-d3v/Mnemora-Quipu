@@ -7,7 +7,13 @@
 //! file, and the curated schema v0 (9 tables). Contracts: `docs/plan.md` §2
 //! (D18) / §4; task registry `odd/tasks/plan-v1.md` T1; DSN discipline mirrors
 //! `docs/research/MNEMORA_QUIPU_ENGRAM_REVERSE_ENGINEERING.md` §2.2.
+//!
+//! F1b (task T2 [S1,S4]) adds the canonical scope resolver — [`scope`], D10:
+//! config → git → fail-closed, worktrees sharing one identity — plus migration
+//! 002 and the Engram binding helpers in
+//! [`store::scope_bindings`] (D15).
 
+pub mod scope;
 pub mod store;
 
 pub use store::{Store, StoreError};

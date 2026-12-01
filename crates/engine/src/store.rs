@@ -27,6 +27,7 @@ use std::time::{Duration, Instant};
 use rusqlite::TransactionBehavior;
 
 pub(crate) mod migrations;
+pub mod scope_bindings;
 
 /// DSN: busy handler window for serialized writers (Engram RE §2.2).
 const BUSY_TIMEOUT_MS: i64 = 5000;

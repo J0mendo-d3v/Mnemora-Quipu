@@ -7,11 +7,18 @@ use rusqlite::{TransactionBehavior, params};
 use super::StoreError;
 
 /// (version, name, sql) applied in ascending order.
-const MIGRATIONS: &[(i64, &str, &str)] = &[(
-    1,
-    "001_initial_tables",
-    include_str!("migrations/001_initial_tables.sql"),
-)];
+const MIGRATIONS: &[(i64, &str, &str)] = &[
+    (
+        1,
+        "001_initial_tables",
+        include_str!("migrations/001_initial_tables.sql"),
+    ),
+    (
+        2,
+        "002_scope_bindings",
+        include_str!("migrations/002_scope_bindings.sql"),
+    ),
+];
 
 /// Highest migration version compiled into this binary.
 pub(crate) fn latest_version() -> i64 {
