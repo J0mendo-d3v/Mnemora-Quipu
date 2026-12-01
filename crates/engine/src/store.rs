@@ -158,6 +158,22 @@ impl Store {
         Ok(value)
     }
 
+    /// Write channel for the code-graph indexer: same `BEGIN IMMEDIATE` /
+    /// one-writer discipline as [`Store::write`], carrying the indexer's typed
+    /// domain error ([`crate::codegraph::CodeGraphError`]) so a rejected sync
+    /// (result caps, parse failure) rolls back whole instead of leaving a
+    /// partial graph.
+    pub fn write_codegraph<T>(
+        &self,
+        f: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T, crate::codegraph::CodeGraphError>,
+    ) -> Result<T, crate::codegraph::CodeGraphError> {
+        let mut conn = self.connection()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let value = f(&tx)?;
+        tx.commit()?;
+        Ok(value)
+    }
+
     fn connection(&self) -> Result<MutexGuard<'_, rusqlite::Connection>, StoreError> {
         self.conn.lock().map_err(|_| StoreError::Poisoned)
     }

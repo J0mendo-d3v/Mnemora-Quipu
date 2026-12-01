@@ -28,6 +28,11 @@ const MIGRATIONS: &[(i64, &str, &str)] = &[
         "004_knowledge_identity",
         include_str!("migrations/004_knowledge_identity.sql"),
     ),
+    (
+        5,
+        "005_code_graph",
+        include_str!("migrations/005_code_graph.sql"),
+    ),
 ];
 
 /// Highest migration version compiled into this binary.

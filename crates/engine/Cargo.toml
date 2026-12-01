@@ -8,5 +8,17 @@ license.workspace = true
 rusqlite = { workspace = true }
 thiserror = { workspace = true }
 
+# F3a code-graph anchor (task T5 [S11,S15], D13/D14): tree-sitter grammars are
+# loaded lazily per language pack; the v1 anchor pack = TS/TSX/JS.
+# Exact versions are the ones the parent-authorized single `cargo fetch`
+# resolved against the crates.io index on 2026-12-01 (see Cargo.lock):
+# tree-sitter 0.25.10 (the authorized 0.25.x line; 0.27.2 is also served),
+# tree-sitter-typescript 0.23.2 (latest served), tree-sitter-javascript 0.23.1
+# (0.25.0 is served too — this pin is what the one authorized fetch resolved,
+# and re-pinning to 0.25.0 needs a second fetch, so it stays a parent decision).
+tree-sitter = "=0.25.10"
+tree-sitter-javascript = "=0.23.1"
+tree-sitter-typescript = "=0.23.2"
+
 [dev-dependencies]
 tempfile = { workspace = true }

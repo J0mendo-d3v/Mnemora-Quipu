@@ -163,7 +163,7 @@ fn seed_fact(store: &Store, scope: &ScopeId) -> i64 {
 /// Upgrade rule (T3): migration 003 applies on a database that already holds
 /// 001 + 002 + data, leaving every prior row intact, the three new tables
 /// present and `occurrence_count` backfilled to 0 (later additive migrations
-/// such as 004 also apply on the same upgrade path).
+/// such as 004 and 005 also apply on the same upgrade path).
 #[test]
 fn migration_003_upgrades_an_existing_002_database() {
     let (_dir, path) = temp_db();
@@ -208,8 +208,8 @@ fn migration_003_upgrades_an_existing_002_database() {
     let store = Store::open(&path).expect("open upgrades the database");
     assert_eq!(
         store.schema_version().expect("schema version"),
-        4,
-        "003 and the later additive 004 both apply to a 002 database"
+        5,
+        "003 plus the later additive 004/005 all apply to a 002 database"
     );
     let (migrations, scopes, nodes, facts, tables, occurrence_columns) = store
         .with_connection(|conn| {
@@ -235,7 +235,7 @@ fn migration_003_upgrades_an_existing_002_database() {
             Ok((migrations, scopes, nodes, facts, tables, occurrence_columns))
         })
         .expect("inspect upgraded schema");
-    assert_eq!(migrations, 4, "001 through 004 are each recorded once");
+    assert_eq!(migrations, 5, "001 through 005 are each recorded once");
     assert_eq!(scopes, 1, "pre-existing 002 scope survives the upgrade");
     assert_eq!(nodes, 1, "pre-existing node survives the upgrade");
     assert_eq!(facts, 1, "pre-existing fact survives the upgrade");

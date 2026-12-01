@@ -22,7 +22,13 @@
 //! the typed capture API (identity cascade, operation-id idempotency, conflict
 //! classes, capture-time freshness check) over the F1 store (D9, D11, D25,
 //! D27-PA2).
+//!
+//! F3a (task T5 [S11,S15]) adds the code-graph anchor — [`codegraph`], the
+//! filesystem-first scanner, the TS/TSX/JS tree-sitter pack, symbol persistence
+//! with rename-tolerant identity and the `fileDrift` reconcile (D13 anchor,
+//! D14 lazy grammar packs).
 
+pub mod codegraph;
 pub mod knowledge;
 pub mod scope;
 pub mod store;
