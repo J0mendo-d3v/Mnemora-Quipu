@@ -926,7 +926,10 @@ fn conflict_payload(
     )
 }
 
-fn json_string(value: &str) -> String {
+/// Quote and escape one JSON string value. Shared with the manifest registry
+/// (version_drift payloads), so every hand-rolled JSON body in the engine is
+/// escaped by the same rule.
+pub(crate) fn json_string(value: &str) -> String {
     let mut out = String::with_capacity(value.len() + 2);
     out.push('"');
     for ch in value.chars() {

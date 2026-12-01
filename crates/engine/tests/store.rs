@@ -132,31 +132,31 @@ fn open_applies_dsn_discipline() {
 
 /// Migration rule (T1): opening twice on the same database is idempotent and
 /// `schema_version` stays at the latest migration with exactly one applied row
-/// per migration. (T3/T4/T5 added migrations 003, 004 and 005, so "latest" is 5
-/// and the five migrations are recorded once each — the idempotency rule itself
-/// is unchanged: a second open must not add rows.)
+/// per migration. (T3/T4/T5/T7 added migrations 003-006, so "latest" is 6 and
+/// the six migrations are recorded once each — the idempotency rule itself is
+/// unchanged: a second open must not add rows.)
 #[test]
 fn migrate_twice_is_idempotent_and_schema_version_stable() {
     let (_dir, path) = temp_db();
 
     let first = Store::open(&path).expect("first open");
-    assert_eq!(first.schema_version().expect("schema version"), 5);
+    assert_eq!(first.schema_version().expect("schema version"), 6);
     let rows = first
         .with_connection(|conn| {
             conn.query_row("SELECT COUNT(*) FROM mq_schema_migrations", [], |r| r.get::<_, i64>(0))
         })
         .expect("count applied migrations");
-    assert_eq!(rows, 5, "migrations 001 through 005 applied exactly once each");
+    assert_eq!(rows, 6, "migrations 001 through 006 applied exactly once each");
     first.close().expect("close");
 
     let second = Store::open(&path).expect("second open");
-    assert_eq!(second.schema_version().expect("schema version"), 5);
+    assert_eq!(second.schema_version().expect("schema version"), 6);
     let rows = second
         .with_connection(|conn| {
             conn.query_row("SELECT COUNT(*) FROM mq_schema_migrations", [], |r| r.get::<_, i64>(0))
         })
         .expect("count applied migrations");
-    assert_eq!(rows, 5, "idempotent second migration run");
+    assert_eq!(rows, 6, "idempotent second migration run");
     second.close().expect("close");
 }
 
@@ -180,7 +180,7 @@ fn concurrent_open_migrate_is_serialized_by_migrate_lock() {
         })
         .collect();
     for handle in handles {
-        assert_eq!(handle.join().expect("worker thread"), 5);
+        assert_eq!(handle.join().expect("worker thread"), 6);
     }
 
     // Every contender observed the fully migrated schema; migration 001 ran
@@ -191,7 +191,7 @@ fn concurrent_open_migrate_is_serialized_by_migrate_lock() {
             conn.query_row("SELECT COUNT(*) FROM mq_schema_migrations", [], |r| r.get(0))
         })
         .expect("count applied migrations");
-    assert_eq!(rows, 5);
+    assert_eq!(rows, 6);
     let tables: i64 = store
         .with_connection(|conn| {
             conn.query_row(
@@ -201,9 +201,9 @@ fn concurrent_open_migrate_is_serialized_by_migrate_lock() {
             )
         })
         .expect("count schema tables");
-    // Nine T1 tables, mq_scope_bindings (T2), the three T3 lifecycle tables and
-    // the three T5 code-graph tables.
-    assert_eq!(tables, 16, "schema provides the nine T1 tables plus T2/T3/T5 tables");
+    // Nine T1 tables, mq_scope_bindings (T2), the three T3 lifecycle tables,
+    // the three T5 code-graph tables and the three T7 registry/job tables.
+    assert_eq!(tables, 19, "schema provides the nine T1 tables plus T2/T3/T5/T7 tables");
     store.close().expect("close");
 
     assert!(

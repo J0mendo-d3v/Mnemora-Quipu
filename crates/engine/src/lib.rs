@@ -27,9 +27,17 @@
 //! filesystem-first scanner, the TS/TSX/JS tree-sitter pack, symbol persistence
 //! with rename-tolerant identity and the `fileDrift` reconcile (D13 anchor,
 //! D14 lazy grammar packs).
+//!
+//! F3d (task T7 [S15,S10]) adds the manifest/git layer: [`gitmeta`], the
+//! one-pass git attribution delta (D17-S1 `last_commit`/`commit_count`, no
+//! blame), and [`registry`], the deterministic manifest parsers plus
+//! `mq_libraries` / `mq_library_adoptions` / `mq_sync_jobs` (D26 manifests,
+//! D25/D27-PA3 version_drift propagation and the post-commit job queue).
 
 pub mod codegraph;
+pub mod gitmeta;
 pub mod knowledge;
+pub mod registry;
 pub mod scope;
 pub mod store;
 
