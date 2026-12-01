@@ -23,6 +23,11 @@ const MIGRATIONS: &[(i64, &str, &str)] = &[
         "003_freshness_lifecycle",
         include_str!("migrations/003_freshness_lifecycle.sql"),
     ),
+    (
+        4,
+        "004_knowledge_identity",
+        include_str!("migrations/004_knowledge_identity.sql"),
+    ),
 ];
 
 /// Highest migration version compiled into this binary.

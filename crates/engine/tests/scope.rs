@@ -286,8 +286,8 @@ fn digest_is_stable_across_traversal_order() {
 
 /// Upgrade rule (T2): migration 002 applies on a database that already holds
 /// 001 + data, the 001 rows stay intact and the new binding table appears.
-/// (T3's migration 003 also lands on this open, so "latest" is now 3 — the
-/// 002-specific assertions are unchanged.)
+/// (The additive migrations 003 and 004 also land on this open, so "latest"
+/// is now 4 — the 002-specific assertions are unchanged.)
 #[test]
 fn migration_002_upgrades_an_existing_001_database() {
     let scratch = scratch();
@@ -311,7 +311,11 @@ fn migration_002_upgrades_an_existing_001_database() {
     drop(conn);
 
     let store = Store::open(&path).expect("open upgrades the database");
-    assert_eq!(store.schema_version().expect("schema version"), 3);
+    assert_eq!(
+        store.schema_version().expect("schema version"),
+        4,
+        "002 plus the later additive migrations apply to a 001 database"
+    );
     let (migrations, scopes, bindings_table, scope_columns) = store
         .with_connection(|conn| {
             let migrations: i64 =
@@ -331,7 +335,7 @@ fn migration_002_upgrades_an_existing_001_database() {
             Ok((migrations, scopes, bindings_table, scope_columns))
         })
         .expect("inspect upgraded schema");
-    assert_eq!(migrations, 3, "001, 002 and 003 are each recorded once");
+    assert_eq!(migrations, 4, "001 through 004 are each recorded once");
     assert_eq!(scopes, 1, "pre-existing 001 data survives the upgrade");
     assert_eq!(bindings_table, 1, "migration 002 created mq_scope_bindings");
     assert_eq!(scope_columns, 1, "migration 002 added mq_scopes.scope_id");

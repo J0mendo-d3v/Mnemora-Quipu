@@ -26,6 +26,8 @@ use std::time::{Duration, Instant};
 
 use rusqlite::TransactionBehavior;
 
+use crate::knowledge::KnowledgeError;
+
 pub mod freshness;
 pub(crate) mod migrations;
 pub mod scope_bindings;
@@ -138,6 +140,22 @@ impl Store {
                 Err(StoreError::Sqlite(err))
             }
         }
+    }
+
+    /// Write channel for the curated knowledge builder: same `BEGIN IMMEDIATE`
+    /// / one-writer discipline as [`Store::write`], but the closure carries the
+    /// builder's typed domain error ([`KnowledgeError`]) instead of a bare
+    /// SQLite error, so a deterministic rejection such as
+    /// `OperationConflict` survives the transaction boundary untouched.
+    pub fn write_knowledge<T>(
+        &self,
+        f: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T, KnowledgeError>,
+    ) -> Result<T, KnowledgeError> {
+        let mut conn = self.connection()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let value = f(&tx)?;
+        tx.commit()?;
+        Ok(value)
     }
 
     fn connection(&self) -> Result<MutexGuard<'_, rusqlite::Connection>, StoreError> {

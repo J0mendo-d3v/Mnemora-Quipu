@@ -17,7 +17,13 @@
 //! 003 (`mq_episode_refs`, typed `mq_review_candidates`, bounded
 //! `mq_access_log`, `mq_facts.occurrence_count`) with its helpers in
 //! [`store::freshness`] (D24-H2/H3, D25, D27-PA5/PA7/PA9).
+//!
+//! F2 (task T4 [S1,S3,S4]) adds the curated knowledge builder — [`knowledge`],
+//! the typed capture API (identity cascade, operation-id idempotency, conflict
+//! classes, capture-time freshness check) over the F1 store (D9, D11, D25,
+//! D27-PA2).
 
+pub mod knowledge;
 pub mod scope;
 pub mod store;
 

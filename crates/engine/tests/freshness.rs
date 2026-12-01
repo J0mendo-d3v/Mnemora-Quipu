@@ -161,8 +161,9 @@ fn seed_fact(store: &Store, scope: &ScopeId) -> i64 {
 // ---------------------------------------------------------------------------
 
 /// Upgrade rule (T3): migration 003 applies on a database that already holds
-/// 001 + 002 + data, leaving schema_version = 3, every prior row intact, the
-/// three new tables present and `occurrence_count` backfilled to 0.
+/// 001 + 002 + data, leaving every prior row intact, the three new tables
+/// present and `occurrence_count` backfilled to 0 (later additive migrations
+/// such as 004 also apply on the same upgrade path).
 #[test]
 fn migration_003_upgrades_an_existing_002_database() {
     let (_dir, path) = temp_db();
@@ -205,7 +206,11 @@ fn migration_003_upgrades_an_existing_002_database() {
     drop(conn);
 
     let store = Store::open(&path).expect("open upgrades the database");
-    assert_eq!(store.schema_version().expect("schema version"), 3);
+    assert_eq!(
+        store.schema_version().expect("schema version"),
+        4,
+        "003 and the later additive 004 both apply to a 002 database"
+    );
     let (migrations, scopes, nodes, facts, tables, occurrence_columns) = store
         .with_connection(|conn| {
             let migrations: i64 =
@@ -230,7 +235,7 @@ fn migration_003_upgrades_an_existing_002_database() {
             Ok((migrations, scopes, nodes, facts, tables, occurrence_columns))
         })
         .expect("inspect upgraded schema");
-    assert_eq!(migrations, 3, "001, 002 and 003 are each recorded once");
+    assert_eq!(migrations, 4, "001 through 004 are each recorded once");
     assert_eq!(scopes, 1, "pre-existing 002 scope survives the upgrade");
     assert_eq!(nodes, 1, "pre-existing node survives the upgrade");
     assert_eq!(facts, 1, "pre-existing fact survives the upgrade");
@@ -625,7 +630,9 @@ fn derived_candidate_does_not_mutate_graph_state() {
         .write(|tx| {
             let scope_row = ensure_scope(tx, &scope)?;
             let mut nodes = [0i64; 2];
-            for (i, name) in ["SQLite", "sqlite"].iter().enumerate() {
+            // Distinct entities: migration 004 makes (scope, type, normalized
+            // name) UNIQUE, so fixture nodes must not shadow each other.
+            for (i, name) in ["SQLite", "DuckDB"].iter().enumerate() {
                 tx.execute(
                     "INSERT INTO mq_nodes (scope_id, node_type, canonical_name, normalized_name)
                      VALUES (?1, 'technology', ?2, ?3)",
@@ -716,7 +723,7 @@ fn derived_candidate_does_not_mutate_graph_state() {
         nodes,
         vec![
             (node_a, "SQLite".to_owned(), "active".to_owned()),
-            (node_b, "sqlite".to_owned(), "active".to_owned()),
+            (node_b, "DuckDB".to_owned(), "active".to_owned()),
         ],
         "both entities keep their identity; the merge stays a human decision"
     );

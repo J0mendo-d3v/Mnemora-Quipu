@@ -386,9 +386,9 @@ fn finish_entry(bindings: &mut ConfigBindings, current: &mut Option<(String, Opt
 }
 
 /// SHA-256 (FIPS 180-4). Hand-rolled to keep the dependency set at zero: the
-/// digest is only a short scope-id suffix, and the known-answer vector
-/// (`sha256("abc")`) is pinned by the resolver tests.
-mod sha256 {
+/// digest suffixes scope ids and the builder's idempotency fingerprints, and
+/// the known-answer vector (`sha256("abc")`) is pinned by the tests.
+pub(crate) mod sha256 {
     /// First 64 bits of the fractional parts of the cube roots of the first 64
     /// primes (FIPS 180-4 §4.2.2).
     const K: [u32; 64] = [
@@ -404,10 +404,18 @@ mod sha256 {
         0xc67178f2,
     ];
 
-    /// First 8 hex digits of the SHA-256 of `data`.
+    /// First 8 hex digits of the SHA-256 of `data` (scope-id suffix).
     pub(super) fn hex8(data: &[u8]) -> String {
-        let digest = digest(data);
-        digest[..4].iter().map(|byte| format!("{byte:02x}")).collect()
+        hex(data)[..8].to_owned()
+    }
+
+    /// Full 64 lowercase hex digits of the SHA-256 of `data` (capture
+    /// fingerprints and excerpt hashes).
+    pub(crate) fn hex(data: &[u8]) -> String {
+        digest(data)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
     }
 
     fn digest(data: &[u8]) -> [u8; 32] {
