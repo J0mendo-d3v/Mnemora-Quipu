@@ -53,6 +53,11 @@ const MIGRATIONS: &[(i64, &str, &str)] = &[
         "009_metrics",
         include_str!("migrations/009_metrics.sql"),
     ),
+    (
+        10,
+        "010_file_mtime",
+        include_str!("migrations/010_file_mtime.sql"),
+    ),
 ];
 
 /// Highest migration version compiled into this binary.

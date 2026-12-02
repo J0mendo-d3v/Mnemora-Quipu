@@ -16,9 +16,9 @@
 //!   `Store::with_raw_connection` is the documented escape hatch for fixtures
 //!   and migrations.
 //! - Re-entrancy (JD-B-003): that one connection mutex is not reentrant, so
-//!   every channel reachable through `&Store` that takes it — `read`, `write`,
-//!   `write_knowledge`, `write_codegraph`, `schema_version`, `record_metric`,
-//!   `metric_summary`, `metric_names` and
+//!   every channel reachable through `&Store` that takes it — `read`,
+//!   `read_codegraph`, `write`, `write_knowledge`, `write_codegraph`,
+//!   `schema_version`, `record_metric`, `metric_summary`, `metric_names` and
 //!   `with_raw_connection` (including its `with_connection` alias) — records on
 //!   the calling thread that an access is in progress and refuses a second
 //!   access started from inside the first with `StoreError::ReentrantAccess`
@@ -377,6 +377,31 @@ impl Store {
         &self,
         f: impl FnOnce(&rusqlite::Connection) -> rusqlite::Result<T>,
     ) -> Result<T, StoreError> {
+        self.read_channel(|conn| f(conn).map_err(StoreError::Sqlite))
+    }
+
+    /// Read channel for the code-graph indexer: the same read-only pin and
+    /// re-entrancy guard as [`Store::read`], carrying the indexer's typed
+    /// domain error ([`crate::codegraph::CodeGraphError`]) so a planning step
+    /// that fails in the filesystem scan reports its own cause instead of a
+    /// mislabelled SQLite error.
+    pub fn read_codegraph<T>(
+        &self,
+        f: impl FnOnce(&rusqlite::Connection) -> Result<T, crate::codegraph::CodeGraphError>,
+    ) -> Result<T, crate::codegraph::CodeGraphError> {
+        self.read_channel(f)
+    }
+
+    /// Shared body of every read channel: fail-fast re-entrancy, the read-only
+    /// pin raised before `f` and restored on every exit path, and the caller's
+    /// own error type for the failures the channel itself can produce.
+    fn read_channel<T, E>(
+        &self,
+        f: impl FnOnce(&rusqlite::Connection) -> Result<T, E>,
+    ) -> Result<T, E>
+    where
+        E: From<StoreError> + From<rusqlite::Error>,
+    {
         // First, before the connection: an access started inside another one on
         // this thread must report itself, not queue behind a lock it holds.
         let _access = AccessGuard::enter()?;
@@ -392,7 +417,7 @@ impl Store {
                 restored?;
                 Ok(value)
             }
-            Err(err) => Err(StoreError::Sqlite(err)),
+            Err(err) => Err(err),
         }
     }
 

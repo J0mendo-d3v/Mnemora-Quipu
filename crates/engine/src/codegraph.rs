@@ -20,6 +20,14 @@
 //! - **Filesystem-first change detection** (D13): [`scan_changed_files`] walks
 //!   the tree and hashes file bytes. `git status` is never consulted, so the
 //!   code graph stays correct for untracked, ignored or generated trees.
+//!   `(size, mtime)` is a cheap pre-filter in front of that hash, never a
+//!   replacement for it: [`scan_changed_files_with_stored`] carries the stored
+//!   hash forward only when both stat values still match, and the trade-off it
+//!   accepts — a content change that preserves both is invisible until either
+//!   changes — is documented on that function. One sync is one hash pass:
+//!   [`plan_sync`] produces the batch (and the churn verdict) and
+//!   [`apply_sync`] reconciles drift from those same hashes, so no caller has
+//!   to hash the tree twice.
 //! - **Deferred resolution** (D13): an import is stored as a `pending`
 //!   `mq_unresolved_refs` row (`attempts = 0`, `last_attempted_at = NULL`).
 //!   Resolving it to a target file/symbol happens in a later pass; the anchor
@@ -70,6 +78,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Component, Path};
+use std::time::{Duration, Instant};
 
 use rusqlite::{Connection, OptionalExtension, params};
 use tree_sitter::{Node, Parser, Tree};
@@ -262,6 +271,24 @@ pub struct ChangedFile {
     pub size: i64,
     /// sha256 hex of the raw bytes (drift detection, never mtime).
     pub content_hash: String,
+    /// Modification time in nanoseconds since the Unix epoch: the stat gate's
+    /// comparison value on the next run. `None` when the platform cannot
+    /// report one (or the timestamp precedes the epoch).
+    pub modified_at: Option<i64>,
+}
+
+/// One stored `mq_files` row as the planning step reads it: the stat gate's
+/// comparison values plus the churn verdict's inputs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredFile {
+    pub path: String,
+    /// Raw byte length recorded by the last index of this file.
+    pub size: i64,
+    /// mtime in nanoseconds since the Unix epoch (`None` when never recorded).
+    pub modified_at: Option<i64>,
+    pub content_hash: String,
+    pub drift: String,
+    pub errors: i64,
 }
 
 /// Result of one tree scan.
@@ -295,6 +322,29 @@ pub struct SyncSummary {
     pub unresolved: i64,
 }
 
+/// One sync run as the engine decided it *before* any file was parsed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncPlan {
+    /// The scan batch: every indexable file with this run's hash.
+    pub scan: ScanOutcome,
+    /// Files whose stored rows are not provably exact, in scan order.
+    pub to_parse: Vec<ChangedFile>,
+    /// Files the churn check proved exact (never parsed).
+    pub files_skipped: usize,
+}
+
+/// Result of applying one [`SyncPlan`]: the summary, the drift reconcile and
+/// the span the caller reports as `drift_ms` (measured around the reconcile
+/// itself, so it stays a real measurement of the now stat-only drift instead of
+/// a share of the apply transaction).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SyncApplied {
+    pub summary: SyncSummary,
+    pub drift: DriftReport,
+    /// Wall time of the drift reconcile itself.
+    pub drift_time: Duration,
+}
+
 /// Per-state counts of one `fileDrift` reconcile pass.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DriftReport {
@@ -319,13 +369,36 @@ pub fn is_excluded(path: &Path, overrides: &[&str]) -> bool {
     })
 }
 
-/// Walk `root` filesystem-first and hash every indexable source file (D13).
+/// Walk `root` filesystem-first and hash every indexable source file (D13),
+/// with no prior knowledge: every file is read and hashed.
 ///
 /// Directory symlinks are not followed (they would allow cycles), unreadable
 /// entries are skipped silently and only counted in
 /// [`ScanOutcome::unreadable`], and the returned paths are sorted so two scans
 /// of one tree are byte-identical.
 pub fn scan_changed_files(root: &Path, overrides: &[&str]) -> Result<ScanOutcome, CodeGraphError> {
+    scan_changed_files_with_stored(root, overrides, &HashMap::new())
+}
+
+/// Same walk, gated by the `(size, modified_at, content_hash)` a previous sync
+/// stored for the scope (D13 "size/mtime → sha256").
+///
+/// One `stat` per candidate decides first: when the stored size AND mtime still
+/// match, the stored `content_hash` is carried forward and the bytes are never
+/// read; otherwise the file is read and hashed exactly as before, so the hash
+/// remains the authority whenever the stat differs. Every scanned file reports
+/// its `modified_at` so the next run can gate on it.
+///
+/// Trade-off, stated plainly: a content change that preserves BOTH size and
+/// mtime is invisible until either of them changes. Linux reports mtime with
+/// nanosecond resolution, so an edit in place almost always moves it; a tool
+/// that rewrites a file and restores its timestamp cannot be noticed by any
+/// stat-gated scan.
+pub fn scan_changed_files_with_stored(
+    root: &Path,
+    overrides: &[&str],
+    stored: &HashMap<String, StoredFile>,
+) -> Result<ScanOutcome, CodeGraphError> {
     let mut files = Vec::new();
     let mut unreadable = 0usize;
     let mut pending: Vec<std::path::PathBuf> = vec![root.to_path_buf()];
@@ -361,35 +434,50 @@ pub fn scan_changed_files(root: &Path, overrides: &[&str]) -> Result<ScanOutcome
                 pending.push(path);
                 continue;
             }
-            let is_file = if file_type.is_file() {
-                true
-            } else if file_type.is_symlink() {
-                // Follow file links (a linked source file is still source);
-                // never follow directory links, and count dangling links.
-                match fs::metadata(&path) {
-                    Ok(metadata) => metadata.is_file(),
-                    Err(_) => {
-                        unreadable += 1;
-                        continue;
-                    }
-                }
-            } else {
-                false
-            };
-            if !is_file || Lang::from_path(&path).is_none() {
+            if Lang::from_path(&path).is_none() {
                 continue;
             }
-            let bytes = match fs::read(&path) {
-                Ok(bytes) => bytes,
+            // One `stat` per candidate: it settles "is this a regular file"
+            // (followed file links included, directory links never followed)
+            // and it is the stat gate's input.
+            let metadata = match fs::metadata(&path) {
+                Ok(metadata) => metadata,
                 Err(_) => {
                     unreadable += 1;
                     continue;
                 }
             };
+            if !metadata.is_file() {
+                continue;
+            }
+            let size = metadata.len() as i64;
+            let modified_at = modified_at_nanos(&metadata);
+            let relative = relative_path(root, &path);
+            // Stat gate (D13 "size/mtime → sha256"): an unchanged `(size,
+            // mtime)` means the only thing a re-read could reveal is a change
+            // that preserved both — see the trade-off above. Otherwise the
+            // bytes are read and hashed, and THAT hash is the verdict.
+            let content_hash = match stored.get(&relative) {
+                Some(entry)
+                    if modified_at.is_some()
+                        && entry.modified_at == modified_at
+                        && entry.size == size =>
+                {
+                    entry.content_hash.clone()
+                }
+                _ => match fs::read(&path) {
+                    Ok(bytes) => sha256::hex(&bytes),
+                    Err(_) => {
+                        unreadable += 1;
+                        continue;
+                    }
+                },
+            };
             files.push(ChangedFile {
-                path: relative_path(root, &path),
-                size: bytes.len() as i64,
-                content_hash: sha256::hex(&bytes),
+                path: relative,
+                size,
+                content_hash,
+                modified_at,
             });
         }
     }
@@ -397,6 +485,14 @@ pub fn scan_changed_files(root: &Path, overrides: &[&str]) -> Result<ScanOutcome
     files.sort_by(|left, right| left.path.cmp(&right.path));
     files.dedup_by(|left, right| left.path == right.path);
     Ok(ScanOutcome { files, unreadable })
+}
+
+/// Modification time of one file in nanoseconds since the Unix epoch (`None`
+/// when the platform cannot report one, so the stat gate never matches).
+fn modified_at_nanos(metadata: &fs::Metadata) -> Option<i64> {
+    let modified = metadata.modified().ok()?;
+    let since_epoch = modified.duration_since(std::time::UNIX_EPOCH).ok()?;
+    i64::try_from(since_epoch.as_nanos()).ok()
 }
 
 /// `/`-joined path of `path` relative to `root` (the `mq_files.path` form).
@@ -773,20 +869,24 @@ pub fn persist(
 
     ensure_scope(conn, scope)?;
     let canonical = scope.to_string();
-    let existing: Option<(i64, String, String)> = conn
+    let existing: Option<(i64, String, String, i64)> = conn
         .query_row(
-            "SELECT id, content_hash, drift FROM mq_files WHERE scope_id = ?1 AND path = ?2",
+            "SELECT id, content_hash, drift, errors FROM mq_files WHERE scope_id = ?1 AND path = ?2",
             params![canonical, file.path],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
         .optional()?;
 
     // Churn detection (codegraph review: one-pass filesystem reconcile): the
     // same content hash on a file the last reconcile called current means the
-    // symbol rows are still exact — never rewrite them.
-    if let Some((file_id, stored_hash, drift)) = &existing
+    // symbol rows are still exact — never rewrite them. A stored parse failure
+    // (`errors > 0`) is never "exact": the caller has just re-parsed the file,
+    // so this write is exactly what clears the counter and lets the retry
+    // converge instead of re-parsing the file on every sync forever.
+    if let Some((file_id, stored_hash, drift, errors)) = &existing
         && stored_hash == &file.content_hash
         && drift == "current"
+        && *errors == 0
     {
         return Ok(PersistOutcome {
             file_id: *file_id,
@@ -805,25 +905,33 @@ pub fn persist(
             conn.execute(
                 "UPDATE mq_files
                  SET content_hash = ?2, language = ?3, size = ?4, errors = ?5,
-                     drift = 'current',
+                     modified_at = ?6, drift = 'current',
                      indexed_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
                  WHERE id = ?1",
-                params![file_id, file.content_hash, language, file.size, parsed.errors_count],
+                params![
+                    file_id,
+                    file.content_hash,
+                    language,
+                    file.size,
+                    parsed.errors_count,
+                    file.modified_at
+                ],
             )?;
             *file_id
         }
         None => {
             conn.execute(
                 "INSERT INTO mq_files
-                     (scope_id, path, content_hash, language, size, drift, errors)
-                 VALUES (?1, ?2, ?3, ?4, ?5, 'current', ?6)",
+                     (scope_id, path, content_hash, language, size, drift, errors, modified_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 'current', ?6, ?7)",
                 params![
                     canonical,
                     file.path,
                     file.content_hash,
                     language,
                     file.size,
-                    parsed.errors_count
+                    parsed.errors_count,
+                    file.modified_at
                 ],
             )?;
             conn.last_insert_rowid()
@@ -987,9 +1095,12 @@ pub fn persist(
 
 /// Parse + persist up to [`MAX_FILES_PER_SYNC`] files inside one transaction.
 ///
-/// Files outside the anchor pack's allow-list are ignored (they can only reach
-/// this helper through a caller that bypassed [`scan_changed_files`]) and never
-/// create rows.
+/// This is the fused convenience path (one call does both phases, without the
+/// stat gate or the pre-parse churn check); [`plan_sync`] + [`apply_sync`] is
+/// the sequence a sync should use, because it plans outside the transaction and
+/// hashes the tree once. Files outside the anchor pack's allow-list are ignored
+/// (they can only reach this helper through a caller that bypassed
+/// [`scan_changed_files`]) and never create rows.
 pub fn persist_batch(
     conn: &Connection,
     root: &Path,
@@ -1025,14 +1136,136 @@ pub fn persist_batch(
     Ok(summary)
 }
 
-/// Reconcile stored files against the filesystem (D13 `fileDrift`).
+/// Read the scope's stored file rows in path order: the planning step's prior
+/// knowledge (the stat gate's comparison values and the churn verdict's
+/// inputs).
+fn stored_files(conn: &Connection, scope: &ScopeId) -> Result<Vec<StoredFile>, CodeGraphError> {
+    let canonical = scope.to_string();
+    let mut statement = conn.prepare(
+        "SELECT path, size, modified_at, content_hash, drift, errors
+         FROM mq_files WHERE scope_id = ?1 ORDER BY path",
+    )?;
+    let rows = statement.query_map(params![canonical], |row| {
+        Ok(StoredFile {
+            path: row.get(0)?,
+            size: row.get(1)?,
+            modified_at: row.get(2)?,
+            content_hash: row.get(3)?,
+            drift: row.get(4)?,
+            errors: row.get(5)?,
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+/// Planning step of one sync (D13 stat gate + churn check): read the scope's
+/// stored rows, scan the tree gated by them, and split the batch into the files
+/// that must be parsed and the files the stored rows prove exact.
 ///
-/// Deterministic (one ordered pass over the scope's files) and git-free: the
-/// verdict comes from re-hashing the file bytes, never from `git status`.
-pub fn file_drift(
+/// Read-only by construction: nothing is written and no transaction is opened,
+/// so a caller can plan, parse outside any write lock, then hand both to
+/// [`apply_sync`] — file I/O never runs inside `BEGIN IMMEDIATE`.
+///
+/// The exclude set is [`DEFAULT_EXCLUDE_DIRS`]; a caller that needs per-scan
+/// overrides walks the tree with [`scan_changed_files`] itself.
+pub fn plan_sync(
     conn: &Connection,
     scope: &ScopeId,
     root: &Path,
+) -> Result<SyncPlan, CodeGraphError> {
+    let stored = stored_files(conn, scope)?;
+    let by_path: HashMap<String, StoredFile> = stored
+        .into_iter()
+        .map(|row| (row.path.clone(), row))
+        .collect();
+    let scan = scan_changed_files_with_stored(root, &[], &by_path)?;
+    if scan.files.len() > MAX_FILES_PER_SYNC {
+        // Checked before a single file is parsed (D13 result caps).
+        return Err(CodeGraphError::TooManyFiles {
+            count: scan.files.len(),
+            cap: MAX_FILES_PER_SYNC,
+        });
+    }
+
+    let mut to_parse = Vec::new();
+    let mut files_skipped = 0usize;
+    for file in &scan.files {
+        // Churn check (D13 one-pass reconcile): the same content hash, a
+        // `current` drift verdict and no recorded parse errors mean the stored
+        // symbol rows are still exact, so the file is never handed to a parser.
+        // A stored failure (`errors > 0`) is retried instead — a stale failure
+        // is not a verdict about the current parser.
+        let exact = by_path.get(&file.path).is_some_and(|row| {
+            row.content_hash == file.content_hash && row.drift == "current" && row.errors == 0
+        });
+        if exact {
+            files_skipped += 1;
+        } else {
+            to_parse.push(file.clone());
+        }
+    }
+    Ok(SyncPlan {
+        scan,
+        to_parse,
+        files_skipped,
+    })
+}
+
+/// Apply step of one sync: persist the parsed files, reconcile drift from the
+/// hashes this run's scan already computed, and return the summary — inside the
+/// caller's single `BEGIN IMMEDIATE` transaction (D18).
+///
+/// `parsed` is what the caller produced from `plan.to_parse` (pure file work,
+/// no DB). No file content is read here: the only filesystem access is the
+/// `stat` that tells a `missing` stored row from an `unknown` one.
+pub fn apply_sync(
+    conn: &Connection,
+    scope: &ScopeId,
+    root: &Path,
+    plan: &SyncPlan,
+    parsed: &[(ChangedFile, ParsedFile)],
+) -> Result<SyncApplied, CodeGraphError> {
+    let mut summary = SyncSummary {
+        files_persisted: 0,
+        files_skipped: plan.files_skipped,
+        symbols: 0,
+        unresolved: 0,
+    };
+    for (file, parsed_file) in parsed {
+        let outcome = persist(conn, scope, file, parsed_file)?;
+        if outcome.skipped {
+            summary.files_skipped += 1;
+        } else {
+            summary.files_persisted += 1;
+        }
+        summary.symbols += outcome.symbols_written + outcome.reused;
+        summary.unresolved += outcome.unresolved_written;
+    }
+    let drift_started = Instant::now();
+    let drift = apply_drift(conn, scope, root, &plan.scan.files)?;
+    let drift_time = drift_started.elapsed();
+
+    Ok(SyncApplied {
+        summary,
+        drift,
+        drift_time,
+    })
+}
+
+/// Reconcile the scope's stored drift verdicts against the hashes one scan
+/// already computed (D13 `fileDrift`).
+///
+/// Deterministic (one ordered pass over the scope's rows) and git-free. The
+/// verdict never comes from `git status`, from mtime, or from a second read of
+/// the tree: a stored row the scan saw takes its verdict from the scan hash
+/// versus the stored hash, and a stored row the scan did not see is reconciled
+/// with one `stat` (no bytes are read), which distinguishes a deleted path
+/// (`missing`) from a path that is no longer readable as a file (`unknown`).
+pub fn apply_drift(
+    conn: &Connection,
+    scope: &ScopeId,
+    root: &Path,
+    scanned: &[ChangedFile],
 ) -> Result<DriftReport, CodeGraphError> {
     let canonical = scope.to_string();
     let files: Vec<(i64, String, String)> = {
@@ -1045,6 +1278,10 @@ pub fn file_drift(
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?
     };
+    let scanned: HashMap<&str, &str> = scanned
+        .iter()
+        .map(|file| (file.path.as_str(), file.content_hash.as_str()))
+        .collect();
 
     let mut report = DriftReport {
         current: 0,
@@ -1053,19 +1290,23 @@ pub fn file_drift(
         unknown: 0,
     };
     for (id, path, stored_hash) in files {
-        let absolute = root.join(&path);
-        let drift = match fs::read(&absolute) {
-            Ok(bytes) => {
-                if sha256::hex(&bytes) == stored_hash {
-                    "current"
-                } else {
-                    "changed"
+        let drift = match scanned.get(path.as_str()) {
+            Some(scan_hash) if *scan_hash == stored_hash.as_str() => "current",
+            Some(_) => "changed",
+            // Not an indexable file this run. One `stat` — never a read — says
+            // whether it is gone or merely unreadable as a file.
+            None => match fs::metadata(root.join(&path)) {
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => "missing",
+                Ok(metadata) if metadata.is_file() => {
+                    // A regular file the scan did not report: the scan is this
+                    // run's authority, so there is no honest verdict. Never
+                    // `missing` (that would read as "deleted").
+                    "unknown"
                 }
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => "missing",
-            // Unreadable as a file (permissions, a directory at this path):
-            // never folded into `missing`, which would read as "deleted".
-            Err(_) => "unknown",
+                // A directory (or anything else) at a stored file's path, and
+                // any unreadable path: `unknown`, never `missing`.
+                _ => "unknown",
+            },
         };
         conn.execute(
             "UPDATE mq_files SET drift = ?2 WHERE id = ?1",
@@ -1079,4 +1320,19 @@ pub fn file_drift(
         }
     }
     Ok(report)
+}
+
+/// Standalone reconcile for a caller that has no scan batch of its own: it
+/// scans the tree first, then applies that batch's hashes.
+///
+/// `/sync` never comes through here (its planning step already hashed the tree,
+/// and [`apply_sync`] applies those hashes), so a request still hashes the tree
+/// exactly once.
+pub fn file_drift(
+    conn: &Connection,
+    scope: &ScopeId,
+    root: &Path,
+) -> Result<DriftReport, CodeGraphError> {
+    let scan = scan_changed_files(root, &[])?;
+    apply_drift(conn, scope, root, &scan.files)
 }

@@ -11,15 +11,15 @@ use common::{Daemon, expect_ok};
 use serde_json::Value;
 
 /// (1) `/health` answers 200 with the contract shape and the applied schema
-/// version (migration 009 = 9).
+/// version (migration 010 = 10).
 #[test]
-fn health_reports_ok_and_schema_version_9() {
+fn health_reports_ok_and_schema_version_10() {
     let temp = tempfile::tempdir().expect("temp dir");
     let daemon = Daemon::spawn(temp.path());
 
     let health = expect_ok(daemon.get("/health"));
     assert_eq!(health["ok"], Value::Bool(true));
-    assert_eq!(health["schema_version"], Value::from(9));
+    assert_eq!(health["schema_version"], Value::from(10));
     assert!(
         health["version"].as_str().is_some_and(|version| !version.is_empty()),
         "version literal: {health}"

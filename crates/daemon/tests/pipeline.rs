@@ -95,6 +95,17 @@ fn mark_stored_errors(daemon: &Daemon, path: &str, errors: i64) {
     assert_eq!(updated, 1, "exactly one stored row for {path}");
 }
 
+/// Stored parse-error count of one file.
+fn stored_errors(daemon: &Daemon, path: &str) -> i64 {
+    store(daemon)
+        .query_row(
+            "SELECT errors FROM mq_files WHERE path = ?1",
+            [path],
+            |row| row.get::<_, i64>(0),
+        )
+        .expect("read the stored parse-error count")
+}
+
 /// A warm sync has nothing to do on disk, so it must not parse: the stored row
 /// proves the symbol rows are exact and `parse_ms` collapses to zero, while
 /// every stored symbol and file row survives (no data loss).
@@ -180,9 +191,10 @@ fn changed_content_reparses_exactly_one_file_and_replaces_its_symbols() {
 }
 
 /// A stored parse failure (`errors > 0`) is retried even when the content hash
-/// still matches: the row is not trusted as exact.
+/// still matches, and the successful re-parse clears the counter — so the retry
+/// converges instead of re-parsing the file on every sync forever.
 #[test]
-fn a_stored_parse_error_is_retried_even_when_the_hash_matches() {
+fn a_stored_parse_error_is_retried_then_converges() {
     let temp = tempfile::tempdir().expect("temp dir");
     let repo = MiniRepo::new(temp.path());
     write_bulk_sources(&repo.root, BULK_FILES, BULK_SYMBOLS);
@@ -190,6 +202,7 @@ fn a_stored_parse_error_is_retried_even_when_the_hash_matches() {
 
     let cold = sync(&daemon, &repo.root);
     assert_eq!(cold["files_skipped"], 0, "the fixture is fully indexed first: {cold}");
+    let scanned = cold["files_scanned"].as_u64().expect("files_scanned");
 
     mark_stored_errors(&daemon, "src/b.ts", 3);
 
@@ -199,9 +212,19 @@ fn a_stored_parse_error_is_retried_even_when_the_hash_matches() {
         "the file with a stored parse error is parsed again: {retried}"
     );
     assert_eq!(
-        retried["files_persisted"], 0,
-        "its bytes are unchanged, so the write step still has nothing to write: {retried}"
+        retried["files_persisted"], 1,
+        "the successful re-parse writes the file row instead of skipping it: {retried}"
     );
+    assert_eq!(stored_errors(&daemon, "src/b.ts"), 0, "the counter is cleared: {retried}");
+
+    // Convergence: the recovered file is no longer retried on every sync.
+    let converged = sync(&daemon, &repo.root);
+    assert_eq!(
+        converged["files_parsed"], 0,
+        "the retry converged, so nothing is parsed again: {converged}"
+    );
+    assert_eq!(converged["files_skipped"], scanned, "{converged}");
+    assert_eq!(converged["files_persisted"], 0, "{converged}");
 }
 
 /// Every phase the `/sync` timing contract names, in response-key form.

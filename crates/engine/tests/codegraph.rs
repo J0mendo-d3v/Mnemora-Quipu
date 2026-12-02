@@ -25,8 +25,9 @@ use tempfile::{TempDir, tempdir};
 
 use engine::codegraph::{
     ChangedFile, CodeGraphError, Lang, MAX_FILES_PER_SYNC, MAX_SYMBOLS_PER_FILE,
-    MAX_UNRESOLVED_PER_FILE, ParsedFile, ParsedImport, ParsedSymbol, SymbolKind, Visibility,
-    file_drift, is_excluded, parse_file, persist, persist_batch, scan_changed_files,
+    MAX_UNRESOLVED_PER_FILE, ParsedFile, ParsedImport, ParsedSymbol, SymbolKind, SyncApplied,
+    SyncPlan, Visibility, apply_drift, apply_sync, file_drift, is_excluded, parse_file, persist,
+    persist_batch, plan_sync, scan_changed_files,
 };
 use engine::scope::ScopeId;
 use engine::store::Store;
@@ -211,22 +212,81 @@ fn count(store: &Store, table: &'static str) -> i64 {
         .expect("count rows")
 }
 
+/// Stored parse-error count of one file.
+fn stored_errors(store: &Store, scope: &ScopeId, path: &str) -> i64 {
+    store
+        .with_connection(|conn| {
+            conn.query_row(
+                "SELECT errors FROM mq_files WHERE scope_id = ?1 AND path = ?2",
+                params![scope.to_string(), path],
+                |row| row.get(0),
+            )
+        })
+        .expect("read stored errors")
+}
+
+/// Stored `(size, modified_at)` stat of one file.
+fn stored_stat(store: &Store, scope: &ScopeId, path: &str) -> (i64, Option<i64>) {
+    store
+        .with_connection(|conn| {
+            conn.query_row(
+                "SELECT size, modified_at FROM mq_files WHERE scope_id = ?1 AND path = ?2",
+                params![scope.to_string(), path],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+        })
+        .expect("read stored stat")
+}
+
+/// mtime of one file in nanoseconds since the Unix epoch (what the scan stores).
+fn mtime_nanos(path: &Path) -> i64 {
+    fs::metadata(path)
+        .expect("stat the fixture")
+        .modified()
+        .expect("mtime")
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("after the epoch")
+        .as_nanos() as i64
+}
+
+/// One full engine sync: plan on the read channel, parse outside every
+/// transaction, apply in one write transaction (the `/sync` sequence).
+fn sync_once(store: &Store, scope: &ScopeId, root: &Path) -> (SyncPlan, SyncApplied) {
+    let plan = store
+        .read_codegraph(|conn| plan_sync(conn, scope, root))
+        .expect("plan the sync");
+    let parsed: Vec<(ChangedFile, ParsedFile)> = plan
+        .to_parse
+        .iter()
+        .filter_map(|file| {
+            let lang = Lang::from_path(Path::new(&file.path))?;
+            let parsed = parse_file(&root.join(&file.path), &file.path, lang).expect("parse file");
+            Some((file.clone(), parsed))
+        })
+        .collect();
+    let applied = store
+        .write_codegraph(|tx| apply_sync(tx, scope, root, &plan, &parsed))
+        .expect("apply the sync");
+    (plan, applied)
+}
+
 // ---------------------------------------------------------------------------
 // Migration 005
 // ---------------------------------------------------------------------------
 
 /// Migration 005 applies on top of 004 and adds the code-graph DDL with its
 /// frozen vocabularies (D13: `fileDrift` states, deferred-ref lifecycle).
+/// Migration 010 adds the scan's stat column on top of it.
 #[test]
 fn migration_005_lands_on_top_of_004() {
     let (_dir, store) = open_store();
     assert_eq!(
         store.schema_version().expect("schema version"),
-        9,
-        "005 is applied (later additive migrations such as 006/007/008/009 also land on this open)"
+        10,
+        "005 is applied (later additive migrations such as 006/007/008/009/010 also land on this open)"
     );
 
-    let (migrations, tables, mutation_indexes) = store
+    let (migrations, tables, mutation_indexes, stat_columns) = store
         .with_connection(|conn| {
             let migrations: i64 =
                 conn.query_row("SELECT COUNT(*) FROM mq_schema_migrations", [], |r| r.get(0))?;
@@ -245,12 +305,22 @@ fn migration_005_lands_on_top_of_004() {
                 [],
                 |r| r.get(0),
             )?;
-            Ok((migrations, tables, mutation_indexes))
+            let stat_columns: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('mq_files')
+                 WHERE name = 'modified_at' AND \"notnull\" = 0",
+                [],
+                |r| r.get(0),
+            )?;
+            Ok((migrations, tables, mutation_indexes, stat_columns))
         })
         .expect("inspect code-graph schema");
-    assert_eq!(migrations, 9, "001 through 009 are each recorded once");
+    assert_eq!(migrations, 10, "001 through 010 are each recorded once");
     assert_eq!(tables, 3, "migration 005 created mq_files, mq_code_symbols, mq_unresolved_refs");
     assert_eq!(mutation_indexes, 4, "migration 005 created its four lookup indexes");
+    assert_eq!(
+        stat_columns, 1,
+        "migration 010 added the nullable mq_files.modified_at stat column"
+    );
 
     // Frozen vocabularies: a stored file starts `unknown` and any drift state
     // outside the four-value domain is rejected by the CHECK constraint.
@@ -792,6 +862,205 @@ fn file_drift_reconciles_current_changed_missing_and_unknown() {
 }
 
 // ---------------------------------------------------------------------------
+// Stat gate (D13 "size/mtime → sha256") and the one-hash-pass sync
+// ---------------------------------------------------------------------------
+
+/// The stat gate: when the stored `size` AND `modified_at` still match, the
+/// stored content hash is carried forward and the file is never read — and the
+/// moment the stat differs, the hash is recomputed and the edit is seen.
+#[test]
+fn stat_gate_carries_the_stored_hash_without_reading_the_file() {
+    let (_dir, store) = open_store();
+    let root = scratch();
+    let path = root.path();
+    // `return 1;` and `return 2;` are the same length: the rewrite below keeps
+    // the size identical, so only the stat gate can hide it.
+    put(path, "src/app.ts", "export function f() {\n  return 1;\n}\n");
+    let (cold, applied) = sync_once(&store, &acme(), path);
+    assert_eq!(cold.to_parse.len(), 1, "a cold sync parses the file: {cold:?}");
+    assert_eq!(applied.summary.files_persisted, 1, "the cold sync writes the rows");
+    let stored_hash = cold.scan.files[0].content_hash.clone();
+    assert_eq!(
+        stored_stat(&store, &acme(), "src/app.ts").1,
+        cold.scan.files[0].modified_at,
+        "the cold sync recorded the stat the gate will compare next time"
+    );
+    let symbols_before = symbols(&store, &acme(), "src/app.ts");
+    assert_eq!(symbols_before.len(), 1);
+
+    // Rewrite the file with the same byte length, then force the STORED stat to
+    // the new values while the stored hash keeps describing the old content:
+    // exactly the "size and mtime unchanged" state the gate is allowed to
+    // trust, and the only way to reach it deterministically in a test.
+    put(path, "src/app.ts", "export function f() {\n  return 2;\n}\n");
+    let disk_size = fs::metadata(path.join("src/app.ts")).expect("stat").len() as i64;
+    let disk_mtime = mtime_nanos(&path.join("src/app.ts"));
+    store
+        .write(|tx| {
+            tx.execute(
+                "UPDATE mq_files SET size = ?1, modified_at = ?2
+                 WHERE scope_id = ?3 AND path = 'src/app.ts'",
+                params![disk_size, disk_mtime, acme().to_string()],
+            )?;
+            Ok(())
+        })
+        .expect("force the stored stat to match the disk");
+
+    let (warm, applied) = sync_once(&store, &acme(), path);
+    assert_eq!(
+        warm.scan.files[0].content_hash, stored_hash,
+        "the gate carried the stored hash forward instead of reading the bytes"
+    );
+    assert_eq!(
+        warm.to_parse.len(),
+        0,
+        "the stored hash still matches the row, so nothing is parsed: {warm:?}"
+    );
+    assert_eq!(applied.summary.files_skipped, 1, "the file is reported as skipped");
+    assert_eq!(applied.summary.files_persisted, 0);
+    assert_eq!(
+        symbols(&store, &acme(), "src/app.ts"),
+        symbols_before,
+        "a gated file rewrites no symbol row"
+    );
+
+    // The documented trade-off is bounded: as soon as the stat differs, the
+    // hash is the authority and the edit is detected.
+    put(path, "src/app.ts", "export function f() {\n  return 222;\n}\n");
+    let ungated = changed_file(path, "src/app.ts");
+    let (edited, applied) = sync_once(&store, &acme(), path);
+    assert_eq!(
+        edited.scan.files[0].content_hash, ungated.content_hash,
+        "a changed stat is re-hashed (the gated scan agrees with a full read)"
+    );
+    assert_ne!(
+        edited.scan.files[0].content_hash, stored_hash,
+        "the real edit is detected"
+    );
+    assert_eq!(edited.to_parse.len(), 1, "the edited file is parsed again: {edited:?}");
+    assert_eq!(applied.summary.files_persisted, 1, "its rows are rewritten");
+}
+
+/// `modified_at` is persisted on the file row (the next run's gate input) and
+/// is the file's mtime in nanoseconds since the Unix epoch.
+#[test]
+fn modified_at_is_persisted_on_the_file_row() {
+    let (_dir, store) = open_store();
+    let root = scratch();
+    let path = root.path();
+    put(path, "src/app.ts", "export function f() { return 1; }\n");
+
+    let (plan, _applied) = sync_once(&store, &acme(), path);
+    let scanned = plan.scan.files[0].modified_at.expect("the scan records the mtime");
+    assert_eq!(
+        scanned,
+        mtime_nanos(&path.join("src/app.ts")),
+        "the scan reports the mtime in nanoseconds since the epoch"
+    );
+    let (size, stored) = stored_stat(&store, &acme(), "src/app.ts");
+    assert_eq!(stored, Some(scanned), "the scan's mtime is persisted on the file row");
+    assert_eq!(
+        size,
+        fs::metadata(path.join("src/app.ts")).expect("stat").len() as i64,
+        "the stored size is the raw byte length"
+    );
+}
+
+/// The drift reconcile uses the hashes the scan already computed instead of
+/// re-reading the tree: a scan hash that differs from the stored one is
+/// `changed`, one that matches is `current`, and a stored row the scan did not
+/// see is `missing` — all without a second hash pass.
+#[test]
+fn drift_uses_the_scan_hashes_without_re_hashing_the_tree() {
+    let (_dir, store) = open_store();
+    let root = scratch();
+    let path = root.path();
+    put(path, "src/app.ts", "export function f() { return 1; }\n");
+    let (plan, _applied) = sync_once(&store, &acme(), path);
+    let scanned = plan.scan.files[0].clone();
+
+    // The bytes on disk no longer match the stored hash, but this run's scan
+    // says they do: a reconcile that re-read the file would answer `changed`.
+    put(path, "src/app.ts", "export function f() { return 999; }\n");
+    let report = store
+        .write_codegraph(|tx| apply_drift(tx, &acme(), path, std::slice::from_ref(&scanned)))
+        .expect("reconcile from the scan hashes");
+    assert_eq!(report.current, 1, "the scan's hash is the verdict: {report:?}");
+    assert_eq!(drift(&store, &acme(), "src/app.ts").as_deref(), Some("current"));
+
+    // The other direction: a scan hash that differs from the stored one is
+    // `changed` while the disk still holds the indexed bytes.
+    let differing = vec![ChangedFile {
+        content_hash: "0".repeat(64),
+        ..scanned.clone()
+    }];
+    let report = store
+        .write_codegraph(|tx| apply_drift(tx, &acme(), path, &differing))
+        .expect("reconcile a differing scan hash");
+    assert_eq!(report.changed, 1, "a differing hash is drift 'changed': {report:?}");
+    assert_eq!(drift(&store, &acme(), "src/app.ts").as_deref(), Some("changed"));
+
+    // A stored row the scan did not see and that is gone from disk is `missing`:
+    // the scan's absence is the delete evidence, so no extra read is needed.
+    fs::remove_file(path.join("src/app.ts")).expect("remove the fixture");
+    let report = store
+        .write_codegraph(|tx| apply_drift(tx, &acme(), path, &[]))
+        .expect("reconcile an unseen stored row");
+    assert_eq!(report.missing, 1, "a stored row absent from the scan is 'missing': {report:?}");
+    assert_eq!(drift(&store, &acme(), "src/app.ts").as_deref(), Some("missing"));
+}
+
+/// A stored parse failure is retried, the successful re-parse clears
+/// `mq_files.errors`, and the retry then converges: the next sync does not
+/// parse the file again.
+#[test]
+fn a_successful_reparse_clears_the_error_count_and_converges() {
+    let (_dir, store) = open_store();
+    let root = scratch();
+    let path = root.path();
+    put(path, "src/app.ts", "export function f() { return 1; }\n");
+    let (cold, applied) = sync_once(&store, &acme(), path);
+    assert_eq!(cold.to_parse.len(), 1);
+    assert_eq!(applied.summary.files_persisted, 1);
+    assert_eq!(stored_errors(&store, &acme(), "src/app.ts"), 0);
+
+    // A row that failed last time must not be trusted as exact.
+    store
+        .write(|tx| {
+            tx.execute("UPDATE mq_files SET errors = 3 WHERE path = 'src/app.ts'", [])?;
+            Ok(())
+        })
+        .expect("seed a stored parse failure");
+
+    let (retried, applied) = sync_once(&store, &acme(), path);
+    assert_eq!(
+        retried.to_parse.len(),
+        1,
+        "a stored parse failure is retried even when the hash matches: {retried:?}"
+    );
+    assert_eq!(
+        applied.summary.files_persisted, 1,
+        "the successful re-parse writes the file row instead of skipping it"
+    );
+    assert_eq!(
+        stored_errors(&store, &acme(), "src/app.ts"),
+        0,
+        "the successful re-parse clears the stored error count"
+    );
+    assert_eq!(symbols(&store, &acme(), "src/app.ts").len(), 1, "the fresh symbol row is kept");
+
+    // Convergence: the retry no longer loops, because the counter is gone.
+    let (converged, applied) = sync_once(&store, &acme(), path);
+    assert_eq!(
+        converged.to_parse.len(),
+        0,
+        "a second sync does NOT re-parse the recovered file: {converged:?}"
+    );
+    assert_eq!(applied.summary.files_skipped, 1);
+    assert_eq!(applied.summary.files_persisted, 0);
+}
+
+// ---------------------------------------------------------------------------
 // Rename-tolerant identity (D13)
 // ---------------------------------------------------------------------------
 
@@ -877,6 +1146,7 @@ fn caps_reject_honestly_without_partial_rows() {
         path: "src/big.ts".to_owned(),
         size: 10,
         content_hash: "hash-big".to_owned(),
+        modified_at: None,
     };
 
     let over_symbols = parsed(
@@ -916,6 +1186,7 @@ fn caps_reject_honestly_without_partial_rows() {
             path: format!("src/f{i}.ts"),
             size: 0,
             content_hash: String::new(),
+            modified_at: None,
         })
         .collect();
     let error = store
