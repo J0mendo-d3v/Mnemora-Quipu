@@ -369,29 +369,78 @@ fn concurrent_open_migrate_is_serialized_by_migrate_lock() {
     );
 }
 
-/// Local-file-permission rule (R1-local-db-file-permissions): umask defaults
-/// must not leave the private store readable by other local users — the data
-/// directory ends up `0o700` and the database file `0o600`.
+/// Local-file-permission rule (R1-local-db-file-permissions, JD-A-001): the
+/// store tightens only what it owns. A data directory the caller supplied
+/// already-existing keeps its mode untouched (no chmod, no failure); the
+/// database file itself — always the store's own — is still restricted to
+/// `0o600` even when it pre-existed world-readable.
 #[cfg(unix)]
 #[test]
-fn data_dir_and_db_file_permissions_are_restricted() {
+fn existing_data_dir_mode_is_untouched_and_db_file_restricted() {
     use std::os::unix::fs::PermissionsExt;
 
     let dir = tempdir().expect("system temp dir");
-    // Start permissive so the assertion proves the store tightens the paths
-    // instead of inheriting a mode the owner never had to set.
+    // Start permissive so the assertion proves the store did NOT silently
+    // narrow a directory it did not create (the JD-A-001 regression).
     fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755)).expect("relax data dir");
     let path = dir.path().join("mnemora.db");
     fs::write(&path, b"").expect("pre-create a world-readable db file");
     fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).expect("relax db file");
 
-    let store = Store::open(&path).expect("open");
+    let store = Store::open(&path).expect("opening on an existing directory must not chmod it");
     let dir_mode = fs::metadata(dir.path()).expect("data dir metadata").permissions().mode() & 0o777;
     let db_mode = fs::metadata(&path).expect("db file metadata").permissions().mode() & 0o777;
-    assert_eq!(dir_mode, 0o700, "the data directory is owner-only");
+    assert_eq!(dir_mode, 0o755, "a pre-existing data directory keeps its mode");
     assert_eq!(db_mode, 0o600, "the database file is owner-only");
     assert_eq!(store.schema_version().expect("schema version"), 8, "the store is still migrated");
     store.close().expect("close");
+}
+
+/// Local-file-permission rule (R1, JD-A-001): a data directory this open call
+/// itself creates ends up `0o700` (owner-only), and its database file `0o600`.
+#[cfg(unix)]
+#[test]
+fn created_data_dir_and_db_file_permissions_are_restricted() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempdir().expect("system temp dir");
+    let data_dir = dir.path().join("created");
+    let path = data_dir.join("mnemora.db");
+    assert!(!data_dir.exists(), "the store must create this data directory");
+
+    let store = Store::open(&path).expect("open");
+    let dir_mode = fs::metadata(&data_dir).expect("created dir metadata").permissions().mode() & 0o777;
+    let db_mode = fs::metadata(&path).expect("db file metadata").permissions().mode() & 0o777;
+    assert_eq!(dir_mode, 0o700, "a directory the store created is owner-only");
+    assert_eq!(db_mode, 0o600, "the database file is owner-only");
+    assert_eq!(store.schema_version().expect("schema version"), 8, "the store is still migrated");
+    store.close().expect("close");
+}
+
+/// Local-file-permission rule (R1, JD-A-001): when the data directory is
+/// genuinely unusable, the error names the failing operation and the path
+/// instead of a bare `io: permission denied`.
+#[cfg(unix)]
+#[test]
+fn unusable_data_dir_error_names_operation_and_path() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempdir().expect("system temp dir");
+    // Unwritable parent: the store must create `missing` inside it and cannot.
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o555)).expect("read-only parent");
+    let data_dir = dir.path().join("missing");
+    let path = data_dir.join("mnemora.db");
+
+    let result = Store::open(&path);
+    // Restore the mode first so tempdir cleanup works even on failure.
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755)).expect("restore parent");
+
+    let err = result.expect_err("a read-only parent must fail the open");
+    let message = err.to_string();
+    assert!(
+        message.contains("create_dir_all") && message.contains("missing"),
+        "error must name the operation and path, got: {message}"
+    );
 }
 
 /// Startup-lock rule (R4-shared-lock-file-cross-db): the startup lock is keyed

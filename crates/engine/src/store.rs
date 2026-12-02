@@ -25,10 +25,13 @@
 //!   re-reads the applied version under it and no-ops. The file records its
 //!   owner (`<pid> <ms>`) so a lock abandoned by a killed migrator is broken
 //!   instead of blocking the store forever.
-//! - Local privacy: on Unix the data directory is restricted to `0o700` and the
-//!   database file (plus any `-wal`/`-shm` sidecar) to `0o600`, so the private
-//!   scopes are not world-readable under default umask. Other platforms keep
-//!   their own default ACL model and are left alone.
+//! - Local privacy: on Unix a data directory the store itself creates is
+//!   restricted to `0o700` and the database file (plus any `-wal`/`-shm`
+//!   sidecar) to `0o600`, so the private scopes are not world-readable under
+//!   default umask. A data directory that already exists is left untouched —
+//!   the store never changes the permissions of a directory it did not create
+//!   (JD-A-001). Other platforms keep their own default ACL model and are
+//!   left alone.
 
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -102,9 +105,21 @@ impl Store {
         lock_timeout: Duration,
     ) -> Result<Store, StoreError> {
         // Engram RE §2.2 step 2: ensure the data directory exists.
+        // Privacy tightening applies only to a directory this open call itself
+        // created: `create_dir_all` also succeeds on pre-existing directories,
+        // and chmod'ing one the store did not create (the caller's project
+        // directory, `$HOME`, a root-provisioned shared data dir) would
+        // silently narrow or break it (JD-A-001). Creation is detected by
+        // checking existence before the create; a directory created between
+        // the check and the create is simply left at its creator's mode.
         if let Some(data_dir) = db_path.parent() {
-            if !data_dir.as_os_str().is_empty() {
-                fs::create_dir_all(data_dir)?;
+            if !data_dir.as_os_str().is_empty() && !data_dir.exists() {
+                if let Err(err) = fs::create_dir_all(data_dir) {
+                    return Err(StoreError::Io(std::io::Error::other(format!(
+                        "create_dir_all {}: {err}",
+                        data_dir.display()
+                    ))));
+                }
                 restrict_dir_permissions(data_dir)?;
             }
         }
@@ -294,7 +309,9 @@ pub fn migrate_lock_path(db_path: &Path) -> PathBuf {
     db_path.parent().unwrap_or_else(|| Path::new("")).join(name)
 }
 
-/// Restrict the data directory to owner-only access (`0o700`).
+/// Restrict a data directory this store itself created to owner-only access
+/// (`0o700`). Never called on a pre-existing directory: the store must not
+/// change the permissions of a directory it did not create (JD-A-001).
 #[cfg(unix)]
 fn restrict_dir_permissions(data_dir: &Path) -> Result<(), StoreError> {
     use std::os::unix::fs::PermissionsExt;
