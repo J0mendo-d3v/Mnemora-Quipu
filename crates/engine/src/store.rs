@@ -16,11 +16,16 @@
 //!   `Store::with_raw_connection` is the documented escape hatch for fixtures
 //!   and migrations.
 //! - Re-entrancy (JD-B-003): that one connection mutex is not reentrant, so
-//!   `read`, `write`, `write_knowledge` and `write_codegraph` record on the
-//!   calling thread that an access is in progress and refuse a second access
-//!   started from inside the first with `StoreError::ReentrantAccess` instead
-//!   of waiting forever on a lock the same thread holds. The mark is cleared on
-//!   every exit path, unwinding included.
+//!   every channel reachable through `&Store` that takes it — `read`, `write`,
+//!   `write_knowledge`, `write_codegraph`, `schema_version` and
+//!   `with_raw_connection` (including its `with_connection` alias) — records on
+//!   the calling thread that an access is in progress and refuses a second
+//!   access started from inside the first with `StoreError::ReentrantAccess`
+//!   instead of waiting forever on a lock the same thread holds. The mark is
+//!   cleared on every exit path, unwinding included. `Store::close` consumes
+//!   the store, so it cannot be reached from inside a closure holding `&Store`,
+//!   and `Store::open` probes the version on its own not-yet-shared connection
+//!   before any `Store` exists to nest into.
 //! - Migrations are versioned SQL files compiled into the binary with
 //!   `include_str!` and applied in their own `BEGIN IMMEDIATE` transaction
 //!   each. Before any migration work the process takes an exclusive startup
@@ -215,7 +220,14 @@ impl Store {
     }
 
     /// Latest migration version applied to this database (0 when none).
+    ///
+    /// A probe started from inside an access already running on this thread
+    /// fails with [`StoreError::ReentrantAccess`]: it takes the same connection
+    /// mutex. [`Store::open`] does not come through here — it reads the version
+    /// from its own not-yet-shared connection through the migrations helper, so
+    /// the open path stays unguarded without weakening this public method.
     pub fn schema_version(&self) -> Result<i64, StoreError> {
+        let _access = AccessGuard::enter()?;
         let conn = self.connection()?;
         migrations::schema_version(&conn)
     }
@@ -255,17 +267,22 @@ impl Store {
     /// Escape hatch for test fixtures and migrations: raw access to the
     /// underlying connection. Writes performed here bypass the `BEGIN
     /// IMMEDIATE` single-writer channel — prefer [`Store::read`] or
-    /// [`Store::write`].
+    /// [`Store::write`]. It still takes the shared connection mutex, so a raw
+    /// access started from inside an access already running on this thread
+    /// fails with [`StoreError::ReentrantAccess`] like every other channel.
     pub fn with_raw_connection<T>(
         &self,
         f: impl FnOnce(&rusqlite::Connection) -> rusqlite::Result<T>,
     ) -> Result<T, StoreError> {
+        let _access = AccessGuard::enter()?;
         let conn = self.connection()?;
         f(&conn).map_err(StoreError::Sqlite)
     }
 
     /// The pre-`read` name of [`Store::with_raw_connection`], kept so existing
-    /// fixtures and callers compile: same raw access, same caveat.
+    /// fixtures and callers compile: same raw access, same caveat, and the same
+    /// [`StoreError::ReentrantAccess`] fail-fast inherited through that
+    /// delegation.
     pub fn with_connection<T>(
         &self,
         f: impl FnOnce(&rusqlite::Connection) -> rusqlite::Result<T>,

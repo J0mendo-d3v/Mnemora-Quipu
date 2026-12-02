@@ -333,6 +333,88 @@ fn nested_read_fails_fast() {
     assert_eq!(again, 0, "a later access on the same thread is not blocked");
 }
 
+/// Re-entrancy rule (JD-B-003): `schema_version` takes the same connection
+/// mutex, so a version probe started inside a `write` closure on this thread must
+/// report `ReentrantAccess` immediately instead of blocking forever on a lock the
+/// same thread already holds; the outer write still commits.
+#[test]
+fn schema_version_inside_access_fails_fast() {
+    let (_dir, path) = temp_db();
+    let store = Arc::new(Store::open(&path).expect("open"));
+    let nested = Arc::clone(&store);
+
+    let (nested_result, again) = access_within_bound(Arc::clone(&store), move |store| {
+        // Returned as data, not `?`: the nested outcome is the assertion below,
+        // and the outer write must still commit.
+        let nested_result = store.write(|tx| {
+            tx.execute(
+                "INSERT INTO mq_scopes (owner_user_id, visibility_policy, sync_policy)
+                 VALUES (?1, ?2, ?3)",
+                params!["user-a", "private", "local"],
+            )?;
+            Ok(nested.schema_version())
+        })?;
+        // A second access on the same thread after the rejected probe.
+        let again = store.schema_version()?;
+        Ok((nested_result, again))
+    })
+    .expect("the outer write commits and the version probe works again afterwards");
+
+    match nested_result {
+        Err(StoreError::ReentrantAccess) => {}
+        Ok(version) => panic!("schema_version inside a write returned {version}, not a fail-fast"),
+        Err(other) => panic!("expected StoreError::ReentrantAccess, got: {other:?}"),
+    }
+    assert_eq!(again, 8, "a version probe outside any access still works");
+}
+
+/// Re-entrancy rule (JD-B-003): the raw accessor and its `with_connection` alias
+/// take the same connection mutex, so calling either from inside a `write`
+/// closure on this thread returns `ReentrantAccess` promptly — the escape hatch
+/// is still an access, not a way around the guard.
+#[test]
+fn raw_connection_inside_access_fails_fast() {
+    let (_dir, path) = temp_db();
+    let store = Arc::new(Store::open(&path).expect("open"));
+    let nested_raw = Arc::clone(&store);
+    let nested_alias = Arc::clone(&store);
+
+    let (raw_result, alias_result, again) =
+        access_within_bound(Arc::clone(&store), move |store| {
+            let (raw_result, alias_result) = store.write(|tx| {
+                tx.execute(
+                    "INSERT INTO mq_scopes (owner_user_id, visibility_policy, sync_policy)
+                     VALUES (?1, ?2, ?3)",
+                    params!["user-a", "private", "local"],
+                )?;
+                let raw_result = nested_raw.with_raw_connection(|conn| {
+                    conn.query_row("SELECT 1", [], |r| r.get::<_, i64>(0))
+                });
+                let alias_result = nested_alias.with_connection(|conn| {
+                    conn.query_row("SELECT 1", [], |r| r.get::<_, i64>(0))
+                });
+                Ok((raw_result, alias_result))
+            })?;
+            let again = store.with_raw_connection(|conn| {
+                conn.query_row("SELECT COUNT(*) FROM mq_scopes", [], |r| r.get::<_, i64>(0))
+            })?;
+            Ok((raw_result, alias_result, again))
+        })
+        .expect("the outer write commits and the raw accessor works again afterwards");
+
+    match raw_result {
+        Err(StoreError::ReentrantAccess) => {}
+        Ok(value) => panic!("with_raw_connection inside a write returned {value}, not a fail-fast"),
+        Err(other) => panic!("expected StoreError::ReentrantAccess, got: {other:?}"),
+    }
+    match alias_result {
+        Err(StoreError::ReentrantAccess) => {}
+        Ok(value) => panic!("with_connection inside a write returned {value}, not a fail-fast"),
+        Err(other) => panic!("expected StoreError::ReentrantAccess, got: {other:?}"),
+    }
+    assert_eq!(again, 1, "the outer write committed exactly one scope");
+}
+
 /// Re-entrancy rule (JD-B-003), panic exit path: a closure that panics must not
 /// leave the thread permanently marked "inside". Unwinding drops the depth
 /// guard, so the next access on that thread reaches the connection and reports
