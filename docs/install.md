@@ -1,0 +1,129 @@
+# Install and run Mnemora-Quipu
+
+For a checkout you already have. Paths are relative to the repo root; every command below is checked against
+`crates/daemon/src/main.rs` (CLI), `crates/daemon/src/api.rs` (routes) and `tools/typescript/src/` (extension).
+
+## 1. Build and run the daemon
+
+```bash
+cargo build -p daemon
+./target/debug/mnemora run      # foreground: prints the pid, then the listening URL
+
+./target/debug/mnemora ps             # pid + /health probe; exit 1 when down
+./target/debug/mnemora stop           # graceful stop, removes the pidfile
+./target/debug/mnemora logs -f        # follow ~/.mnemora/mnemora.log
+./target/debug/mnemora doctor         # the /doctor checks; needs no daemon
+./target/debug/mnemora doctor --json  # raw payload; exit 1 if a check fails
+```
+
+Defaults: port **7461**, bind **127.0.0.1** (loopback only), data dir **`~/.mnemora/data`**; the pidfile, log and
+stop flag live in `~/.mnemora/` (`mnemora.pid`, `mnemora.log`, `mnemora.stop`). Start it from the directory to
+serve: the scope and `/sync`'s default root come from that cwd. Flags: `--port N`, `--bind ADDR`, `--data-dir DIR`,
+`--mnemora-url URL`, `--log-level error|warn|info|debug`.
+
+## 2. Verify it is healthy
+
+```bash
+curl -s localhost:7461/health
+curl -s localhost:7461/status
+curl -s localhost:7461/doctor
+curl -s "localhost:7461/metrics?since=2026-12-01T00:00:00Z"
+```
+
+`/health` is liveness only (`{ok, version, schema_version}`). `/status` adds `daemon`, `db_path`, `scope`,
+`healthy`, `port`, `uptime`, `migrations_applied`, `jobs{queued,running,failed}`, `engram.last_run_at`.
+`/doctor` is `{ok, scope, checks:[{name,status,detail}]}` over eight checks: `db_integrity`, `migrations`,
+`stale_lock`, `orphan_refs`, `stuck_jobs`, `engram`, `context7`, `disk`. `/metrics?since=<rfc3339>` returns
+per-operation `count/avg/p50/p95/max` for the window (`since` defaults to the last 24 h; at most 40 series).
+
+**`fail`** means the store or schema is broken (today only `db_integrity` and `migrations` fail): `/doctor` reports
+`ok:false` and `mnemora doctor` exits 1. **`warn`** means degraded but usable (`orphan_refs`, `stuck_jobs`, an
+unreachable optional dependency, low disk): `ok:true`, exit 0.
+
+## 3. Install the pi extension
+
+The package is `tools/typescript`: name `mnemora-quipu`, entry `./src/main.ts` (loaded through jiti; it
+re-exports the plain-ESM `src/*.js`, so nothing is compiled), bin `mnemora-quipu-mcp` → `dist/mcp.js`.
+
+Use **pnpm only**: `packageManager: pnpm@12.25.1` pins it (Corepack honours the pin), `.npmrc` records the
+determinism rationale, and a `preinstall` guard rejects npm/yarn. Runtime dependencies are zero (only the
+`@types/node` dev dep), so the extension needs no build:
+
+```bash
+cd tools/typescript
+pnpm install
+pnpm test        # 32 tests
+```
+
+Install it into pi — the local path is what works today:
+
+```bash
+pi install /absolute/path/to/Mnemora-Quipu/tools/typescript
+pi list          # confirm it is configured
+```
+
+`pi install` records the declaration in `~/.pi/agent/settings.json` (a `packages` entry) and a local source loads
+from that path without being copied, so nothing is written inside pi's own installation tree. The published form,
+`pi install npm:mnemora-quipu@0.1.0`, works only once the package is on npm; this repo has no publish step, so use
+the path form. Default target `http://127.0.0.1:7461`; override it with `MNEMORA_QUIPU_URL`.
+
+## 4. First real use
+
+Run the daemon in the repo to index, then let the agent drive the tools (`quipu_brief`, `quipu_link`,
+`quipu_graph_query`, `quipu_code_map`, `quipu_status`, `quipu_lifecycle` are the other six, already registered):
+
+- `quipu_sync` — index the code graph (`POST /sync`). `{"mode":"incremental"}` (or `"full"`: both run the same
+  content-hash reconcile today); the root defaults to the daemon's cwd, `{"root":"/abs/path"}` overrides it. The
+  schema also accepts `paths`, but `/sync` ignores it today: it syncs the whole root.
+- `quipu_capture` — record one decision (`POST /capture`):
+  `{"text":"…","why":"…","where":"crates/daemon/src/api.rs","evidence":["docs/plan.md"],"operation_id":"dec-1"}`
+  → `{fact_id, class, created, lifecycle_state, derived_freshness, …}`; `operation_id` is the idempotency key, so
+  a retry never duplicates.
+- `quipu_search` — previews and ids first (`GET /search`): `{"query":"stale lock"}` →
+  `{rows:[{kind,id,label,score}],truncated,bytes}`.
+- `quipu_trace` — provenance plus the freshness verdict (`GET /trace/{id}`): `{"fact_id":1}` → `verdict`
+  (`active|needs_review|orphaned|superseded`), `reason`, `evidences[]`, `bridge[]`.
+- `quipu_review` — the queue (`POST /review`): `{"action":"list"}` → `{candidates:[…]}`; decide with
+  `{"action":"accept","candidate_id":1}` or `"reject"` (it never auto-merges).
+
+## 5. Reading the three extension states
+
+- **ok** — chip `quipu · online`; widget `Quipu · <scope>`, then `facts N · nodes N · edges N`,
+  `review N pending`, `sync <age>` (`sin datos todavía` while the graph is still empty).
+- **degraded** — chip `quipu · degraded: <check names>`; the widget adds a `degraded · …` line with the age of the
+  failure. `/status` always reports `healthy:true` today, so degradation comes from `/doctor` checks (`warn` or
+  `fail`), fetched on demand.
+- **offline** — chip `quipu · offline`; widget `Quipu` + `offline since <age>`.
+
+`/quipu doctor` opens the panel with the eight checks (`↑↓` move, `q` close); `/quipu` alone (or `ctrl+q`) opens
+the review queue. Routine refreshes never call `/doctor`.
+
+## 6. Uninstall / reset
+
+```bash
+./target/debug/mnemora stop
+pi remove /absolute/path/to/Mnemora-Quipu/tools/typescript
+rm -rf ~/.mnemora
+```
+
+`pi remove` deletes the entry it created in `~/.pi/agent/settings.json`; if you added it by hand, delete that one
+`packages` entry instead. `~/.mnemora` holds only this daemon's SQLite database, pidfile and log. Engram is
+untouched: the reader in `crates/engine/src/engram_reader.rs` only issues HTTP GETs against Engram
+(`http://127.0.0.1:7437` by default) and never writes to it.
+
+## 7. Troubleshooting
+
+- **`~/.mnemora/data/.mnemora.db.migrate.lock` left behind** — the startup migration lock (`pid unix_millis`); it
+  is stale when its owner pid is dead or it is older than 120 s, and the next open breaks it. `mnemora doctor`
+  reports `warn stale_lock` for a lock it judges abandoned; if `mnemora ps` reports nothing running, it is safe to
+  remove.
+- **"database is locked"** — one SQLite writer per database, `busy_timeout` 5 s; a second opener (`mnemora doctor`,
+  a second daemon on the same `--data-dir`) can hit it. Wait and retry; `mnemora run` itself refuses to start while
+  a healthy instance answers on the recorded URL.
+- **`engram` check degraded** — the optional Engram reader cannot reach its base URL. Engram is optional: capture,
+  search, trace and review keep working.
+- **`context7 … not probed`** — the probe is hand-rolled over std, which cannot speak TLS, so an `https://` base is
+  reported `ok` with that note instead of a guess. Point `MNEMORA_CONTEXT7_URL` at an `http://` mirror for a probe.
+- **Log** — `~/.mnemora/mnemora.log` (state files live in the data dir's parent), lines of
+  `<rfc3339> <LEVEL> <request_id> <message>`, rotated to `mnemora.log.1` past 8 MiB; `mnemora logs -f` follows it,
+  `--log-level`/`MNEMORA_LOG_LEVEL` widen it.

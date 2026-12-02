@@ -10,12 +10,41 @@
  * a published SDK surface.
  */
 
-// ── Daemon wire shapes (future HTTP daemon; engine structs are the source) ──
+// ── Daemon wire shapes (the local HTTP daemon; engine structs are the source) ──
 
 /** Result of one daemon HTTP call. Never thrown, always resolved. */
 export type DaemonResult<T = unknown> =
   | { ok: true; data: T }
   | { ok: false; offline: boolean; error: string; status?: number; data?: unknown };
+
+/** Client-side health states (`HEALTH` in src/daemon.js): unknown → ok | degraded | offline. */
+export type HealthState = "unknown" | "ok" | "degraded" | "offline";
+
+/** The frozen `HEALTH` constant (src/daemon.js). */
+export const HEALTH: {
+  readonly unknown: "unknown";
+  readonly ok: "ok";
+  readonly degraded: "degraded";
+  readonly offline: "offline";
+};
+
+/**
+ * The frozen endpoint map (`ENDPOINTS` in src/daemon.js). `{id}` is substituted
+ * by the client (`/trace/{id}` → `/trace/42`).
+ */
+export interface Endpoints {
+  summary: string;
+  capture: string;
+  link: string;
+  search: string;
+  trace: string;
+  graphQuery: string;
+  sync: string;
+  review: string;
+  status: string;
+  /** GET /doctor — the heavy self-diagnosis; fetched on demand only. */
+  doctor: string;
+}
 
 export interface Totals {
   facts: number;
@@ -117,6 +146,25 @@ export interface StatusPayload {
   [key: string]: unknown;
 }
 
+/** GET /doctor — `doctor_report` from crates/daemon/src/api.rs (`mnemora doctor`). */
+export interface DoctorPayload {
+  /** False only when some check is `fail`: a `warn` still counts as ok. */
+  ok: boolean;
+  scope: string;
+  checks: Array<{ name: string; status: "ok" | "warn" | "fail"; detail: string }>;
+}
+
+/**
+ * Snapshot of the tracked health (`client.health()`, src/daemon.js); never
+ * throws. `lastError` remembers what broke the state until the daemon is clean.
+ */
+export interface HealthSnapshot {
+  state: HealthState;
+  /** Names of the `/doctor` checks currently `warn`/`fail`, in payload order. */
+  reasons: string[];
+  lastError: { kind: "offline" | "status" | "doctor"; message: string; at: number } | null;
+}
+
 /** The shared client surface (src/daemon.js). */
 export interface DaemonClient {
   baseUrl: string;
@@ -129,7 +177,10 @@ export interface DaemonClient {
   graphQuery(query: Record<string, unknown>): Promise<DaemonResult<GraphQueryPayload>>;
   sync(body: Record<string, unknown>): Promise<DaemonResult<SyncPayload>>;
   review(body: Record<string, unknown>): Promise<DaemonResult<ReviewPayload>>;
+  /** Snapshot of the tracked health for the footer chip and widget. */
+  health(): HealthSnapshot;
   status(query?: Record<string, unknown>): Promise<DaemonResult<StatusPayload>>;
+  doctor(query?: Record<string, unknown>): Promise<DaemonResult<DoctorPayload>>;
 }
 
 // ── pi extension API (documented subset) ──
