@@ -3,8 +3,10 @@
 //! ## `/sync` — one sequential, filesystem-first pipeline
 //!
 //! 1. [`codegraph::scan_changed_files`] hashes the indexable files (D13).
-//! 2. [`codegraph::persist_batch`] parses/persists them in one
+//! 2. The batch is parsed and persisted in one
 //!    `BEGIN IMMEDIATE` transaction (rename-tolerant symbols, deferred refs).
+//!    The engine's `persist_batch` fuses parse and persist, so the daemon
+//!    mirrors that step here to time the two phases separately.
 //! 3. [`codegraph::file_drift`] reconciles the stored rows against the
 //!    filesystem (freshness, never deletion).
 //! 4. Every manifest the registry parses is synced through
@@ -16,6 +18,14 @@
 //!    degrades to a reported note (never a failed sync).
 //! 6. [`engram_reader::sweep_orphans`] refreshes the evidence chain; an offline
 //!    reader is fail-open (reported note, nothing marked).
+//!
+//! Every `/sync` answer carries `timings`, one wall-clock measurement per
+//! sequential phase (`scan_ms`, `parse_ms`, `persist_ms`, `drift_ms`,
+//! `manifests_ms`, `git_ms`, `engram_sweep_ms`, `jobs_ms`) plus `total_ms`.
+//! The same values are appended as `sync.phase.<name>.duration_ms` metrics;
+//! `sync.duration_ms` stays the whole-pipeline total so history is comparable.
+//! `jobs_ms` is zero on `/sync`: this request only enqueues `evidence_fetch`
+//! rows (D27-PA3), while `/jobs/run` executes them.
 //!
 //! Network work is never inside a transaction: `/sync` only enqueues
 //! `evidence_fetch` rows, and [`run_next_job`] executes a dequeued one after
@@ -33,7 +43,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use context7::Context7Client;
 use engine::codegraph;
@@ -107,6 +117,87 @@ fn relative_string(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
 }
 
+/// One `/sync` phase's wall time. The phases run sequentially, so each span is
+/// exclusive; `persist` includes the transaction envelope around the writes.
+#[derive(Debug, Default, Clone, Copy)]
+struct PhaseTimings {
+    scan: Duration,
+    parse: Duration,
+    persist: Duration,
+    drift: Duration,
+    manifests: Duration,
+    git: Duration,
+    engram_sweep: Duration,
+    jobs: Duration,
+}
+
+impl PhaseTimings {
+    fn millis(duration: Duration) -> f64 {
+        duration.as_millis() as f64
+    }
+
+    /// The documented additive `/sync` field; existing keys are untouched.
+    /// Integer milliseconds match the existing `sync.duration_ms` resolution.
+    fn json(self, total: Duration) -> Value {
+        json!({
+            "scan_ms": Self::millis(self.scan) as u64,
+            "parse_ms": Self::millis(self.parse) as u64,
+            "persist_ms": Self::millis(self.persist) as u64,
+            "drift_ms": Self::millis(self.drift) as u64,
+            "manifests_ms": Self::millis(self.manifests) as u64,
+            "git_ms": Self::millis(self.git) as u64,
+            "engram_sweep_ms": Self::millis(self.engram_sweep) as u64,
+            "jobs_ms": Self::millis(self.jobs) as u64,
+            "total_ms": Self::millis(total) as u64,
+        })
+    }
+}
+
+/// Parse + persist one scan batch inside the caller's transaction, returning
+/// the parse span separately from the whole (persist) span.
+///
+/// Mirrors [`codegraph::persist_batch`] step for step — same cap, same Lang
+/// filter, same summary accumulation — because that engine helper fuses
+/// parsing and persistence; `/sync` must report both phases without changing
+/// engine behavior.
+fn persist_scanned(
+    tx: &rusqlite::Transaction<'_>,
+    root: &Path,
+    scope: &ScopeId,
+    files: &[codegraph::ChangedFile],
+) -> Result<(codegraph::SyncSummary, Duration), codegraph::CodeGraphError> {
+    if files.len() > codegraph::MAX_FILES_PER_SYNC {
+        return Err(codegraph::CodeGraphError::TooManyFiles {
+            count: files.len(),
+            cap: codegraph::MAX_FILES_PER_SYNC,
+        });
+    }
+    let mut summary = codegraph::SyncSummary {
+        files_persisted: 0,
+        files_skipped: 0,
+        symbols: 0,
+        unresolved: 0,
+    };
+    let mut parse_time = Duration::ZERO;
+    for file in files {
+        let Some(lang) = codegraph::Lang::from_path(Path::new(&file.path)) else {
+            continue;
+        };
+        let parse_started = Instant::now();
+        let parsed = codegraph::parse_file(&root.join(&file.path), &file.path, lang)?;
+        parse_time += parse_started.elapsed();
+        let outcome = codegraph::persist(tx, scope, file, &parsed)?;
+        if outcome.skipped {
+            summary.files_skipped += 1;
+        } else {
+            summary.files_persisted += 1;
+        }
+        summary.symbols += outcome.symbols_written + outcome.reused;
+        summary.unresolved += outcome.unresolved_written;
+    }
+    Ok((summary, parse_time))
+}
+
 /// `mode` is accepted for the T9 contract ("incremental" | "full"); both run
 /// the same filesystem-first reconcile, and the per-file skip is driven by the
 /// stored content hash (D13), never by the mode string.
@@ -124,9 +215,12 @@ pub fn run_sync(
     }
     let started = Instant::now();
     let mut notes: Vec<String> = Vec::new();
+    let mut timings = PhaseTimings::default();
 
     // 1. Filesystem-first scan (D13: never `git status`).
+    let scan_started = Instant::now();
     let scan = codegraph::scan_changed_files(root, &[])?;
+    timings.scan = scan_started.elapsed();
     let files = scan.files;
     if scan.unreadable > 0 {
         notes.push(format!(
@@ -135,15 +229,25 @@ pub fn run_sync(
         ));
     }
 
-    // 2. Parse + persist in one code-graph transaction; 3. reconcile drift.
-    let summary = state
+    // 2. Parse + persist in one code-graph transaction. The parse span is the
+    // file parsing itself; persist is the rest of the transaction envelope.
+    let codegraph_started = Instant::now();
+    let (summary, parse_time) = state
         .store
-        .write_codegraph(|tx| codegraph::persist_batch(tx, root, scope, &files))?;
+        .write_codegraph(|tx| persist_scanned(tx, root, scope, &files))?;
+    let codegraph_time = codegraph_started.elapsed();
+    timings.parse = parse_time;
+    timings.persist = codegraph_time.saturating_sub(parse_time);
+
+    // 3. Reconcile drift.
+    let drift_started = Instant::now();
     let drift = state
         .store
         .write_codegraph(|tx| codegraph::file_drift(tx, scope, root))?;
+    timings.drift = drift_started.elapsed();
 
     // 4. Manifests: adoption history + version_drift + job enqueue (one tx each).
+    let manifests_started = Instant::now();
     let manifests = discover_manifests(root);
     let mut manifest_reports = Vec::new();
     let mut adoptions = 0usize;
@@ -185,9 +289,11 @@ pub fn run_sync(
         }));
         changed_paths.push(manifest.clone());
     }
+    timings.manifests = manifests_started.elapsed();
 
     // 5. One git pass over the changed files + manifests (D17-S1). Outside a
     // repository this degrades to a note; attribution is never invented.
+    let git_started = Instant::now();
     let git = match gitmeta::attribute(root, &changed_paths) {
         Ok(attribution) => {
             let mut adoptions_attributed = 0usize;
@@ -221,12 +327,14 @@ pub fn run_sync(
             })
         }
     };
+    timings.git = git_started.elapsed();
 
     // 6. Engram orphan sweep (D25 evidence_orphan), fail-open: transport
     // trouble skips the run and marks nothing.
     let engram_started = Instant::now();
     let sweep = engram_reader::sweep_orphans(&state.store, &state.engram, scope);
-    let engram_call_ms = engram_started.elapsed().as_millis() as f64;
+    timings.engram_sweep = engram_started.elapsed();
+    let engram_call_ms = PhaseTimings::millis(timings.engram_sweep);
     let mut engram_failed = false;
     let orphan_sweep = match sweep {
         Ok(report) => {
@@ -257,9 +365,32 @@ pub fn run_sync(
         }
     };
 
+    // `/sync` only enqueues `evidence_fetch` rows (D27-PA3); execution belongs
+    // to `/jobs/run`, so this request spends no wall time in a jobs phase.
+    timings.jobs = Duration::ZERO;
+    let total_time = started.elapsed();
+    let total_ms = PhaseTimings::millis(total_time);
+
     // Behavior telemetry, best-effort and after every store access: the answer
     // below is already assembled, so a failed metric append cannot change it.
-    state.record_metric("sync.duration_ms", started.elapsed().as_millis() as f64);
+    state.record_metric("sync.duration_ms", total_ms);
+    state.record_metric("sync.phase.scan.duration_ms", PhaseTimings::millis(timings.scan));
+    state.record_metric("sync.phase.parse.duration_ms", PhaseTimings::millis(timings.parse));
+    state.record_metric(
+        "sync.phase.persist.duration_ms",
+        PhaseTimings::millis(timings.persist),
+    );
+    state.record_metric("sync.phase.drift.duration_ms", PhaseTimings::millis(timings.drift));
+    state.record_metric(
+        "sync.phase.manifests.duration_ms",
+        PhaseTimings::millis(timings.manifests),
+    );
+    state.record_metric("sync.phase.git.duration_ms", PhaseTimings::millis(timings.git));
+    state.record_metric(
+        "sync.phase.engram_sweep.duration_ms",
+        PhaseTimings::millis(timings.engram_sweep),
+    );
+    state.record_metric("sync.phase.jobs.duration_ms", PhaseTimings::millis(timings.jobs));
     state.record_metric("sync.files", summary.files_persisted as f64);
     state.record_metric("sync.symbols", summary.symbols as f64);
     state.record_metric("sync.adoptions", adoptions as f64);
@@ -272,6 +403,7 @@ pub fn run_sync(
     Ok(json!({
         "root": root.to_string_lossy(),
         "mode": mode,
+        "timings": timings.json(total_time),
         "files_scanned": files.len(),
         "files_persisted": summary.files_persisted,
         "files_skipped": summary.files_skipped,

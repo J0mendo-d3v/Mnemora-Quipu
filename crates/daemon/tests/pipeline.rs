@@ -22,6 +22,80 @@ fn summary_totals(daemon: &Daemon) -> Value {
     expect_ok(daemon.get("/summary"))["totals"].clone()
 }
 
+/// Every phase the `/sync` timing contract names, in response-key form.
+const PHASE_TIMING_KEYS: &[&str] = &[
+    "scan_ms",
+    "parse_ms",
+    "persist_ms",
+    "drift_ms",
+    "manifests_ms",
+    "git_ms",
+    "engram_sweep_ms",
+    "jobs_ms",
+];
+
+/// `/sync` reports one timing per pipeline phase plus the total; the total is a
+/// real wall span, so it can never be smaller than any single phase.
+#[test]
+fn sync_response_reports_every_phase_timing() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let repo = MiniRepo::new(temp.path());
+    let daemon = Daemon::spawn(temp.path());
+
+    let report = expect_ok(daemon.post(
+        "/sync",
+        json!({"root": repo.root.to_string_lossy()}),
+    ));
+    let timings = report["timings"].as_object().expect("timings object");
+    let mut largest = 0.0_f64;
+    for key in PHASE_TIMING_KEYS {
+        let millis = timings
+            .get(*key)
+            .and_then(Value::as_f64)
+            .unwrap_or_else(|| panic!("missing timing {key}: {report}"));
+        assert!(millis >= 0.0, "{key} is a duration: {report}");
+        largest = largest.max(millis);
+    }
+    let total = timings
+        .get("total_ms")
+        .and_then(Value::as_f64)
+        .unwrap_or_else(|| panic!("missing total_ms: {report}"));
+    assert!(total >= largest, "total {total} < largest phase {largest}: {report}");
+}
+
+/// Each phase timing is also durable telemetry under `sync.phase.<name>`.
+#[test]
+fn sync_records_phase_duration_metrics() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let repo = MiniRepo::new(temp.path());
+    let daemon = Daemon::spawn(temp.path());
+
+    expect_ok(daemon.post(
+        "/sync",
+        json!({"root": repo.root.to_string_lossy()}),
+    ));
+    let metrics = expect_ok(daemon.get("/metrics"));
+    let names: Vec<&str> = metrics["operations"]
+        .as_array()
+        .expect("operations array")
+        .iter()
+        .filter_map(|operation| operation["name"].as_str())
+        .collect();
+    for phase in [
+        "scan",
+        "parse",
+        "persist",
+        "drift",
+        "manifests",
+        "git",
+        "engram_sweep",
+        "jobs",
+    ] {
+        let name = format!("sync.phase.{phase}.duration_ms");
+        assert!(names.contains(&name.as_str()), "missing metric {name}: {metrics}");
+    }
+}
+
 /// (9) `/sync` runs the sequential pipeline over a mini repo: code graph,
 /// manifest adoption, git attribution (degraded outside a repo), Engram orphan
 /// sweep (nothing cited yet) and the post-commit job count.
