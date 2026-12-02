@@ -15,7 +15,7 @@
  *     that appears only while the daemon is degraded or offline, plus a
  *     health-aware footer chip (`🧠 Mnemora Quipu · Online`, `🧠 Mnemora Quipu ·
  *     degraded: <check>`, `🧠 Mnemora Quipu · offline`, setWidget/setStatus, D21)
- *     that turns into `🧠 🟢 Mnemora Quipu · Online` for ~0.7 s after every
+ *     that turns into `🧠 Mnemora Quipu · Online 🟢` for ~0.7 s after every
  *     interaction the daemon answered. Also the
  *     `/quipu` panel (also `ctrl+q`) with keys ↑↓ / ↵ / e / s / q (D23).
  *     `/quipu doctor` renders the daemon's eight `/doctor` checks on demand

@@ -9,6 +9,7 @@ import { HEALTH } from "../src/daemon.js";
 import {
   OFFLINE_STATUS,
   ONLINE_STATUS,
+  PULSE_DOT,
   PULSE_MS,
   PULSE_STATUS,
   STARTING_STATUS,
@@ -119,7 +120,8 @@ test("the footer chip carries the icon and the Mnemora Quipu name in all four st
   assert.equal(ONLINE_STATUS, "🧠 Mnemora Quipu · Online");
   assert.equal(OFFLINE_STATUS, "🧠 Mnemora Quipu · offline");
   assert.equal(STARTING_STATUS, "🧠 Mnemora Quipu · starting");
-  assert.equal(PULSE_STATUS, "🧠 🟢 Mnemora Quipu · Online");
+  assert.equal(PULSE_STATUS, "🧠 Mnemora Quipu · Online 🟢");
+  assert.equal(PULSE_STATUS, `${ONLINE_STATUS} ${PULSE_DOT}`, "the dot follows the whole state text");
 });
 
 // Dogfood finding: before the first probe resolves the daemon has said nothing,

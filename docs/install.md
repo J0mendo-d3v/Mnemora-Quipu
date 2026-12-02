@@ -93,7 +93,7 @@ leaves your screen untouched.
 
 - **ok** — chip `🧠 Mnemora Quipu · Online`; no widget at all (it is hidden while the daemon is healthy). Every
   interaction that the daemon answered — a save, a search, any `quipu_*` call — turns the chip into
-  `🧠 🟢 Mnemora Quipu · Online` for about 0.7 s, then it returns to the plain online text. A new interaction inside
+  `🧠 Mnemora Quipu · Online 🟢` for about 0.7 s, then it returns to the plain online text. A new interaction inside
   that window re-arms the same timer instead of stacking; a starting, degraded or offline chip never blinks green.
 - **degraded** — chip `🧠 Mnemora Quipu · degraded: <check names>`; the widget `Mnemora Quipu · <scope>` (scopes are
   per named project, so the global daemon of §9 shows each project its own), then

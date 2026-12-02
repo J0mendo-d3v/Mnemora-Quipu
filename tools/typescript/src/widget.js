@@ -20,7 +20,7 @@ export const STATUS_ID = "mnemora-quipu";
 export const DEBOUNCE_MS = 250;
 /** The product mark every chip state carries, next to the title-cased name. */
 export const CHIP_ICON = "🧠";
-/** The green dot that sits between the icon and the name while the chip pulses. */
+/** The green dot that follows the state text while the chip pulses. */
 export const PULSE_DOT = "🟢";
 /** How long one interaction keeps the chip green (F2). */
 export const PULSE_MS = 700;
@@ -29,7 +29,7 @@ export const OFFLINE_STATUS = `${CHIP_ICON} Mnemora Quipu · offline`;
 /** No probe has resolved yet, so the chip claims nothing about the daemon. */
 export const STARTING_STATUS = `${CHIP_ICON} Mnemora Quipu · starting`;
 /** The online chip during the ~0.7 s after an interaction (F2). */
-export const PULSE_STATUS = `${CHIP_ICON} ${PULSE_DOT} Mnemora Quipu · Online`;
+export const PULSE_STATUS = `${ONLINE_STATUS} ${PULSE_DOT}`;
 /** Hash of the hidden widget, so hiding is itself a change the surface tracks. */
 const HIDDEN_HASH = "\u0000hidden";
 /** Explicit emptiness: a reachable daemon with nothing captured yet. */
