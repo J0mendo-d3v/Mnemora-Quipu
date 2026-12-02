@@ -137,3 +137,54 @@ fn pidfile_and_cli_stop_remove_the_pidfile_and_exit_zero() {
     assert!(log.contains("listening on"), "log: {log}");
     assert!(log.contains("stopped"), "log: {log}");
 }
+
+/// Runtime-file privacy rule (JD-B-002): the pidfile records pid, port, self URL
+/// and database path and the log repeats those paths, so both are owner-only
+/// (`0o600`) and a runtime directory this process created is `0o700`.
+#[cfg(unix)]
+#[test]
+fn runtime_dir_and_state_files_are_owner_only() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir().expect("temp dir");
+    // Does not exist yet: the daemon must create the runtime directory itself.
+    let runtime = temp.path().join("runtime");
+    let _daemon = Daemon::spawn_at(&runtime);
+
+    let mode = |path: &std::path::Path| {
+        fs::metadata(path)
+            .unwrap_or_else(|error| panic!("metadata {}: {error}", path.display()))
+            .permissions()
+            .mode()
+            & 0o777
+    };
+    let pid = runtime.join("mnemora.pid");
+    let log = runtime.join("mnemora.log");
+    assert_eq!(mode(&runtime), 0o700, "a runtime directory the daemon created is owner-only");
+    assert_eq!(mode(&pid), 0o600, "the pidfile is owner-only");
+    assert_eq!(mode(&log), 0o600, "the log is owner-only");
+}
+
+/// Runtime-file privacy rule (JD-B-002 with JD-A-001): a runtime directory that
+/// already exists — a shared or root-provisioned one, the caller's own `$HOME` —
+/// keeps its mode; the daemon narrows only what it created. The state files it
+/// writes inside it are still owner-only.
+#[cfg(unix)]
+#[test]
+fn pre_existing_runtime_dir_keeps_its_mode() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir().expect("temp dir");
+    let runtime = temp.path().join("shared");
+    fs::create_dir(&runtime).expect("pre-create the runtime dir");
+    fs::set_permissions(&runtime, fs::Permissions::from_mode(0o755)).expect("relax the runtime dir");
+
+    let _daemon = Daemon::spawn_at(&runtime);
+
+    let dir_mode =
+        fs::metadata(&runtime).expect("runtime dir metadata").permissions().mode() & 0o777;
+    assert_eq!(dir_mode, 0o755, "a pre-existing runtime directory keeps its mode");
+    let pid = runtime.join("mnemora.pid");
+    let pid_mode = fs::metadata(&pid).expect("pidfile metadata").permissions().mode() & 0o777;
+    assert_eq!(pid_mode, 0o600, "the pidfile written inside it is still owner-only");
+}

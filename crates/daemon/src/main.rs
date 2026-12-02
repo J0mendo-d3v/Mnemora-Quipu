@@ -23,6 +23,14 @@
 //! treated as a stale pidfile (removed) and the pidfile is then taken with an
 //! exclusive `create_new` attempt.
 //!
+//! Privacy (JD-B-002): the pidfile records pid, port, self URL and database
+//! path, and the log repeats those paths, so on Unix the pidfile, log and stop
+//! flag are created owner-only (`0o600`) and a runtime directory this process
+//! creates is `0o700`. A runtime directory that already exists keeps its mode —
+//! the daemon never chmods a directory it did not create (the rule the store
+//! follows for its data directory, JD-A-001). Other platforms keep their own
+//! default ACL model and are left alone.
+//!
 //! Non-goals (documented): no TLS, no process supervision, no daemonization by
 //! fork (the process runs in the foreground; callers background it), no
 //! `--bind` default other than loopback.
@@ -68,7 +76,9 @@ impl Logger {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let file = OpenOptions::new().create(true).append(true).open(path)?;
+        let mut options = OpenOptions::new();
+        options.create(true).append(true);
+        let file = open_runtime_file(path, &mut options)?;
         Ok(Logger { file: Mutex::new(file) })
     }
 
@@ -119,6 +129,62 @@ fn default_data_dir() -> Result<PathBuf, String> {
     let home = std::env::var_os("HOME")
         .ok_or_else(|| "HOME is not set; pass --data-dir <path>".to_owned())?;
     Ok(PathBuf::from(home).join(".mnemora").join("data"))
+}
+
+/// Create the runtime directory (the data directory's parent) when missing,
+/// restricting it to owner-only `0o700` only then.
+///
+/// A directory that already exists keeps its mode: it belongs to the caller
+/// (`$HOME`, a shared or root-provisioned location) and narrowing it would
+/// break or surprise whoever provisioned it — the rule the store applies to its
+/// data directory (JD-A-001).
+#[cfg(unix)]
+fn ensure_runtime_dir(dir: &Path) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    if dir.exists() {
+        return Ok(());
+    }
+    fs::create_dir_all(dir)?;
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+}
+
+/// Non-Unix: create the directory and leave its mode to the platform's ACL /
+/// default inheritable permissions.
+#[cfg(not(unix))]
+fn ensure_runtime_dir(dir: &Path) -> io::Result<()> {
+    fs::create_dir_all(dir)
+}
+
+/// Open one of the daemon's runtime files (pidfile, log, stop flag) owner-only.
+///
+/// The mode is requested at creation and then enforced on the path, so a log
+/// left by an earlier run is restricted too. Non-Unix keeps the platform
+/// default through [`restrict_runtime_file`].
+fn open_runtime_file(path: &Path, options: &mut OpenOptions) -> io::Result<fs::File> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options.open(path)?;
+    restrict_runtime_file(path)?;
+    Ok(file)
+}
+
+/// Unix: restrict one runtime file to owner-only access (`0o600`), whatever
+/// mode it was created or left with.
+#[cfg(unix)]
+fn restrict_runtime_file(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+}
+
+/// Non-Unix: no-op, see [`ensure_runtime_dir`].
+#[cfg(not(unix))]
+fn restrict_runtime_file(_path: &Path) -> io::Result<()> {
+    Ok(())
 }
 
 fn usage() -> &'static str {
@@ -227,10 +293,13 @@ fn cmd_run(flags: BTreeMap<String, String>) -> Result<i32, String> {
     };
     let bind = flags.get("--bind").cloned().unwrap_or_else(|| DEFAULT_BIND.to_owned());
 
+    // The runtime directory first: creating it through the data directory
+    // below would hide whether this process created it (and would leave it at
+    // the umask mode instead of `0o700`).
+    ensure_runtime_dir(&paths.home)
+        .map_err(|error| format!("cannot create state directory {}: {error}", paths.home.display()))?;
     fs::create_dir_all(&paths.data_dir)
         .map_err(|error| format!("cannot create data directory {}: {error}", paths.data_dir.display()))?;
-    fs::create_dir_all(&paths.home)
-        .map_err(|error| format!("cannot create state directory {}: {error}", paths.home.display()))?;
     let logger = Logger::new(&paths.log_path)
         .map_err(|error| format!("cannot open log {}: {error}", paths.log_path.display()))?;
     logger.log(&format!(
@@ -358,7 +427,9 @@ fn write_pidfile(
         "started_at": epoch_secs(),
     });
     // `create_new` is the lock attempt: two racing starts cannot both win.
-    let mut file = match OpenOptions::new().write(true).create_new(true).open(path) {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    let mut file = match open_runtime_file(path, &mut options) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
             return Err(format!(
@@ -460,7 +531,12 @@ fn cmd_stop(flags: BTreeMap<String, String>) -> Result<i32, String> {
     }
     fs::create_dir_all(&paths.home)
         .map_err(|error| format!("cannot create state directory {}: {error}", paths.home.display()))?;
-    fs::write(&paths.stop_path, b"stop")
+    // The stop flag goes through the same owner-only creation as the pidfile
+    // and the log (JD-B-002).
+    let mut options = OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    open_runtime_file(&paths.stop_path, &mut options)
+        .and_then(|mut flag| flag.write_all(b"stop"))
         .map_err(|error| format!("cannot write stop flag {}: {error}", paths.stop_path.display()))?;
     let deadline = Instant::now() + STOP_TIMEOUT;
     while paths.pid_path.exists() && Instant::now() < deadline {

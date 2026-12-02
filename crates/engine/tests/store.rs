@@ -5,7 +5,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Barrier};
+use std::sync::{Arc, Barrier, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rusqlite::params;
@@ -225,6 +225,138 @@ fn read_restores_after_error() {
     store.close().expect("close");
 }
 
+/// Bound for the re-entrancy tests below. Deliberately generous (a working
+/// fail-fast returns in microseconds): its job is to end the test with a
+/// failure message instead of hanging the whole suite.
+const REENTRANT_BOUND: Duration = Duration::from_secs(10);
+
+/// Run one store access on a worker thread and fail the test — instead of
+/// hanging the suite — when it does not return within [`REENTRANT_BOUND`].
+fn access_within_bound<T: Send + 'static>(
+    store: Arc<Store>,
+    access: impl FnOnce(&Store) -> Result<T, StoreError> + Send + 'static,
+) -> Result<T, StoreError> {
+    let (sender, receiver) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = sender.send(access(&store));
+    });
+    match receiver.recv_timeout(REENTRANT_BOUND) {
+        Ok(outcome) => outcome,
+        Err(mpsc::RecvTimeoutError::Timeout) => panic!(
+            "a re-entrant store access must fail fast, not wait {REENTRANT_BOUND:?} on the connection"
+        ),
+        // The access panicked (an assertion inside it or a poisoned mutex);
+        // its own message is already on stderr.
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            panic!("the store-access worker thread panicked; see its message above")
+        }
+    }
+}
+
+/// Re-entrancy rule (JD-B-003): an access started from inside another access on
+/// the same thread returns `StoreError::ReentrantAccess` immediately, and the
+/// outer access still commits. Failing fast beats waiting: the connection mutex
+/// is not reentrant, so waiting means waiting on a lock this very thread holds —
+/// no timeout, no error, no log line, just a caller (in the daemon, a request
+/// thread) blocked forever with nothing to diagnose. A structured error keeps
+/// the thread and names the mistake.
+#[test]
+fn read_inside_write_fails_fast() {
+    let (_dir, path) = temp_db();
+    let store = Store::open(&path).expect("open");
+    let seed = seed_scope_with_nodes(&store);
+    let store = Arc::new(store);
+    let nested = Arc::clone(&store);
+
+    let (nested_result, aliases) = access_within_bound(Arc::clone(&store), move |store| {
+        let nested_result = store.write(|tx| {
+            tx.execute(
+                "INSERT INTO mq_aliases (scope_id, node_id, normalized_alias, kind)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![seed.scope_id, seed.node_a, "nested", "curated_label"],
+            )?;
+            // Returned as data, not `?`: the nested outcome is the assertion
+            // below, and the outer transaction must still commit.
+            Ok(nested.read(|conn| {
+                conn.query_row("SELECT COUNT(*) FROM mq_aliases", [], |r| r.get::<_, i64>(0))
+            }))
+        })?;
+        // A second access on the same thread: the rejected nested read marked
+        // the thread "inside" only for the lifetime of the outer access.
+        let aliases = store.read(|conn| {
+            conn.query_row("SELECT COUNT(*) FROM mq_aliases", [], |r| r.get::<_, i64>(0))
+        })?;
+        Ok((nested_result, aliases))
+    })
+    .expect("the outer write commits and the thread can access the store again");
+
+    match nested_result {
+        Err(StoreError::ReentrantAccess) => {}
+        Ok(_) => panic!("a read started inside a write acquired the shared connection"),
+        Err(other) => panic!("expected StoreError::ReentrantAccess, got: {other:?}"),
+    }
+    assert_eq!(aliases, 1, "the outer write committed exactly one alias");
+}
+
+/// Re-entrancy rule (JD-B-003): the same fail-fast holds for a read started
+/// inside another read — the shared connection object does not care which
+/// channel holds it, only that one closure is already running on this thread.
+#[test]
+fn nested_read_fails_fast() {
+    let (_dir, path) = temp_db();
+    let store = Arc::new(Store::open(&path).expect("open"));
+    let nested = Arc::clone(&store);
+
+    let (outer, nested_result, again) = access_within_bound(Arc::clone(&store), move |store| {
+        let (outer, nested_result) = store.read(|conn| {
+            let scopes: i64 = conn.query_row("SELECT COUNT(*) FROM mq_scopes", [], |r| r.get(0))?;
+            Ok((
+                scopes,
+                nested.read(|conn| {
+                    conn.query_row("SELECT COUNT(*) FROM mq_scopes", [], |r| r.get::<_, i64>(0))
+                }),
+            ))
+        })?;
+        // Sequential access on the same thread after the rejected nested read.
+        let again: i64 = store
+            .read(|conn| conn.query_row("SELECT COUNT(*) FROM mq_scopes", [], |r| r.get(0)))?;
+        Ok((outer, nested_result, again))
+    })
+    .expect("the outer read succeeds and the thread can read the store again");
+
+    assert_eq!(outer, 0, "the outer read ran to completion");
+    match nested_result {
+        Err(StoreError::ReentrantAccess) => {}
+        Ok(_) => panic!("a nested read acquired the shared connection"),
+        Err(other) => panic!("expected StoreError::ReentrantAccess, got: {other:?}"),
+    }
+    assert_eq!(again, 0, "a later access on the same thread is not blocked");
+}
+
+/// Re-entrancy rule (JD-B-003), panic exit path: a closure that panics must not
+/// leave the thread permanently marked "inside". Unwinding drops the depth
+/// guard, so the next access on that thread reaches the connection and reports
+/// the poisoned mutex (`Poisoned`) — not a misleading `ReentrantAccess` forever.
+#[test]
+fn panicking_access_releases_thread_depth() {
+    let (_dir, path) = temp_db();
+    let store = Arc::new(Store::open(&path).expect("open"));
+
+    let outcome = access_within_bound(Arc::clone(&store), move |store| {
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            store.write(|_tx| -> rusqlite::Result<()> { panic!("closure panics inside a write") })
+        }));
+        assert!(panicked.is_err(), "the closure panic propagates out of write");
+        store.read(|conn| conn.query_row("SELECT COUNT(*) FROM mq_scopes", [], |r| r.get::<_, i64>(0)))
+    });
+
+    match outcome {
+        Err(StoreError::Poisoned) => {}
+        Err(other) => panic!("expected StoreError::Poisoned, got: {other:?}"),
+        Ok(_) => panic!("a connection poisoned by a panicking closure must not be served"),
+    }
+}
+
 /// PRESERVE: the raw accessor stays a raw escape hatch — `with_connection` is
 /// the name every existing fixture and daemon handler calls, and it must keep
 /// allowing the writes/migrations those callers already do.
@@ -309,11 +441,16 @@ fn migrate_twice_is_idempotent_and_schema_version_stable() {
     second.close().expect("close");
 }
 
-/// Startup-lock rule (T1): two concurrent open+migrate calls serialize on
-/// the startup lock in the data directory, both succeed, and migration 001
-/// runs to completion exactly once. The barrier makes the overlap real: both
-/// openers reach `Store::open` together, so the test cannot pass on a run
-/// where one thread finished before the other started.
+/// Concurrency smoke rule (T1): two openers racing on one cold database both
+/// end fully migrated — latest schema version, one migration row per migration —
+/// and no `migrate.lock` file survives.
+///
+/// What this does NOT prove: that the startup lock was ever contended. Thread A
+/// can complete open+migrate+close before thread B leaves `barrier.wait()`; B
+/// then takes the fast path (already migrated, no lock at all). This test stays
+/// green if the lock acquisition is deleted, so the lock being *honoured* is
+/// proven by `open_waits_while_a_live_lock_is_held_then_proceeds` instead
+/// (JD-A-004).
 #[test]
 fn concurrent_open_migrate_is_serialized_by_migrate_lock() {
     let dir = tempdir().expect("system temp dir");
@@ -757,6 +894,40 @@ fn live_lock_times_out() {
         other => panic!("expected MigrateLockTimeout, got: {other:?}"),
     }
     assert!(lock.exists(), "a live lock must never be deleted");
+}
+
+/// Startup-lock rule (T1, JD-A-004): the open path really waits on the startup
+/// lock. While a live lock is held — the lock file names this process with a
+/// fresh timestamp, so the stale-lock breaker must leave it alone — the opener
+/// reports `MigrateLockTimeout` and migrates nothing. Removing that lock file
+/// (the holder releasing it) lets the very same path through: it migrates and
+/// reports the latest schema version. Deleting the lock acquisition makes the
+/// first half succeed immediately, so this test — unlike the barrier test —
+/// fails when the lock is not honoured.
+#[test]
+fn open_waits_while_a_live_lock_is_held_then_proceeds() {
+    let dir = tempdir().expect("system temp dir");
+    let path = dir.path().join("mnemora.db");
+    let lock = lock_path(&path);
+    let owner = engine::store::lock_owner_line(std::process::id(), unix_millis_now());
+    fs::write(&lock, owner).expect("seed live lock");
+
+    let blocked = Store::open_with_migrate_lock_timeout(&path, Duration::from_millis(150));
+    match blocked.expect_err("a live lock must block the open for its whole budget") {
+        StoreError::MigrateLockTimeout { path: reported, timeout } => {
+            assert_eq!(reported, lock, "the timeout names the migrate.lock path");
+            assert_eq!(timeout, Duration::from_millis(150), "the injected budget bounds the wait");
+        }
+        other => panic!("expected MigrateLockTimeout while the lock is held, got: {other:?}"),
+    }
+    assert!(lock.exists(), "a live lock is never broken or deleted by a waiter");
+
+    fs::remove_file(&lock).expect("release the live lock");
+    let store = Store::open_with_migrate_lock_timeout(&path, Duration::from_millis(150))
+        .expect("the same path opens once the holder released the lock");
+    assert_eq!(store.schema_version().expect("schema version"), 8, "the open then migrates");
+    store.close().expect("close");
+    assert!(!lock.exists(), "the open released the startup lock it acquired");
 }
 
 /// Shared millis clock for the lock-owner tests (matches the on-disk format).

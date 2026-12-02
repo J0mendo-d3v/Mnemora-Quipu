@@ -15,6 +15,12 @@
 //!   while the closure runs, so a stray write cannot slip past that channel;
 //!   `Store::with_raw_connection` is the documented escape hatch for fixtures
 //!   and migrations.
+//! - Re-entrancy (JD-B-003): that one connection mutex is not reentrant, so
+//!   `read`, `write`, `write_knowledge` and `write_codegraph` record on the
+//!   calling thread that an access is in progress and refuse a second access
+//!   started from inside the first with `StoreError::ReentrantAccess` instead
+//!   of waiting forever on a lock the same thread holds. The mark is cleared on
+//!   every exit path, unwinding included.
 //! - Migrations are versioned SQL files compiled into the binary with
 //!   `include_str!` and applied in their own `BEGIN IMMEDIATE` transaction
 //!   each. Before any migration work the process takes an exclusive startup
@@ -33,6 +39,7 @@
 //!   (JD-A-001). Other platforms keep their own default ACL model and are
 //!   left alone.
 
+use std::cell::Cell;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -76,6 +83,10 @@ pub enum StoreError {
     Io(#[from] std::io::Error),
     #[error("timed out after {timeout:?} waiting for {path}: another migrator holds the migrate.lock startup lock")]
     MigrateLockTimeout { path: PathBuf, timeout: Duration },
+    #[error(
+        "re-entrant store access on one thread: a store access is already in progress on this thread and the shared connection mutex is not reentrant; return from the outer read/write closure instead of nesting another access"
+    )]
+    ReentrantAccess,
     #[error("store connection mutex is poisoned by a panicking caller")]
     Poisoned,
 }
@@ -84,6 +95,46 @@ pub enum StoreError {
 #[derive(Debug)]
 pub struct Store {
     conn: Mutex<rusqlite::Connection>,
+}
+
+thread_local! {
+    /// How many store accesses this thread has entered and not yet left.
+    ///
+    /// Per thread, because the hazard is a thread waiting on itself: the
+    /// connection mutex guarded by [`AccessGuard`] is owned by the same thread.
+    /// Nesting an access to a *different* store would not actually deadlock, but
+    /// no caller does that, and a single thread-wide mark is enough to make the
+    /// invariant auditable.
+    static ACCESS_DEPTH: Cell<u32> = const { Cell::new(0) };
+}
+
+/// Marks "this thread is inside a store access" for its whole lifetime.
+///
+/// The mark is raised before the connection is locked and dropped on every exit
+/// path — a closure error, an early `?`, or a panic unwinding out of the
+/// closure — so a panicking caller cannot leave the thread permanently "inside"
+/// on top of a poisoned mutex.
+struct AccessGuard;
+
+impl AccessGuard {
+    /// Fails with [`StoreError::ReentrantAccess`] when this thread is already
+    /// inside an access: the mutex it would block on is held by this same
+    /// thread, so waiting never ends and nothing reports why.
+    fn enter() -> Result<AccessGuard, StoreError> {
+        ACCESS_DEPTH.with(|depth| {
+            if depth.get() > 0 {
+                return Err(StoreError::ReentrantAccess);
+            }
+            depth.set(depth.get() + 1);
+            Ok(AccessGuard)
+        })
+    }
+}
+
+impl Drop for AccessGuard {
+    fn drop(&mut self) {
+        ACCESS_DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
+    }
 }
 
 impl Store {
@@ -175,11 +226,16 @@ impl Store {
     /// `SQLITE_READONLY` instead of bypassing the `BEGIN IMMEDIATE` channel.
     /// The restore runs even when `f` returns an error. (A panicking closure
     /// poisons the connection mutex, so the store then reports `Poisoned`
-    /// rather than staying silently read-only.)
+    /// rather than staying silently read-only.) A read started from inside an
+    /// access already running on this thread fails with
+    /// [`StoreError::ReentrantAccess`].
     pub fn read<T>(
         &self,
         f: impl FnOnce(&rusqlite::Connection) -> rusqlite::Result<T>,
     ) -> Result<T, StoreError> {
+        // First, before the connection: an access started inside another one on
+        // this thread must report itself, not queue behind a lock it holds.
+        let _access = AccessGuard::enter()?;
         let conn = self.connection()?;
         conn.pragma_update(None, "query_only", "ON")?;
         let value = f(&conn);
@@ -220,10 +276,13 @@ impl Store {
     /// Write access: runs `f` inside a `BEGIN IMMEDIATE` transaction (the
     /// single write channel of the one-writer discipline; D18). Rolling back
     /// on `Err` from the closure or failed commit is transactional via Drop.
+    /// A nested store access on the same thread inside `f` fails with
+    /// [`StoreError::ReentrantAccess`].
     pub fn write<T>(
         &self,
         f: impl FnOnce(&rusqlite::Transaction) -> rusqlite::Result<T>,
     ) -> Result<T, StoreError> {
+        let _access = AccessGuard::enter()?;
         let mut conn = self.connection()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         match f(&tx) {
@@ -247,6 +306,7 @@ impl Store {
         &self,
         f: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T, KnowledgeError>,
     ) -> Result<T, KnowledgeError> {
+        let _access = AccessGuard::enter()?;
         let mut conn = self.connection()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let value = f(&tx)?;
@@ -263,6 +323,7 @@ impl Store {
         &self,
         f: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T, crate::codegraph::CodeGraphError>,
     ) -> Result<T, crate::codegraph::CodeGraphError> {
+        let _access = AccessGuard::enter()?;
         let mut conn = self.connection()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let value = f(&tx)?;
