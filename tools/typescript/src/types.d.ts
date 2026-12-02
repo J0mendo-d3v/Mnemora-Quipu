@@ -57,6 +57,8 @@ export interface Endpoints {
   status: string;
   /** GET /doctor — the heavy self-diagnosis; fetched on demand only. */
   doctor: string;
+  /** GET /scope?root= — one path's canonical scope; the only endpoint that takes a `root`. */
+  scope: string;
 }
 
 export interface Totals {
@@ -182,6 +184,10 @@ export interface HealthSnapshot {
 export interface DaemonClient {
   baseUrl: string;
   request(method: string, path: string, options?: { query?: Record<string, unknown>; body?: unknown; timeoutMs?: number }): Promise<DaemonResult>;
+  /** Remember (or forget, with `undefined`) the scope merged into every scoped request; fails open to the unnamed one. */
+  setScope(next?: string): void;
+  /** GET /scope?root= — read-only resolution of one path's canonical scope; names no scope itself. */
+  resolveScope(root: string): Promise<DaemonResult<{ scope: string; root: string }>>;
   summary(): Promise<DaemonResult<SummaryPayload>>;
   capture(body: Record<string, unknown>): Promise<DaemonResult<CapturePayload>>;
   link(body: Record<string, unknown>): Promise<DaemonResult<{ edge_id?: number }>>;

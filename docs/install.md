@@ -52,7 +52,7 @@ determinism rationale, and a `preinstall` guard rejects npm/yarn. Runtime depend
 ```bash
 cd tools/typescript
 pnpm install
-pnpm test        # 48 tests
+pnpm test        # 61 tests
 ```
 
 Install it into pi — the local path is what works today:
@@ -92,7 +92,8 @@ The footer chip always names the state; the widget only appears when something i
 leaves your screen untouched.
 
 - **ok** — chip `mnemora quipu · online`; no widget at all (it is hidden while the daemon is healthy).
-- **degraded** — chip `mnemora quipu · degraded: <check names>`; the widget `Mnemora Quipu · <scope>`, then
+- **degraded** — chip `mnemora quipu · degraded: <check names>`; the widget `Mnemora Quipu · <scope>` (scopes are
+  per named project, so the global daemon of §9 shows each project its own), then
   `facts N · nodes N · edges N`, `review N pending`, `sync <age>` (`sin datos todavía` while the graph is still
   empty), plus a `degraded · …` line ending in `error since 14:32`, the local clock time the failure started.
   `/status` always reports `healthy:true` today, so degradation comes from `/doctor` checks (`warn` or `fail`),
@@ -175,3 +176,43 @@ Notes:
 - To go global later: move the package entry from `.pi/settings.json` to
   `~/.pi/agent/settings.json` (`pi install <path>` without `--local`). One step, no reinstall.
 - `.pi/settings.json.README.md` explains why the file is project-scoped and portable.
+
+## 9. Global deployment (v1.1)
+
+Section 8 is per-repo; this is the same daemon and extension serving every project. Build once, render the unit,
+enable and check it:
+
+```bash
+cargo build --release
+./target/release/mnemora service > ~/.config/systemd/user/mnemora.service
+systemctl --user daemon-reload && systemctl --user enable --now mnemora.service
+systemctl --user is-active mnemora.service     # active
+curl http://127.0.0.1:7461/status              # the service's scope and health
+```
+
+`mnemora service` prints one `systemd --user` unit: `ExecStart` is this binary's `current_exe()` plus the flags you
+passed (`--log-level` becomes `Environment=MNEMORA_LOG_LEVEL`), `Restart=on-failure`; `--unit-path <absolute file>`
+writes it instead of printing (no directory is created); `service start|stop` print the `systemctl` lines.
+
+**The extension, everywhere.** Declare the package by absolute path in pi's user settings — the only global
+location; what pi loads there, and when, stays pi's own rule:
+
+```bash
+pi install /absolute/path/to/Mnemora-Quipu/tools/typescript   # writes ~/.pi/agent/settings.json
+pi list                                                       # confirm the declaration
+```
+
+That file holds `{"packages":[{"source":"/absolute/path/to/tools/typescript"}]}` alongside anything else;
+`~/.pi/settings.json` is **not** a path pi reads — an entry parked there loads in no project.
+
+**One daemon, many scopes.** Every project is served by that one daemon: **who** uses the brain stays scoped,
+**where** it lives does not. The unnamed default scope is the daemon's cwd, and the rendered unit sets no
+`WorkingDirectory=`, so never rely on it — ask instead, read-only:
+
+```bash
+curl -s "http://127.0.0.1:7461/scope?root=/abs/path/to/project"   # → {"scope":"project@…","root":"/abs/path"}
+```
+
+`/scope` creates no scope row and reads no store. A missing root is a `400` naming it; a parent holding several
+candidate repositories fails closed and lists them (`ambiguous scope (fail-closed D10/D15): …`). The extension
+resolves its own cwd this way once at session start and names that scope on every scoped request.
