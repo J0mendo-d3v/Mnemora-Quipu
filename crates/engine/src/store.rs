@@ -17,12 +17,15 @@
 //!   lock file (`migrate.lock` in the data directory, the `.migrate.lock`
 //!   pattern observed in the Engram store) so two concurrent migrators cannot
 //!   fight: the contender waits for the lock, then re-reads the applied
-//!   version under it and no-ops.
+//!   version under it and no-ops. The file records its owner (`<pid> <ms>`) so
+//!   a lock abandoned by a killed migrator is broken instead of blocking the
+//!   store forever.
 
 use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rusqlite::TransactionBehavior;
 
@@ -40,8 +43,14 @@ const JOURNAL_SIZE_LIMIT_BYTES: i64 = 64 * 1024 * 1024;
 const MIGRATE_LOCK_FILE: &str = "migrate.lock";
 /// Overall cap while waiting for a concurrent migrator.
 const MIGRATE_LOCK_TIMEOUT: Duration = Duration::from_secs(30);
+/// Runtime override of that cap in milliseconds (keeps tests fast).
+const MIGRATE_LOCK_TIMEOUT_ENV: &str = "MNEMORA_MIGRATE_LOCK_TIMEOUT_MS";
 /// Poll cadence while waiting for the lock file to appear free.
 const MIGRATE_LOCK_POLL: Duration = Duration::from_millis(50);
+/// Age past which a `migrate.lock` counts as abandoned by a killed migrator:
+/// configure+migrate finishes far below it, and the cap also bounds PID reuse
+/// (a recycled pid would otherwise keep the file looking live).
+const MIGRATE_LOCK_STALE: Duration = Duration::from_secs(120);
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -76,20 +85,25 @@ impl Store {
         }
 
         let mut conn = rusqlite::Connection::open(db_path)?;
+        // DSN before any query: the version probe below is already a statement,
+        // so the busy handler must be in place first or a held write lock
+        // surfaces as an immediate SQLITE_BUSY instead of a wait.
+        configure_dsn(&conn)?;
 
-        // Fast path: nothing to migrate → configure the per-connection DSN
-        // pragmas directly, no startup lock needed.
+        // Fast path: nothing to migrate → the configured connection is enough,
+        // no startup lock needed.
         if migrations::schema_version(&conn)? >= migrations::latest_version() {
-            configure_dsn(&conn)?;
             return Ok(Store { conn: Mutex::new(conn) });
         }
 
-        // Slow path (fresh or out-of-date database): serialize the whole
-        // configure + migrate sequence so a second opener never races either
-        // the DSN journal switch or the migration transaction.
+        // Slow path (fresh or out-of-date database): serialize the migrate
+        // sequence so a second opener never races the migration transaction
+        // (the DSN is re-applied under the lock further down).
         // (RED-step done: the stub variant of this block failed 6 behavior
         // tests; the real block below is the GREEN implementation.)
         let _lock_guard = MigrationLock::acquire(&migrate_lock_path(db_path))?;
+        // Re-configured under the lock: the database-level journal switch is the
+        // one pragma a contender can have raced while we waited here.
         configure_dsn(&conn)?;
         // Re-read under the lock: the contender may have migrated while we
         // waited; `run_pending` no-ops when everything is already applied.
@@ -199,6 +213,58 @@ fn migrate_lock_path(db_path: &Path) -> PathBuf {
         .join(MIGRATE_LOCK_FILE)
 }
 
+/// Owner line persisted in `migrate.lock`: `"<pid> <unix_millis>\n"`.
+pub fn lock_owner_line(pid: u32, unix_millis: u128) -> String {
+    format!("{pid} {unix_millis}\n")
+}
+
+/// Parse that owner line; `None` when the content is not exactly that shape.
+pub fn parse_lock_owner(content: &str) -> Option<(u32, u128)> {
+    let mut fields = content.split_whitespace();
+    let pid = fields.next()?.parse().ok()?;
+    let unix_millis = fields.next()?.parse().ok()?;
+    fields.next().is_none().then_some((pid, unix_millis))
+}
+
+fn unix_millis_now() -> u128 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis())
+}
+
+/// Effective wait cap: the `MNEMORA_MIGRATE_LOCK_TIMEOUT_MS` override or the default.
+fn migrate_lock_timeout() -> Duration {
+    std::env::var(MIGRATE_LOCK_TIMEOUT_ENV)
+        .ok()
+        .and_then(|raw| raw.trim().parse().ok())
+        .map_or(MIGRATE_LOCK_TIMEOUT, Duration::from_millis)
+}
+
+/// Whether the recorded owner is still running: a missing `/proc/<pid>` means
+/// the process is gone. Without a `/proc` mount (or on another platform)
+/// liveness cannot be determined, so the owner is assumed alive.
+fn pid_is_alive(pid: u32) -> bool {
+    let proc_root = Path::new("/proc");
+    if !proc_root.is_dir() {
+        return true;
+    }
+    proc_root.join(pid.to_string()).exists()
+}
+
+/// A lock file is stale when its content is unreadable or unparseable, when it
+/// is older than `MIGRATE_LOCK_STALE`, or when its owner pid is dead.
+pub fn migrate_lock_is_stale(path: &Path) -> bool {
+    let Ok(content) = fs::read_to_string(path) else {
+        // Vanished (the holder just released it) or unreadable: not provably abandoned.
+        return false;
+    };
+    let Some((pid, unix_millis)) = parse_lock_owner(&content) else {
+        return true;
+    };
+    if unix_millis_now().saturating_sub(unix_millis) > MIGRATE_LOCK_STALE.as_millis() {
+        return true;
+    }
+    !pid_is_alive(pid)
+}
+
 /// Exclusive create of `migrate.lock`, polling while a concurrent migrator
 /// holds it. Held for at most one configure+migrate window; removed on drop.
 struct MigrationLock {
@@ -207,16 +273,33 @@ struct MigrationLock {
 
 impl MigrationLock {
     fn acquire(path: &Path) -> Result<MigrationLock, StoreError> {
-        let deadline = Instant::now() + MIGRATE_LOCK_TIMEOUT;
+        let timeout = migrate_lock_timeout();
+        let deadline = Instant::now() + timeout;
         loop {
             match OpenOptions::new().write(true).create_new(true).open(path) {
-                Ok(_file) => return Ok(MigrationLock { path: path.to_owned() }),
+                Ok(mut file) => {
+                    // Owner info is what makes an abandoned lock detectable; a
+                    // holder that cannot record it still owns the file (the age
+                    // cap and the drop cleanup cover that case).
+                    let owner = lock_owner_line(std::process::id(), unix_millis_now());
+                    let _ = file.write_all(owner.as_bytes());
+                    return Ok(MigrationLock { path: path.to_owned() });
+                }
                 Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
                     if Instant::now() >= deadline {
                         return Err(StoreError::MigrateLockTimeout {
                             path: path.to_owned(),
-                            timeout: MIGRATE_LOCK_TIMEOUT,
+                            timeout,
                         });
+                    }
+                    // Self-healing: a killed migrator never removes its file, so
+                    // break it here instead of waiting out the whole budget.
+                    if migrate_lock_is_stale(path) {
+                        // Two processes may break the same stale lock at once;
+                        // that is safe — removal is idempotent and acquisition
+                        // above uses create_new, so exactly one retry wins it.
+                        let _ = fs::remove_file(path);
+                        continue;
                     }
                     std::thread::sleep(MIGRATE_LOCK_POLL);
                 }
@@ -229,8 +312,8 @@ impl MigrationLock {
 
 impl Drop for MigrationLock {
     fn drop(&mut self) {
-        // Best effort cleanup: a leftover lock is self-healing only via the
-        // caller's timeout, so removal failure is not a hard error.
+        // Best effort cleanup: the next opener breaks a leftover lock as stale
+        // (owner recorded), so removal failure is not a hard error.
         let _ = fs::remove_file(&self.path);
     }
 }

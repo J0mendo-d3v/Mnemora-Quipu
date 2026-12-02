@@ -3,7 +3,9 @@
 //! (= D18), odd/tasks/plan-v1.md T1, Engram RE doc §2.2 (DSN), D25 freshness
 //! defaults (candidate/active at capture).
 
+use std::fs;
 use std::path::PathBuf;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rusqlite::params;
 use tempfile::{tempdir, TempDir};
@@ -408,6 +410,93 @@ fn fact_defaults_expires_at_and_freshness() {
     assert_eq!(freshness, "active");
     assert_eq!(expires_at, None, "expires_at stays NULL when not declared");
     store.close().expect("close");
+}
+
+/// Startup-lock rule (self-healing): a `migrate.lock` left behind by a killed
+/// migrator (dead pid, ancient timestamp) is broken instead of blocking the
+/// store for the whole wait budget.
+#[test]
+fn stale_migrate_lock_is_broken() {
+    let dir = tempdir().expect("system temp dir");
+    let path = dir.path().join("mnemora.db");
+    // "999999 1": unparseable-as-live by construction — pid 999999 is not the
+    // current process and the timestamp is ~1970, far past MIGRATE_LOCK_STALE.
+    fs::write(dir.path().join("migrate.lock"), "999999 1\n").expect("seed stale lock");
+
+    let started = Instant::now();
+    let store = Store::open(&path).expect("open must break the stale migrate.lock");
+    let elapsed = started.elapsed();
+    assert_eq!(store.schema_version().expect("schema version"), 1, "stale lock still migrates");
+    store.close().expect("close");
+    assert!(elapsed < Duration::from_secs(1), "stale lock broke after {elapsed:?}, not the timeout");
+    assert!(
+        !dir.path().join("migrate.lock").exists(),
+        "broken stale lock released after the migration window"
+    );
+}
+
+/// Startup-lock rule (self-healing): a lock owned by a LIVE process is not
+/// broken — the opener waits for its budget and reports `MigrateLockTimeout`.
+/// `MNEMORA_MIGRATE_LOCK_TIMEOUT_MS` keeps that budget short.
+#[test]
+fn live_lock_times_out() {
+    let dir = tempdir().expect("system temp dir");
+    let path = dir.path().join("mnemora.db");
+    let lock = dir.path().join("migrate.lock");
+    let owner = format!("{} {}\n", std::process::id(), unix_millis_now());
+    fs::write(&lock, owner).expect("seed live lock");
+
+    // SAFETY: edition 2024 marks `set_var` unsafe for its process-wide race.
+    // The window is minimised (set -> open -> remove) below.
+    unsafe { std::env::set_var("MNEMORA_MIGRATE_LOCK_TIMEOUT_MS", "150") };
+    let result = Store::open(&path);
+    unsafe { std::env::remove_var("MNEMORA_MIGRATE_LOCK_TIMEOUT_MS") };
+
+    match result.expect_err("a live migrate.lock must time out") {
+        StoreError::MigrateLockTimeout { path: reported, timeout } => {
+            assert_eq!(reported, lock, "the timeout names the migrate.lock path");
+            assert_eq!(timeout, Duration::from_millis(150), "the env override is honoured");
+        }
+        other => panic!("expected MigrateLockTimeout, got: {other:?}"),
+    }
+    assert!(lock.exists(), "a live lock must never be deleted");
+}
+
+/// Shared millis clock for the lock-owner tests (matches the on-disk format).
+fn unix_millis_now() -> u128 {
+    SystemTime::now().duration_since(UNIX_EPOCH).expect("clock after epoch").as_millis()
+}
+
+/// Startup-lock rule (self-healing): the owner line round-trips `<pid> <millis>`
+/// and a lock recording the current process with a fresh timestamp is LIVE;
+/// unparseable content is stale. Helper level — no waiting involved.
+#[test]
+fn lock_owner_is_recorded_and_parsed() {
+    let dir = tempdir().expect("system temp dir");
+    let lock = dir.path().join("migrate.lock");
+
+    let line = engine::store::lock_owner_line(4242, 1_700_000_000_123);
+    assert_eq!(line, "4242 1700000000123\n", "on-disk shape is `<pid> <unix_millis>`");
+    assert_eq!(
+        engine::store::parse_lock_owner(&line),
+        Some((4242, 1_700_000_000_123)),
+        "owner line round-trips"
+    );
+    assert_eq!(engine::store::parse_lock_owner("4242"), None, "a lone pid is unparseable");
+    assert_eq!(engine::store::parse_lock_owner("pid millis"), None, "no numbers, no owner");
+
+    let live = engine::store::lock_owner_line(std::process::id(), unix_millis_now());
+    fs::write(&lock, live).expect("write live lock");
+    assert!(
+        !engine::store::migrate_lock_is_stale(&lock),
+        "current pid + fresh timestamp must be treated as LIVE"
+    );
+
+    fs::write(&lock, "garbage\n").expect("write unparseable lock");
+    assert!(
+        engine::store::migrate_lock_is_stale(&lock),
+        "unparseable content must be treated as stale"
+    );
 }
 
 /// Startup-lock hygiene rule: after a successful open the `migrate.lock` file
