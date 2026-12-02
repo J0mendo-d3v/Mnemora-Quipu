@@ -1882,7 +1882,54 @@ fn sync(request: &Request, state: &DaemonState) -> Result<Value, ApiError> {
         None => state.root.clone(),
     };
     let mode = string_field(&body, "mode").unwrap_or_else(|| "incremental".to_owned());
-    pipeline::run_sync(state, &scope, &root, &mode)
+    let paths = sync_paths(&body)?;
+    pipeline::run_sync(state, &scope, &root, &mode, paths.as_deref())
+}
+
+/// The `paths` filter of one `/sync` request, normalized, or `None` when the
+/// body carries no filter (a missing key and an empty array are the same
+/// request: today's whole-repo sync).
+///
+/// Path hygiene fails closed, because a prefix is matched literally against the
+/// repo-relative paths the scan reports: an entry with a `..` segment and an
+/// empty entry are `400`s that name the entry, and a leading `/` is stripped
+/// (the chosen behavior: `"/crates/x"` means `"crates/x"`, never a path outside
+/// the served root).
+fn sync_paths(body: &Value) -> Result<Option<Vec<String>>, ApiError> {
+    let Some(value) = body.get("paths") else {
+        return Ok(None);
+    };
+    let Some(entries) = value.as_array() else {
+        return Err(ApiError::BadRequest(
+            "paths must be a JSON array of repo-relative strings".to_owned(),
+        ));
+    };
+    if entries.is_empty() {
+        return Ok(None);
+    }
+    let mut paths = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let Some(raw) = entry.as_str() else {
+            return Err(ApiError::BadRequest(format!(
+                "paths entry {entry} is not a string"
+            )));
+        };
+        // Absolute-looking entries are normalized by stripping the leading
+        // slash, so a filter can only ever name a path inside the served root.
+        let path = raw.trim_start_matches('/');
+        if path.is_empty() {
+            return Err(ApiError::BadRequest(format!(
+                "paths entry \"{raw}\" is empty"
+            )));
+        }
+        if path.split('/').any(|segment| segment == "..") {
+            return Err(ApiError::BadRequest(format!(
+                "paths entry \"{raw}\" contains a .. segment"
+            )));
+        }
+        paths.push(path.to_owned());
+    }
+    Ok(Some(paths))
 }
 
 fn jobs_run(request: &Request, state: &DaemonState) -> Result<Value, ApiError> {

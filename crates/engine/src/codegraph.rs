@@ -325,12 +325,23 @@ pub struct SyncSummary {
 /// One sync run as the engine decided it *before* any file was parsed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SyncPlan {
-    /// The scan batch: every indexable file with this run's hash.
+    /// The scan batch: every indexable file in scope with this run's hash.
     pub scan: ScanOutcome,
     /// Files whose stored rows are not provably exact, in scan order.
     pub to_parse: Vec<ChangedFile>,
     /// Files the churn check proved exact (never parsed).
     pub files_skipped: usize,
+    /// The `paths` prefixes this plan applied to the file phase, normalized by
+    /// the caller. `None` is a whole-repo plan; the same filter bounds the drift
+    /// reconcile inside [`apply_sync`], so a subset run never re-verdicts a
+    /// stored row outside its subset.
+    pub paths: Option<Vec<String>>,
+    /// The repo-relative paths of the whole scan batch, before the filter, in
+    /// scan order: what git attribution runs on, so a subset sync attributes
+    /// the same paths a whole-repo sync would (the filter bounds the file phase
+    /// only). Their count is the "M files" a caller reports. Equal to
+    /// `scan.files`' paths without a filter.
+    pub scan_paths: Vec<String>,
 }
 
 /// Result of applying one [`SyncPlan`]: the summary, the drift reconcile and
@@ -1158,6 +1169,19 @@ fn stored_files(conn: &Connection, scope: &ScopeId) -> Result<Vec<StoredFile>, C
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
+/// Is `path` inside the file phase the `paths` prefixes select? A prefix is a
+/// repo-relative file-or-directory prefix: the path matches when it equals the
+/// prefix or starts with the prefix followed by `/`. A prefix that matches
+/// nothing contributes nothing.
+fn path_in_scope(path: &str, paths: &[String]) -> bool {
+    paths.iter().any(|prefix| {
+        path == prefix
+            || path
+                .strip_prefix(prefix.as_str())
+                .is_some_and(|rest| rest.starts_with('/'))
+    })
+}
+
 /// Planning step of one sync (D13 stat gate + churn check): read the scope's
 /// stored rows, scan the tree gated by them, and split the batch into the files
 /// that must be parsed and the files the stored rows prove exact.
@@ -1173,12 +1197,36 @@ pub fn plan_sync(
     scope: &ScopeId,
     root: &Path,
 ) -> Result<SyncPlan, CodeGraphError> {
+    plan_sync_paths(conn, scope, root, None)
+}
+
+/// [`plan_sync`] bounded to the `paths` prefixes (an empty slice and `None` are
+/// both the whole repo).
+///
+/// The filter belongs to planning, not to the caller: the plan's scan batch is
+/// what [`apply_sync`] reconciles drift from, so a subset that was filtered
+/// after planning would leave every out-of-scope stored row unseen and re-verdict
+/// it as `unknown`/`missing`. The walk itself is unchanged — one pass, the same
+/// stat gate — and the filter bounds what the run then parses, persists and
+/// reconciles.
+pub fn plan_sync_paths(
+    conn: &Connection,
+    scope: &ScopeId,
+    root: &Path,
+    paths: Option<&[String]>,
+) -> Result<SyncPlan, CodeGraphError> {
     let stored = stored_files(conn, scope)?;
     let by_path: HashMap<String, StoredFile> = stored
         .into_iter()
         .map(|row| (row.path.clone(), row))
         .collect();
-    let scan = scan_changed_files_with_stored(root, &[], &by_path)?;
+    let mut scan = scan_changed_files_with_stored(root, &[], &by_path)?;
+    // Captured before the filter: git attribution is not part of the file phase.
+    let scan_paths: Vec<String> = scan.files.iter().map(|file| file.path.clone()).collect();
+    let paths = paths.filter(|paths| !paths.is_empty());
+    if let Some(prefixes) = paths {
+        scan.files.retain(|file| path_in_scope(&file.path, prefixes));
+    }
     if scan.files.len() > MAX_FILES_PER_SYNC {
         // Checked before a single file is parsed (D13 result caps).
         return Err(CodeGraphError::TooManyFiles {
@@ -1208,6 +1256,8 @@ pub fn plan_sync(
         scan,
         to_parse,
         files_skipped,
+        paths: paths.map(<[String]>::to_vec),
+        scan_paths,
     })
 }
 
@@ -1242,7 +1292,7 @@ pub fn apply_sync(
         summary.unresolved += outcome.unresolved_written;
     }
     let drift_started = Instant::now();
-    let drift = apply_drift(conn, scope, root, &plan.scan.files)?;
+    let drift = apply_drift_filtered(conn, scope, root, &plan.scan.files, plan.paths.as_deref())?;
     let drift_time = drift_started.elapsed();
 
     Ok(SyncApplied {
@@ -1267,6 +1317,19 @@ pub fn apply_drift(
     root: &Path,
     scanned: &[ChangedFile],
 ) -> Result<DriftReport, CodeGraphError> {
+    apply_drift_filtered(conn, scope, root, scanned, None)
+}
+
+/// [`apply_drift`] bounded to the `paths` prefixes: a stored row outside every
+/// prefix is this run's business to leave alone, not to re-verdict, so it keeps
+/// its stored verdict and its row is not written.
+fn apply_drift_filtered(
+    conn: &Connection,
+    scope: &ScopeId,
+    root: &Path,
+    scanned: &[ChangedFile],
+    paths: Option<&[String]>,
+) -> Result<DriftReport, CodeGraphError> {
     let canonical = scope.to_string();
     let files: Vec<(i64, String, String)> = {
         let mut statement = conn.prepare(
@@ -1290,6 +1353,11 @@ pub fn apply_drift(
         unknown: 0,
     };
     for (id, path, stored_hash) in files {
+        if let Some(prefixes) = paths
+            && !path_in_scope(&path, prefixes)
+        {
+            continue;
+        }
         let drift = match scanned.get(path.as_str()) {
             Some(scan_hash) if *scan_hash == stored_hash.as_str() => "current",
             Some(_) => "changed",

@@ -169,11 +169,19 @@ impl PhaseTimings {
 /// `mode` is accepted for the T9 contract ("incremental" | "full"); both run
 /// the same filesystem-first reconcile, and the per-file skip is driven by the
 /// stored content hash (D13), never by the mode string.
+///
+/// `paths` is the normalized `paths` filter of one request (repo-relative
+/// file-or-directory prefixes), or `None` for the whole repo. It bounds the
+/// file phase only — scan, drift, parse, persist — so git attribution,
+/// manifests and the Engram orphan sweep keep their whole-repo behavior; the
+/// response's `notes` says so (F3), so a caller never reads a subset sync as a
+/// whole-repo one.
 pub fn run_sync(
     state: &DaemonState,
     scope: &ScopeId,
     root: &Path,
     mode: &str,
+    paths: Option<&[String]>,
 ) -> Result<Value, ApiError> {
     if !root.is_dir() {
         return Err(ApiError::BadRequest(format!(
@@ -191,9 +199,17 @@ pub fn run_sync(
     let plan_started = Instant::now();
     let plan = state
         .store
-        .read_codegraph(|conn| codegraph::plan_sync(conn, scope, root))?;
+        .read_codegraph(|conn| codegraph::plan_sync_paths(conn, scope, root, paths))?;
     timings.scan = plan_started.elapsed();
     let files = &plan.scan.files;
+    if plan.paths.is_some() {
+        // F3: the filter is not silent, and it is not the whole pipeline.
+        notes.push(format!(
+            "paths filter applied to the file phase only ({} of {} files in scope)",
+            files.len(),
+            plan.scan_paths.len()
+        ));
+    }
     if plan.scan.unreadable > 0 {
         notes.push(format!(
             "{} filesystem entries were unreadable and skipped",
@@ -236,9 +252,10 @@ pub fn run_sync(
     let mut adoptions = 0usize;
     let mut adoptions_created = 0usize;
     let mut jobs_enqueued = 0usize;
-    let mut changed_paths: Vec<PathBuf> = files
+    let mut changed_paths: Vec<PathBuf> = plan
+        .scan_paths
         .iter()
-        .map(|file| PathBuf::from(&file.path))
+        .map(PathBuf::from)
         .collect();
 
     for manifest in &manifests {

@@ -79,6 +79,63 @@ fn add_crates_slice(repo: &MiniRepo) {
     }
 }
 
+/// POST `/sync` for one root with `paths` supplied (`Some`) or omitted
+/// (`None`): the two body shapes `quipu_sync` can send.
+fn sync_with_paths(daemon: &Daemon, root: &Path, paths: Option<Value>) -> Value {
+    let mut body = json!({"root": root.to_string_lossy()});
+    if let Some(paths) = paths {
+        body["paths"] = paths;
+    }
+    expect_ok(daemon.post("/sync", body))
+}
+
+/// One stored `mq_files` row: `(size, modified_at, content_hash, drift, errors)`.
+fn stored_file_row(daemon: &Daemon, path: &str) -> (i64, Option<i64>, String, String, i64) {
+    store(daemon)
+        .query_row(
+            "SELECT size, modified_at, content_hash, drift, errors
+               FROM mq_files WHERE path = ?1",
+            [path],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
+        )
+        .unwrap_or_else(|error| panic!("stored file row {path}: {error}"))
+}
+
+/// The stored symbols of one file as `(id, name)` in id order: the ids are the
+/// proof that a sync did not delete and reinsert the rows.
+fn stored_symbol_rows(daemon: &Daemon, path: &str) -> Vec<(i64, String)> {
+    let conn = store(daemon);
+    let mut statement = conn
+        .prepare(
+            "SELECT s.id, s.name FROM mq_code_symbols s
+               JOIN mq_files f ON f.id = s.file_id
+              WHERE f.path = ?1 ORDER BY s.id",
+        )
+        .expect("prepare the stored symbol query");
+    statement
+        .query_map([path], |row| Ok((row.get(0)?, row.get(1)?)))
+        .expect("query the stored symbols")
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .expect("read the stored symbols")
+}
+
+/// One `/sync` answer without its wall-clock timings: two runs are comparable
+/// because the timings are measurements, not behavior.
+fn without_timings(mut report: Value) -> Value {
+    if let Some(object) = report.as_object_mut() {
+        object.remove("timings");
+    }
+    report
+}
+
 /// One listing row as `(name, qualified_name, kind, path, start_line)`: the
 /// static half of the D2 row shape, so the pin reads as the fixture itself.
 fn listing_row(row: &Value) -> (String, String, String, String, i64) {
@@ -650,4 +707,254 @@ fn graph_query_node_forms_are_unchanged() {
     let (status, error) = daemon.get("/graph/query");
     assert_eq!(status, 400, "{error}");
     assert_eq!(error["error"], "node (id) or query (node name) is required");
+}
+
+// ---------------------------------------------------------------------------
+// POST /sync `paths` — the bounded subset sync (unit E, S1–S5)
+// ---------------------------------------------------------------------------
+
+/// The frozen F3 note: the caller is told the filter bounds the file phase and
+/// nothing else. `in_scope`/`total` are the numbers the plan measured.
+fn paths_note(in_scope: u64, total: u64) -> String {
+    format!("paths filter applied to the file phase only ({in_scope} of {total} files in scope)")
+}
+
+/// The named note of one `/sync` answer, or `None` when it is absent.
+fn has_note(report: &Value, expected: &str) -> bool {
+    report["notes"]
+        .as_array()
+        .expect("notes array")
+        .iter()
+        .any(|note| note.as_str() == Some(expected))
+}
+
+/// S1 + S5: `paths` bounds the file phase — the dirty in-scope file is
+/// re-parsed (its row and symbols refreshed) while the dirty out-of-scope file's
+/// stored state, symbols included, is untouched; the response says so.
+#[test]
+fn paths_sync_reparses_only_the_in_scope_file() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let repo = MiniRepo::new(temp.path());
+    add_crates_slice(&repo);
+    let daemon = Daemon::spawn(temp.path());
+    sync(&daemon, &repo.root);
+
+    let in_scope_row_before = stored_file_row(&daemon, "crates/engine/src/core.ts");
+    let out_of_scope_row_before = stored_file_row(&daemon, "src/a.ts");
+    let out_of_scope_symbols_before = stored_symbol_rows(&daemon, "src/a.ts");
+
+    // Both files change on disk: one inside the requested prefix, one outside.
+    std::fs::write(
+        repo.root.join("crates/engine/src/core.ts"),
+        "export function helper(n: number): number { return n * 2; }\nexport class Engine { step(): number { return helper(1); } }\nexport function added(): number { return 2; }\n",
+    )
+    .expect("dirty the in-scope file");
+    std::fs::write(
+        repo.root.join("src/a.ts"),
+        "export function alpha(x: number): number { return x + 1; }\nexport function beta(): number { return 2; }\n",
+    )
+    .expect("dirty the out-of-scope file");
+
+    let report = sync_with_paths(&daemon, &repo.root, Some(json!(["crates/engine/src"])));
+
+    // The file phase is the subset: one file scanned, parsed, persisted.
+    assert_eq!(report["files_scanned"], 1, "the scan is the in-scope subset: {report}");
+    assert_eq!(report["files_parsed"], 1, "the dirty in-scope file is re-parsed: {report}");
+    assert_eq!(report["files_persisted"], 1, "{report}");
+    assert_eq!(report["files_skipped"], 0, "{report}");
+    assert_eq!(
+        report["drift"],
+        json!({"current": 1, "changed": 0, "missing": 0, "unknown": 0}),
+        "drift reconciles the in-scope subset only: {report}"
+    );
+
+    // S5: the honest contract note, with the measured numbers.
+    let expected_note = paths_note(1, 4);
+    assert!(
+        has_note(&report, &expected_note),
+        "the response carries the frozen note {expected_note:?}: {report}"
+    );
+
+    // The in-scope file's stored row follows the new bytes and is reconciled.
+    let in_scope_row_after = stored_file_row(&daemon, "crates/engine/src/core.ts");
+    assert_ne!(
+        in_scope_row_after.2, in_scope_row_before.2,
+        "the stored content hash is the new one: {in_scope_row_after:?}"
+    );
+    assert_eq!(in_scope_row_after.3, "current", "the re-parsed file is current");
+    let in_scope_symbols: Vec<String> = stored_symbol_rows(&daemon, "crates/engine/src/core.ts")
+        .into_iter()
+        .map(|(_, name)| name)
+        .collect();
+    assert_eq!(
+        in_scope_symbols,
+        vec!["helper".to_owned(), "Engine".to_owned(), "step".to_owned(), "added".to_owned()],
+        "the new declaration is persisted"
+    );
+
+    // The out-of-scope file is dirty on disk and untouched in the store: same
+    // file row (hash, stat, drift) and the same symbol rows, same ids.
+    assert_eq!(
+        stored_file_row(&daemon, "src/a.ts"),
+        out_of_scope_row_before,
+        "an out-of-scope file's stored row is untouched"
+    );
+    assert_eq!(
+        stored_symbol_rows(&daemon, "src/a.ts"),
+        out_of_scope_symbols_before,
+        "an out-of-scope file's symbol rows are untouched"
+    );
+}
+
+/// S2: `paths: []` and a missing `paths` key are today's behavior — the full
+/// incremental scan, the same answer, and no filter note in either.
+#[test]
+fn empty_and_missing_paths_keep_the_full_sync() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let repo = MiniRepo::new(temp.path());
+    add_crates_slice(&repo);
+    let daemon = Daemon::spawn(temp.path());
+    sync(&daemon, &repo.root);
+
+    let empty = sync_with_paths(&daemon, &repo.root, Some(json!([])));
+    let missing = sync_with_paths(&daemon, &repo.root, None);
+
+    assert_eq!(empty["files_scanned"], 4, "the full tree is scanned: {empty}");
+    assert_eq!(missing["files_scanned"], 4, "{missing}");
+    assert_eq!(
+        without_timings(empty.clone()),
+        without_timings(missing.clone()),
+        "an empty array and a missing key answer the same"
+    );
+    for report in [&empty, &missing] {
+        assert!(
+            !report["notes"]
+                .as_array()
+                .expect("notes array")
+                .iter()
+                .any(|note| note.as_str().is_some_and(|note| note.starts_with("paths filter"))),
+            "no filter note without a filter: {report}"
+        );
+    }
+}
+
+/// S3: path hygiene fails closed — a `..` segment and an empty entry are `400`s
+/// that name the entry and write nothing; an absolute-looking entry is
+/// normalized by stripping its leading slash (the chosen behavior, pinned
+/// against the relative form).
+#[test]
+fn paths_reject_parent_segments_and_empty_entries_and_normalize_absolute() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let repo = MiniRepo::new(temp.path());
+    add_crates_slice(&repo);
+    let daemon = Daemon::spawn(temp.path());
+    sync(&daemon, &repo.root);
+    let files = count(&daemon, "mq_files");
+    let symbols = count(&daemon, "mq_code_symbols");
+
+    let (status, error) = daemon.post(
+        "/sync",
+        json!({"root": repo.root.to_string_lossy(), "paths": ["crates/engine/../daemon/src"]}),
+    );
+    assert_eq!(status, 400, "{error}");
+    assert!(
+        error["error"]
+            .as_str()
+            .is_some_and(|message| message.contains("crates/engine/../daemon/src")),
+        "the message names the entry: {error}"
+    );
+
+    let (status, error) = daemon.post(
+        "/sync",
+        json!({"root": repo.root.to_string_lossy(), "paths": [""]}),
+    );
+    assert_eq!(status, 400, "{error}");
+    assert!(
+        error["error"]
+            .as_str()
+            .is_some_and(|message| message.contains("\"\"") && message.contains("empty")),
+        "the message names the empty entry: {error}"
+    );
+
+    assert_eq!(count(&daemon, "mq_files"), files, "a rejected request writes no file row");
+    assert_eq!(
+        count(&daemon, "mq_code_symbols"),
+        symbols,
+        "a rejected request writes no symbol row"
+    );
+
+    // The chosen absolute-path behavior: the leading slash is stripped, so the
+    // entry means exactly what its repo-relative form means.
+    let absolute = sync_with_paths(&daemon, &repo.root, Some(json!(["/crates/engine/src"])));
+    let relative = sync_with_paths(&daemon, &repo.root, Some(json!(["crates/engine/src"])));
+    assert_eq!(
+        without_timings(absolute.clone()),
+        without_timings(relative),
+        "an absolute-looking entry is normalized to its relative form: {absolute}"
+    );
+    assert_eq!(absolute["files_scanned"], 1, "{absolute}");
+}
+
+/// S4 + F5: a warm `paths` sync parses nothing — the stat gate still holds
+/// inside the subset — while `files_scanned` reports only the in-scope files.
+#[test]
+fn a_warm_paths_sync_parses_nothing_and_scans_the_subset() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let repo = MiniRepo::new(temp.path());
+    add_crates_slice(&repo);
+    let daemon = Daemon::spawn(temp.path());
+    sync(&daemon, &repo.root);
+    let symbols_before = stored_symbol_rows(&daemon, "crates/engine/src/core.ts");
+
+    let warm = sync_with_paths(&daemon, &repo.root, Some(json!(["crates/engine/src"])));
+
+    assert_eq!(warm["files_scanned"], 1, "only the in-scope file is in the batch: {warm}");
+    assert_eq!(warm["files_parsed"], 0, "the stat gate still holds: {warm}");
+    assert_eq!(warm["files_skipped"], 1, "{warm}");
+    assert_eq!(warm["files_persisted"], 0, "{warm}");
+    assert_eq!(warm["symbols"], 0, "no symbol row is rewritten: {warm}");
+    assert_eq!(
+        warm["timings"]["parse_ms"],
+        json!(0),
+        "nothing was parsed, so there is no parse time: {warm}"
+    );
+    assert_eq!(
+        stored_symbol_rows(&daemon, "crates/engine/src/core.ts"),
+        symbols_before,
+        "the warm subset run rewrites nothing"
+    );
+    assert!(
+        has_note(&warm, &paths_note(1, 4)),
+        "the note reports the subset: {warm}"
+    );
+}
+
+/// F2: prefixes union, a file-exact prefix is its own scope, and a prefix that
+/// matches nothing contributes zero files instead of an error or a guess.
+#[test]
+fn paths_union_prefixes_and_a_prefix_that_matches_nothing() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let repo = MiniRepo::new(temp.path());
+    add_crates_slice(&repo);
+    let daemon = Daemon::spawn(temp.path());
+    sync(&daemon, &repo.root);
+
+    let report = sync_with_paths(
+        &daemon,
+        &repo.root,
+        Some(json!(["crates/engine/src", "src/b.ts", "nothing/here"])),
+    );
+
+    assert_eq!(report["files_scanned"], 2, "the union of the prefixes: {report}");
+    assert_eq!(report["files_parsed"], 0, "both in-scope files are warm: {report}");
+    assert_eq!(report["files_skipped"], 2, "{report}");
+    assert_eq!(
+        report["drift"],
+        json!({"current": 2, "changed": 0, "missing": 0, "unknown": 0}),
+        "the drift reconcile covers the union only: {report}"
+    );
+    assert!(
+        has_note(&report, &paths_note(2, 4)),
+        "the unknown-entry prefix is not an error and adds no file: {report}"
+    );
 }
