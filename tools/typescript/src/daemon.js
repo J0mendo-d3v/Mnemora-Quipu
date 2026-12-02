@@ -47,6 +47,7 @@ export const ENDPOINTS = Object.freeze({
   status: "/status",
   doctor: "/doctor",
   scope: "/scope",
+  decisions: "/decisions",
 });
 
 /**
@@ -63,6 +64,7 @@ const SCOPED_PATHS = Object.freeze([
   ENDPOINTS.graphQuery,
   ENDPOINTS.sync,
   ENDPOINTS.review,
+  ENDPOINTS.decisions,
 ]);
 
 /** A caller-named scope in a query or body bag: the only thing that overrides the session scope. */
@@ -243,6 +245,12 @@ export function createDaemonClient(options = {}) {
     },
     /** GET /scope?root= — the canonical scope of one path (unit G5, F1/F2). */
     resolveScope: (root) => request("GET", ENDPOINTS.scope, { query: { root } }),
+    /**
+     * GET /decisions — one scope's validated, fresh facts in salience order
+     * (unit G6, F1). The scope is always named: `/decisions` refuses an unnamed
+     * request (`scope is required for decisions`).
+     */
+    decisions: (query) => request("GET", ENDPOINTS.decisions, { query }),
     /**
      * Snapshot of the tracked health, for the footer/widget (never throws).
      * @returns {{ state: "unknown"|"ok"|"degraded"|"offline", reasons: string[], lastError: { kind: string, message: string, at: number } | null }}

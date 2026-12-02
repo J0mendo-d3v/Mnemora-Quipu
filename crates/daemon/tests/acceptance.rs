@@ -1514,6 +1514,210 @@ fn scope_endpoint_requires_a_root_and_fails_closed() {
 }
 
 // ---------------------------------------------------------------------------
+// Decision briefing (unit G6: F1, S7/S8)
+// ---------------------------------------------------------------------------
+
+/// Capture one fact whose text is exactly `text` in `scope`; a distinct subject
+/// node per fact keeps two captures from deduping onto one row. Returns the
+/// fact id.
+fn capture_decision(daemon: &Daemon, scope: &str, subject: &str, text: &str) -> i64 {
+    let captured = expect_ok(daemon.post(
+        "/capture",
+        json!({
+            "scope": scope,
+            "text": text,
+            "node": subject,
+            "predicate": "marks",
+            "object": "the briefing fixture",
+            "evidence": [{"source_type": "file", "uri": "src/decisions.rs", "locator": "L1"}],
+        }),
+    ));
+    captured["fact_id"].as_i64().expect("fact id")
+}
+
+/// Seed the stored fields the briefing filters on. The daemon is the writer of
+/// the row (a capture put it there); the test sets one row's state directly,
+/// exactly like `mark_stored_errors` in `tests/pipeline.rs`.
+fn seed_fact_state(
+    daemon: &Daemon,
+    fact_id: i64,
+    lifecycle: &str,
+    freshness: &str,
+    occurrences: i64,
+) {
+    let updated = store(daemon)
+        .execute(
+            "UPDATE mq_facts
+                SET lifecycle_state = ?1, derived_freshness = ?2, occurrence_count = ?3
+              WHERE id = ?4",
+            rusqlite::params![lifecycle, freshness, occurrences, fact_id],
+        )
+        .expect("seed the stored fact state");
+    assert_eq!(updated, 1, "exactly one stored row for fact {fact_id}");
+}
+
+/// `GET /decisions` for one named scope, with extra query parameters appended.
+fn decisions(daemon: &Daemon, scope: &str, extra: &str) -> Value {
+    expect_ok(daemon.get(&format!("/decisions?scope={}{extra}", urlencode(scope))))
+}
+
+/// The `facts` ids of one briefing answer, in payload order.
+fn decision_ids(payload: &Value) -> Vec<i64> {
+    payload["facts"]
+        .as_array()
+        .expect("facts array")
+        .iter()
+        .map(|fact| fact["id"].as_i64().expect("fact id"))
+        .collect()
+}
+
+/// S7 + F1: the briefing lists ONLY the validated and active facts of the named
+/// scope, in `occurrence_count DESC, id ASC` order, and carries the frozen
+/// envelope (`scope`, `count`, `facts{id,class,text}`, `truncated`).
+#[test]
+fn decisions_list_the_validated_facts_in_salience_order() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let daemon = Daemon::spawn(temp.path());
+    let scope = named_scope("briefing");
+
+    let low = capture_decision(&daemon, &scope, "Low Marker", "low salience decision");
+    let disputed = capture_decision(&daemon, &scope, "Disputed Marker", "disputed decision");
+    let stale = capture_decision(&daemon, &scope, "Stale Marker", "stale decision");
+    let top = capture_decision(&daemon, &scope, "Top Marker", "top decision");
+    let runner_up = capture_decision(&daemon, &scope, "RunnerUp Marker", "second top decision");
+    let middle = capture_decision(&daemon, &scope, "Middle Marker", "middle decision");
+
+    seed_fact_state(&daemon, low, "validated", "active", 2);
+    seed_fact_state(&daemon, disputed, "disputed", "active", 99);
+    seed_fact_state(&daemon, stale, "validated", "needs_review", 98);
+    seed_fact_state(&daemon, top, "validated", "active", 9);
+    seed_fact_state(&daemon, runner_up, "validated", "active", 9);
+    seed_fact_state(&daemon, middle, "validated", "active", 5);
+
+    let briefing = decisions(&daemon, &scope, "");
+
+    // The frozen envelope, key for key.
+    let mut keys: Vec<&str> = briefing
+        .as_object()
+        .expect("briefing object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(keys, vec!["count", "facts", "scope", "truncated"], "{briefing}");
+    assert_eq!(briefing["scope"], json!(scope), "{briefing}");
+    assert_eq!(briefing["truncated"], json!(false), "the fixture fits one page: {briefing}");
+    assert_eq!(briefing["count"], json!(4), "count is the page size: {briefing}");
+
+    // Salience order, and the excluded states are absent: the disputed fact
+    // (lifecycle) and the stale one (freshness) never reach a briefing.
+    assert_eq!(
+        decision_ids(&briefing),
+        vec![top, runner_up, middle, low],
+        "occurrence_count DESC then id ASC: {briefing}"
+    );
+    let facts = briefing["facts"].as_array().expect("facts array");
+    assert_eq!(facts[0]["text"], json!("top decision"), "{briefing}");
+    assert_eq!(
+        facts[0]["class"],
+        json!("marks"),
+        "class is the stored predicate (F1): {briefing}"
+    );
+    let texts: Vec<&str> = facts
+        .iter()
+        .map(|fact| fact["text"].as_str().expect("fact text"))
+        .collect();
+    assert!(
+        !texts.contains(&"disputed decision") && !texts.contains(&"stale decision"),
+        "only validated + active facts are briefed: {briefing}"
+    );
+}
+
+/// S7 + F1: one fact's text is capped at 240 characters, and the byte budget
+/// drops trailing rows whole (never slicing one) with the `truncated` flag
+/// telling the truth about what was dropped.
+#[test]
+fn decisions_cap_the_text_and_trim_whole_rows_to_the_byte_budget() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let daemon = Daemon::spawn(temp.path());
+    let scope = named_scope("budget");
+
+    let long_text = "d".repeat(400);
+    let first = capture_decision(&daemon, &scope, "First Marker", &long_text);
+    let second = capture_decision(&daemon, &scope, "Second Marker", &long_text);
+    seed_fact_state(&daemon, first, "validated", "active", 2);
+    seed_fact_state(&daemon, second, "validated", "active", 1);
+
+    let briefing = decisions(&daemon, &scope, "");
+    let facts = briefing["facts"].as_array().expect("facts array");
+    assert_eq!(facts.len(), 2, "both facts fit the default budget: {briefing}");
+    assert_eq!(briefing["truncated"], json!(false), "{briefing}");
+    let capped = facts[0]["text"].as_str().expect("fact text");
+    assert_eq!(capped.chars().count(), 240, "the text cap is 240 characters");
+    assert_eq!(capped, &long_text[..240], "the cap keeps the leading characters");
+
+    // A budget that fits exactly one richer row keeps that row whole and drops
+    // the other, reporting the drop.
+    let one_row = serde_json::to_vec(&vec![facts[0].clone()]).expect("encode one row");
+    let trimmed = decisions(&daemon, &scope, &format!("&max_bytes={}", one_row.len()));
+    assert_eq!(trimmed["truncated"], json!(true), "a dropped row is reported: {trimmed}");
+    assert_eq!(trimmed["count"], json!(1), "{trimmed}");
+    let kept = trimmed["facts"].as_array().expect("facts array");
+    assert_eq!(
+        kept[0], facts[0],
+        "rows are dropped whole, never sliced: {trimmed}"
+    );
+
+    // A budget no row fits answers empty and says so.
+    let none = decisions(&daemon, &scope, "&max_bytes=1");
+    assert_eq!(none["count"], json!(0), "{none}");
+    assert_eq!(none["facts"], json!([]), "{none}");
+    assert_eq!(none["truncated"], json!(true), "{none}");
+}
+
+/// S8 + F1: the endpoint never guesses the caller's scope (an unnamed request
+/// is a `400` naming the parameter), an unknown-but-well-formed scope answers
+/// empty without creating it, and the endpoint is `GET` only.
+#[test]
+fn decisions_require_a_scope_and_answer_an_unknown_one_empty() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let daemon = Daemon::spawn(temp.path());
+
+    let (status, error) = daemon.get("/decisions");
+    assert_eq!(status, 400, "{error}");
+    assert_eq!(
+        error["error"],
+        json!("scope is required for decisions"),
+        "the refusal names what is missing: {error}"
+    );
+
+    // A malformed id is the same `400` every scope-reading endpoint gives.
+    let (status, error) = daemon.get("/decisions?scope=not-a-scope");
+    assert_eq!(status, 400, "{error}");
+    assert_eq!(
+        error["error"],
+        json!("scope must be a canonical <project>@<8 lowercase hex> id, got \"not-a-scope\""),
+        "{error}"
+    );
+
+    // A well-formed scope nothing was captured in answers empty — and reading it
+    // writes nothing, not even the scope row.
+    let unknown = named_scope("no-capture-yet");
+    let empty = decisions(&daemon, &unknown, "");
+    assert_eq!(empty["scope"], json!(unknown), "{empty}");
+    assert_eq!(empty["count"], json!(0), "{empty}");
+    assert_eq!(empty["facts"], json!([]), "{empty}");
+    assert_eq!(empty["truncated"], json!(false), "{empty}");
+    assert_eq!(count(&daemon, "mq_scopes"), 0, "a briefing read creates no scope row");
+    assert_eq!(count(&daemon, "mq_facts"), 0, "and writes no fact");
+
+    // GET only: a `POST /decisions` is the daemon's method refusal.
+    let (status, error) = daemon.post("/decisions", json!({"scope": unknown}));
+    assert_eq!(status, 405, "{error}");
+    assert_eq!(error["error"], json!("/decisions only accepts GET"), "{error}");
+}
+
+// ---------------------------------------------------------------------------
 // Service lifecycle (unit G2: F1-F3, S1-S4)
 // ---------------------------------------------------------------------------
 

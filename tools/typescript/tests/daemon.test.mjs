@@ -58,6 +58,7 @@ test("summary returns the parsed payload with the documented endpoint map", asyn
     status: "/status",
     doctor: "/doctor",
     scope: "/scope",
+    decisions: "/decisions",
   });
 });
 
@@ -126,6 +127,25 @@ test("resolving a root is one read-only /scope call that never names a scope its
   assert.equal(rejected.ok, false);
   assert.equal(rejected.status, 400);
   assert.equal(rejected.data.error, "root is required");
+});
+
+test("the decision briefing is one GET carrying the session scope and its budget", async (t) => {
+  const { daemon, calls } = client(t, () =>
+    jsonResponse({ scope: "repo@deadbeef", count: 1, facts: [{ id: 4, class: "marks", text: "one fact" }], truncated: false }),
+  );
+  daemon.setScope("repo@deadbeef");
+
+  const result = await daemon.decisions({ max_bytes: 1200 });
+
+  assert.equal(result.ok, true);
+  assert.equal(result.data.count, 1);
+  assert.equal(calls.length, 1, "one read, nothing else");
+  const sent = new URL(calls[0].url);
+  assert.equal(sent.pathname, "/decisions");
+  assert.equal(sent.searchParams.get("scope"), "repo@deadbeef");
+  assert.equal(sent.searchParams.get("max_bytes"), "1200");
+  assert.deepEqual([...sent.searchParams.keys()], ["max_bytes", "scope"], "only the budget and the scope");
+  assert.equal(calls[0].method, "GET");
 });
 
 test("a stopped daemon is reported as offline and never throws", async (t) => {

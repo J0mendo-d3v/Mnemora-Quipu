@@ -36,6 +36,11 @@
 //!   the name to send; that probe is read-only and creates no scope row
 //!   (unit G5, F1).
 //!
+//!   `GET /decisions?scope=<id>&max_bytes=<n>` is the opposite case on purpose:
+//!   it serves one scope's decision briefing (validated, fresh facts in
+//!   salience order) and refuses an unnamed request, because a briefing about
+//!   the wrong project is worse than none (unit G6, F1).
+//!
 //! Observability surfaces (T12 hardening):
 //!
 //! - `GET /metrics?since=<rfc3339>` reports persisted behaviour aggregates
@@ -187,6 +192,7 @@ pub fn route(request: &Request, state: &DaemonState) -> Response {
         "/review" => method(request, "POST").and_then(|()| review(request, state)),
         "/status" => method(request, "GET").and_then(|()| status(state)),
         "/scope" => method(request, "GET").and_then(|()| scope_of_root(request)),
+        "/decisions" => method(request, "GET").and_then(|()| decisions(request, state)),
         "/jobs/run" => method(request, "POST").and_then(|()| jobs_run(request, state)),
         "/metrics" => method(request, "GET").and_then(|()| metrics(request, state)),
         "/doctor" => method(request, "GET").and_then(|()| doctor(state)),
@@ -243,6 +249,7 @@ const ENDPOINT_KEYS: &[&str] = &[
     "/review",
     "/status",
     "/scope",
+    "/decisions",
     "/jobs/run",
     "/metrics",
     "/doctor",
@@ -563,6 +570,88 @@ fn scope_of_root(request: &Request) -> Result<Value, ApiError> {
     Ok(json!({
         "scope": resolved.to_string(),
         "root": canonical.to_string_lossy(),
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// GET /decisions — the decision briefing (unit G6: F1, S7/S8)
+// ---------------------------------------------------------------------------
+
+/// Characters kept from one fact's text in a briefing (F1): one stored claim
+/// cannot dominate the injected context.
+const DECISIONS_TEXT_CHARS: usize = 240;
+
+fn decisions(request: &Request, state: &DaemonState) -> Result<Value, ApiError> {
+    // F1/S8: the daemon cannot see the caller's cwd, and a briefing about the
+    // wrong project is worse than none, so an unnamed scope is refused by name
+    // instead of falling back to the daemon's own canonical one.
+    let Some(raw) = named_scope(request, None) else {
+        return Err(ApiError::BadRequest(
+            "scope is required for decisions".to_owned(),
+        ));
+    };
+    let scope = parse_scope(&raw)?;
+    let max_bytes = usizefield(request, &["max_bytes"], query::consts::DEFAULT_MAX_BYTES)?;
+    let canonical = scope.to_string();
+
+    // A pure read (F1): the scope row is looked up, never created, so a briefing
+    // for a project nothing was captured in answers empty and writes nothing.
+    // Salience is the PA5 evidence-merge counter (never the access log, D27-PA5)
+    // and `id ASC` breaks ties, so two calls answer in the same order.
+    let rows: Vec<(i64, String, String)> = state.store.read(|conn| {
+        let scope_row: Option<i64> = conn
+            .query_row(
+                "SELECT id FROM mq_scopes WHERE scope_id = ?1",
+                params![&canonical],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(scope_row) = scope_row else {
+            return Ok(Vec::new());
+        };
+        let mut statement = conn.prepare(
+            "SELECT id, predicate, COALESCE(fact_text, '') FROM mq_facts
+              WHERE scope_id = ?1
+                AND lifecycle_state = 'validated'
+                AND derived_freshness = 'active'
+              ORDER BY occurrence_count DESC, id ASC",
+        )?;
+        let rows = statement.query_map(params![scope_row], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })?;
+        rows.collect()
+    })?;
+
+    let mut facts: Vec<Value> = rows
+        .into_iter()
+        .map(|(id, predicate, text)| {
+            json!({
+                "id": id,
+                "class": predicate,
+                "text": text.chars().take(DECISIONS_TEXT_CHARS).collect::<String>(),
+            })
+        })
+        .collect();
+
+    // The same whole-row trim `/graph/query?kind=code` uses (D28-P5): a row is
+    // dropped, never sliced, and `truncated` reports every drop.
+    let mut truncated = false;
+    while !facts.is_empty() {
+        let bytes = serde_json::to_vec(&facts)
+            .map(|encoded| encoded.len())
+            .unwrap_or(usize::MAX);
+        if bytes <= max_bytes {
+            break;
+        }
+        facts.pop();
+        truncated = true;
+    }
+
+    Ok(json!({
+        "scope": canonical,
+        "count": facts.len(),
+        "facts": facts,
+        "truncated": truncated,
     }))
 }
 

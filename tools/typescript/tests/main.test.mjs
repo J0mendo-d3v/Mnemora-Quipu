@@ -897,3 +897,109 @@ test("(27) a failed scope resolution fails open: the next session's requests sta
     .execute("call-capture", { text: "one fact" }, undefined, undefined, host.ctx);
   assert.deepEqual(JSON.parse(calls.at(-1).body), { text: "one fact" }, "no scope key is invented");
 });
+
+/**
+ * `GET /decisions` as the daemon answers it (crates/daemon/src/api.rs
+ * `decisions`): validated + active facts of ONE named scope, salience order.
+ */
+const DECISIONS_FIXTURE = Object.freeze({
+  scope: "other-project@1a2b3c4d",
+  count: 3,
+  facts: [
+    { id: 7, class: "marks", text: "the daemon never guesses a caller's scope" },
+    { id: 9, class: "uses", text: "the briefing is fetched once per session" },
+    { id: 11, class: "shows", text: "the widget appears only when the daemon needs attention" },
+  ],
+  truncated: false,
+});
+
+/** {@link routes} with the real `/scope` + `/decisions` contracts in place. */
+function briefingRoutes(decisionsPayload) {
+  return (url, init) => {
+    const path = new URL(url).pathname;
+    if (path === "/scope") return jsonResponse({ scope: DECISIONS_FIXTURE.scope, root: process.cwd() });
+    if (path === "/decisions") return decisionsPayload();
+    return routes(url, init);
+  };
+}
+
+/** The `/decisions` calls a recorded session made. */
+function decisionCalls(calls) {
+  return calls.filter((call) => new URL(call.url).pathname === "/decisions");
+}
+
+test("(28) session_start fetches the briefing once and the first user turn injects it exactly once", async (t) => {
+  const { host, calls } = boot(t, briefingRoutes(() => jsonResponse(DECISIONS_FIXTURE)));
+
+  await host.emit("session_start", { reason: "startup" });
+
+  // F2: one fetch per session, naming the resolved scope and its budget.
+  const fetches = decisionCalls(calls);
+  assert.equal(fetches.length, 1, "one briefing fetch per session");
+  const sent = new URL(fetches[0].url);
+  assert.equal(sent.searchParams.get("scope"), DECISIONS_FIXTURE.scope);
+  assert.equal(sent.searchParams.get("max_bytes"), "1200");
+  assert.equal(fetches[0].method, "GET");
+
+  // F3: a run started by a custom message is not a user turn — it injects
+  // nothing and leaves the briefing pending.
+  const [skipped] = await host.emit("before_agent_start", { messageType: "custom", message: {} });
+  assert.equal(skipped, undefined, "no injection on a non-user run");
+
+  const [first] = await host.emit("before_agent_start", { messageType: "user", prompt: "hola" });
+  assert.ok(first?.message, "the first user turn receives one agent-context message");
+  assert.equal(typeof first.message.customType, "string", "the message is tagged with a customType");
+  const content = first.message.content;
+  assert.equal(typeof content, "string", "the briefing is plain text");
+  assert.ok(
+    content.startsWith(`mnemora decisions for ${DECISIONS_FIXTURE.scope}`),
+    `the header names the scope: ${content}`,
+  );
+  assert.ok(content.includes("3 facts"), `the header counts the facts: ${content}`);
+  assert.ok(!content.trimStart().startsWith("#"), `no markdown headers: ${content}`);
+  for (const fact of DECISIONS_FIXTURE.facts) {
+    assert.ok(content.includes(fact.text), `every fact line is present: ${fact.text}`);
+  }
+  assert.ok(content.length < 1500, `the briefing stays under 1500 chars (${content.length})`);
+
+  // F3: consumed after the first injection — no later turn repeats it, and no
+  // other lifecycle fetches /decisions (F4).
+  const [second] = await host.emit("before_agent_start", { messageType: "user", prompt: "again" });
+  assert.equal(second, undefined, "the briefing is injected exactly once");
+  await host.emit("turn_start", { turnIndex: 1, timestamp: Date.now() });
+  await host.tools
+    .get("quipu_search")
+    .execute("call-search", { query: "fts5" }, undefined, undefined, host.ctx);
+  await host.tools
+    .get("quipu_capture")
+    .execute("call-capture", { text: "one fact" }, undefined, undefined, host.ctx);
+  assert.equal(decisionCalls(calls).length, 1, "/decisions is only fetched at session_start");
+});
+
+test("(29) a session whose briefing fetch failed injects nothing, ever", async (t) => {
+  const { host, calls } = boot(t, briefingRoutes(() => jsonResponse({ error: "store: busy" }, 500)));
+
+  await host.emit("session_start", { reason: "startup" });
+  assert.equal(decisionCalls(calls).length, 1, "the session still asked once");
+
+  for (const prompt of ["hola", "y esto?"]) {
+    const [injection] = await host.emit("before_agent_start", { messageType: "user", prompt });
+    assert.equal(injection, undefined, "a failed fetch leaves nothing to inject");
+  }
+});
+
+test("(30) an empty briefing injects nothing, and an unresolved scope never fetches one", async (t) => {
+  const empty = boot(t, briefingRoutes(() => jsonResponse({ scope: DECISIONS_FIXTURE.scope, count: 0, facts: [], truncated: false })));
+  await empty.host.emit("session_start", { reason: "startup" });
+  const [injection] = await empty.host.emit("before_agent_start", { messageType: "user", prompt: "hola" });
+  assert.equal(injection, undefined, "an empty fact list is not a briefing");
+  empty.host.emit("session_shutdown", { reason: "quit" });
+
+  // The daemon never guesses the caller's project, so a session without a
+  // resolved scope has nothing to ask for.
+  const unresolved = boot(t);
+  await unresolved.host.emit("session_start", { reason: "startup" });
+  assert.equal(decisionCalls(unresolved.calls).length, 0, "no scope resolved, no briefing fetched");
+  const [absent] = await unresolved.host.emit("before_agent_start", { messageType: "user", prompt: "hola" });
+  assert.equal(absent, undefined, "nothing pending, nothing injected");
+});

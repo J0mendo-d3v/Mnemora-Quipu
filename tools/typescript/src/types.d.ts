@@ -59,6 +59,8 @@ export interface Endpoints {
   doctor: string;
   /** GET /scope?root= — one path's canonical scope; the only endpoint that takes a `root`. */
   scope: string;
+  /** GET /decisions?scope= — one scope's validated, fresh facts; never answered unnamed. */
+  decisions: string;
 }
 
 export interface Totals {
@@ -137,6 +139,23 @@ export interface GraphQueryPayload {
   bytes?: number;
 }
 
+/** GET /decisions — the decision briefing (crates/daemon/src/api.rs `decisions`). */
+export interface DecisionsPayload {
+  /** The canonical scope the briefing was served for. */
+  scope: string;
+  /** Size of `facts` (rows the byte budget dropped are not counted). */
+  count: number;
+  facts: Array<{
+    id: number;
+    /** The stored `mq_facts.predicate`. */
+    class: string;
+    /** The fact text, capped at 240 characters (F1). */
+    text: string;
+  }>;
+  /** True when the byte budget dropped rows. */
+  truncated: boolean;
+}
+
 /** POST /sync — `SyncSummary` from crates/engine/src/codegraph.rs. */
 export interface SyncPayload {
   files_persisted?: number;
@@ -188,6 +207,8 @@ export interface DaemonClient {
   setScope(next?: string): void;
   /** GET /scope?root= — read-only resolution of one path's canonical scope; names no scope itself. */
   resolveScope(root: string): Promise<DaemonResult<{ scope: string; root: string }>>;
+  /** GET /decisions — one scope's validated, fresh facts in salience order; the scope is always named. */
+  decisions(query?: Record<string, unknown>): Promise<DaemonResult<DecisionsPayload>>;
   summary(): Promise<DaemonResult<SummaryPayload>>;
   capture(body: Record<string, unknown>): Promise<DaemonResult<CapturePayload>>;
   link(body: Record<string, unknown>): Promise<DaemonResult<{ edge_id?: number }>>;
