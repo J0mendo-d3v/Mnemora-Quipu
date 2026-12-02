@@ -20,6 +20,8 @@ export const STATUS_ID = "mnemora-quipu";
 export const DEBOUNCE_MS = 250;
 export const ONLINE_STATUS = "mnemora quipu · online";
 export const OFFLINE_STATUS = "mnemora quipu · offline";
+/** No probe has resolved yet, so the chip claims nothing about the daemon. */
+export const STARTING_STATUS = "mnemora quipu · starting";
 /** Hash of the hidden widget, so hiding is itself a change the surface tracks. */
 const HIDDEN_HASH = "\u0000hidden";
 /** Explicit emptiness: a reachable daemon with nothing captured yet. */
@@ -86,7 +88,8 @@ function errorClock(lastError) {
 
 /**
  * Footer chip for a tracked health snapshot. `ok`/`offline` keep their wording;
- * `degraded` carries the check names when the daemon named them.
+ * `degraded` carries the check names when the daemon named them; `unknown` (no
+ * probe resolved yet) stays neutral instead of claiming the online green.
  * @param {{ state: string, reasons?: string[] }} health
  */
 export function formatStatus(health) {
@@ -94,7 +97,8 @@ export function formatStatus(health) {
     const reasons = Array.isArray(health.reasons) ? health.reasons : [];
     return reasons.length > 0 ? `mnemora quipu · degraded: ${reasons.join(", ")}` : "mnemora quipu · degraded";
   }
-  return health?.state === HEALTH.offline ? OFFLINE_STATUS : ONLINE_STATUS;
+  if (health?.state === HEALTH.offline) return OFFLINE_STATUS;
+  return health?.state === HEALTH.ok ? ONLINE_STATUS : STARTING_STATUS;
 }
 
 /** Offline widget: the H1 surface without totals, saying since when. */

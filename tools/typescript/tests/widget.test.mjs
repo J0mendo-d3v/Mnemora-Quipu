@@ -6,7 +6,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import { HEALTH } from "../src/daemon.js";
-import { formatClock, formatHealthWidget, formatStatus } from "../src/widget.js";
+import { ONLINE_STATUS, formatClock, formatHealthWidget, formatStatus } from "../src/widget.js";
 
 const SUMMARY = Object.freeze({
   scope: "mnemora-quipu",
@@ -100,4 +100,11 @@ test("the footer chip names the product as Mnemora Quipu in all three states", (
   assert.equal(formatStatus({ state: HEALTH.offline }), "mnemora quipu · offline");
   assert.equal(formatStatus({ state: HEALTH.degraded, reasons: ["migrations", "disk"] }), "mnemora quipu · degraded: migrations, disk");
   assert.equal(formatStatus({ state: HEALTH.degraded, reasons: [] }), "mnemora quipu · degraded");
+});
+
+// Dogfood finding: before the first probe resolves the daemon has said nothing,
+// so a green "online" chip claimed a fact nobody had established yet.
+test("the footer chip starts neutral while no probe has resolved", () => {
+  assert.equal(formatStatus({ state: HEALTH.unknown }), "mnemora quipu · starting");
+  assert.notEqual(formatStatus({ state: HEALTH.unknown }), ONLINE_STATUS);
 });
