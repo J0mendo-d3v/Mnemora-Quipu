@@ -1,0 +1,467 @@
+//! Sync pipeline + post-commit job acceptance tests (task T12; D13/D17/D25/
+//! D26/D27-PA3).
+//!
+//! Every filesystem fixture lives in the temp dir; every HTTP peer is a local
+//! tiny_http mock (zero network).
+
+mod common;
+
+use std::path::Path;
+use std::time::Duration;
+
+use common::{Daemon, MiniRepo, expect_ok, start_json_mock};
+use rusqlite::Connection;
+use serde_json::{Value, json};
+
+/// context7 docs wire shape (the request is served by a local mock only).
+const CONTEXT7_DOC_BODY: &str = r#"{"error_code":0,"error_message":null,"data":{
+  "id":"/left-pad","title":"left-pad","topic":"padding","version":"2.0.0",
+  "chunks":[
+    {"title":"Padding","code":"leftPad('x', 3)","code_language":"js",
+     "source_locator":"README.md","github_url":"https://github.com/left-pad/left-pad"},
+    {"code":"leftPad('y', 5)","code_language":"js"}
+  ]}}"#;
+
+fn summary_totals(daemon: &Daemon) -> Value {
+    expect_ok(daemon.get("/summary"))["totals"].clone()
+}
+
+/// Bulk fixture size. Small sources, enough of them that a cold parse is
+/// measurably above zero milliseconds: "the warm run parsed nothing" is then a
+/// real measurement instead of an integer-rounding artifact.
+const BULK_FILES: usize = 60;
+const BULK_SYMBOLS: usize = 24;
+
+/// Add `files` more indexable sources (each with `symbols` declarations) beside
+/// the mini repo, so parse work is large enough to time.
+fn write_bulk_sources(root: &Path, files: usize, symbols: usize) {
+    let src = root.join("src");
+    for file in 0..files {
+        let mut source = String::new();
+        for symbol in 0..symbols {
+            source.push_str(&format!(
+                "export function bulk_{file}_{symbol}(value: number): number {{ return value + {symbol}; }}\n"
+            ));
+        }
+        std::fs::write(src.join(format!("bulk_{file}.ts")), source).expect("write a bulk source");
+    }
+}
+
+fn sync(daemon: &Daemon, root: &Path) -> Value {
+    expect_ok(daemon.post("/sync", json!({"root": root.to_string_lossy()})))
+}
+
+fn timing(report: &Value, key: &str) -> f64 {
+    report["timings"][key]
+        .as_f64()
+        .unwrap_or_else(|| panic!("missing timing {key}: {report}"))
+}
+
+/// The store the daemon itself opens (`<data>/mnemora.db`), reached from the
+/// test side so one stored verdict can be inspected (or seeded) directly.
+fn store(daemon: &Daemon) -> Connection {
+    let conn = Connection::open(daemon.data_dir.join("mnemora.db")).expect("open the daemon store");
+    conn.busy_timeout(Duration::from_secs(10)).expect("busy timeout");
+    conn
+}
+
+/// Symbol names stored for one indexed file (the file's symbol set, so a test
+/// can see a rewrite replace it instead of appending to it).
+fn stored_symbol_names(daemon: &Daemon, path: &str) -> Vec<String> {
+    let conn = store(daemon);
+    let mut statement = conn
+        .prepare(
+            "SELECT s.name FROM mq_code_symbols s
+             JOIN mq_files f ON f.id = s.file_id
+             WHERE f.path = ?1 ORDER BY s.name",
+        )
+        .expect("prepare the stored symbol query");
+    statement
+        .query_map([path], |row| row.get::<_, String>(0))
+        .expect("query stored symbols")
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .expect("read stored symbols")
+}
+
+/// Seed the stored parse-error count of one file (the retry case: a row that
+/// failed to parse last time must not be trusted as exact).
+fn mark_stored_errors(daemon: &Daemon, path: &str, errors: i64) {
+    let updated = store(daemon)
+        .execute(
+            "UPDATE mq_files SET errors = ?1 WHERE path = ?2",
+            rusqlite::params![errors, path],
+        )
+        .expect("seed the stored parse-error count");
+    assert_eq!(updated, 1, "exactly one stored row for {path}");
+}
+
+/// Stored parse-error count of one file.
+fn stored_errors(daemon: &Daemon, path: &str) -> i64 {
+    store(daemon)
+        .query_row(
+            "SELECT errors FROM mq_files WHERE path = ?1",
+            [path],
+            |row| row.get::<_, i64>(0),
+        )
+        .expect("read the stored parse-error count")
+}
+
+/// A warm sync has nothing to do on disk, so it must not parse: the stored row
+/// proves the symbol rows are exact and `parse_ms` collapses to zero, while
+/// every stored symbol and file row survives (no data loss).
+#[test]
+fn warm_sync_skips_unchanged_files_without_parsing() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let repo = MiniRepo::new(temp.path());
+    write_bulk_sources(&repo.root, BULK_FILES, BULK_SYMBOLS);
+    let daemon = Daemon::spawn(temp.path());
+
+    let cold = sync(&daemon, &repo.root);
+    let scanned = cold["files_scanned"].as_u64().expect("files_scanned");
+    assert_eq!(scanned as usize, BULK_FILES + 2, "fixture size: {cold}");
+    assert_eq!(cold["files_parsed"].as_u64(), Some(scanned), "a cold sync parses every file: {cold}");
+    assert_eq!(cold["files_skipped"], 0, "{cold}");
+    assert_eq!(cold["files_persisted"], scanned, "{cold}");
+    let cold_parse = timing(&cold, "parse_ms");
+    assert!(cold_parse > 0.0, "the cold parse is measurable: {cold}");
+    let totals_before = summary_totals(&daemon);
+
+    let warm = sync(&daemon, &repo.root);
+    assert_eq!(warm["files_scanned"], scanned, "{warm}");
+    assert_eq!(warm["files_parsed"], 0, "a warm sync parses nothing: {warm}");
+    assert!(
+        warm["files_skipped"].as_u64().is_some_and(|skipped| skipped > 0),
+        "the saving is reported: {warm}"
+    );
+    assert_eq!(warm["files_skipped"], scanned, "{warm}");
+    assert_eq!(warm["files_persisted"], 0, "{warm}");
+    assert_eq!(warm["symbols"], 0, "no symbol row was rewritten: {warm}");
+    assert_eq!(warm["unresolved"], 0, "no import ref was rewritten: {warm}");
+    assert_eq!(warm["drift"]["current"], scanned, "{warm}");
+    let warm_parse = timing(&warm, "parse_ms");
+    assert_eq!(warm_parse, 0.0, "no file was parsed, so there is no parse time: {warm}");
+    assert!(warm_parse < cold_parse, "warm {warm_parse} < cold {cold_parse}: {warm}");
+
+    let totals_after = summary_totals(&daemon);
+    assert_eq!(
+        totals_after["symbols_total"], totals_before["symbols_total"],
+        "skipping the parse loses no symbol: {totals_after}"
+    );
+    assert_eq!(totals_after["by_lang"], totals_before["by_lang"], "{totals_after}");
+    let summary = expect_ok(daemon.get("/summary"));
+    assert_eq!(summary["last_sync"]["files"], scanned, "every file row survived: {summary}");
+}
+
+/// A file whose content changed is still fully re-parsed and its symbols
+/// replaced; only that one file is parsed, every unchanged file stays skipped.
+#[test]
+fn changed_content_reparses_exactly_one_file_and_replaces_its_symbols() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let repo = MiniRepo::new(temp.path());
+    write_bulk_sources(&repo.root, BULK_FILES, BULK_SYMBOLS);
+    let daemon = Daemon::spawn(temp.path());
+
+    let cold = sync(&daemon, &repo.root);
+    let scanned = cold["files_scanned"].as_u64().expect("files_scanned");
+    assert_eq!(stored_symbol_names(&daemon, "src/a.ts"), vec!["alpha".to_owned()]);
+    let symbols_before = summary_totals(&daemon)["symbols_total"]
+        .as_i64()
+        .expect("symbols_total");
+
+    std::fs::write(
+        repo.root.join("src/a.ts"),
+        "export function alpha(x: number): number { return x + 1; }\nexport function gamma(x: number): number { return x * 3; }\n",
+    )
+    .expect("rewrite a.ts");
+
+    let changed = sync(&daemon, &repo.root);
+    assert_eq!(changed["files_parsed"], 1, "only the edited file is parsed: {changed}");
+    assert_eq!(changed["files_skipped"], scanned - 1, "{changed}");
+    assert_eq!(changed["files_persisted"], 1, "{changed}");
+    assert_eq!(
+        stored_symbol_names(&daemon, "src/a.ts"),
+        vec!["alpha".to_owned(), "gamma".to_owned()],
+        "the edited file's symbol rows are replaced, never appended"
+    );
+    assert_eq!(
+        summary_totals(&daemon)["symbols_total"].as_i64(),
+        Some(symbols_before + 1),
+        "the new declaration is in the graph"
+    );
+}
+
+/// A stored parse failure (`errors > 0`) is retried even when the content hash
+/// still matches, and the successful re-parse clears the counter — so the retry
+/// converges instead of re-parsing the file on every sync forever.
+#[test]
+fn a_stored_parse_error_is_retried_then_converges() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let repo = MiniRepo::new(temp.path());
+    write_bulk_sources(&repo.root, BULK_FILES, BULK_SYMBOLS);
+    let daemon = Daemon::spawn(temp.path());
+
+    let cold = sync(&daemon, &repo.root);
+    assert_eq!(cold["files_skipped"], 0, "the fixture is fully indexed first: {cold}");
+    let scanned = cold["files_scanned"].as_u64().expect("files_scanned");
+
+    mark_stored_errors(&daemon, "src/b.ts", 3);
+
+    let retried = sync(&daemon, &repo.root);
+    assert_eq!(
+        retried["files_parsed"], 1,
+        "the file with a stored parse error is parsed again: {retried}"
+    );
+    assert_eq!(
+        retried["files_persisted"], 1,
+        "the successful re-parse writes the file row instead of skipping it: {retried}"
+    );
+    assert_eq!(stored_errors(&daemon, "src/b.ts"), 0, "the counter is cleared: {retried}");
+
+    // Convergence: the recovered file is no longer retried on every sync.
+    let converged = sync(&daemon, &repo.root);
+    assert_eq!(
+        converged["files_parsed"], 0,
+        "the retry converged, so nothing is parsed again: {converged}"
+    );
+    assert_eq!(converged["files_skipped"], scanned, "{converged}");
+    assert_eq!(converged["files_persisted"], 0, "{converged}");
+}
+
+/// Every phase the `/sync` timing contract names, in response-key form.
+const PHASE_TIMING_KEYS: &[&str] = &[
+    "scan_ms",
+    "parse_ms",
+    "persist_ms",
+    "drift_ms",
+    "manifests_ms",
+    "git_ms",
+    "engram_sweep_ms",
+    "jobs_ms",
+];
+
+/// `/sync` reports one timing per pipeline phase plus the total; the total is a
+/// real wall span, so it can never be smaller than any single phase.
+#[test]
+fn sync_response_reports_every_phase_timing() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let repo = MiniRepo::new(temp.path());
+    let daemon = Daemon::spawn(temp.path());
+
+    let report = expect_ok(daemon.post(
+        "/sync",
+        json!({"root": repo.root.to_string_lossy()}),
+    ));
+    let timings = report["timings"].as_object().expect("timings object");
+    let mut largest = 0.0_f64;
+    for key in PHASE_TIMING_KEYS {
+        let millis = timings
+            .get(*key)
+            .and_then(Value::as_f64)
+            .unwrap_or_else(|| panic!("missing timing {key}: {report}"));
+        assert!(millis >= 0.0, "{key} is a duration: {report}");
+        largest = largest.max(millis);
+    }
+    let total = timings
+        .get("total_ms")
+        .and_then(Value::as_f64)
+        .unwrap_or_else(|| panic!("missing total_ms: {report}"));
+    assert!(total >= largest, "total {total} < largest phase {largest}: {report}");
+}
+
+/// Each phase timing is also durable telemetry under `sync.phase.<name>`.
+#[test]
+fn sync_records_phase_duration_metrics() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let repo = MiniRepo::new(temp.path());
+    let daemon = Daemon::spawn(temp.path());
+
+    expect_ok(daemon.post(
+        "/sync",
+        json!({"root": repo.root.to_string_lossy()}),
+    ));
+    let metrics = expect_ok(daemon.get("/metrics"));
+    let names: Vec<&str> = metrics["operations"]
+        .as_array()
+        .expect("operations array")
+        .iter()
+        .filter_map(|operation| operation["name"].as_str())
+        .collect();
+    for phase in [
+        "scan",
+        "parse",
+        "persist",
+        "drift",
+        "manifests",
+        "git",
+        "engram_sweep",
+        "jobs",
+    ] {
+        let name = format!("sync.phase.{phase}.duration_ms");
+        assert!(names.contains(&name.as_str()), "missing metric {name}: {metrics}");
+    }
+}
+
+/// (9) `/sync` runs the sequential pipeline over a mini repo: code graph,
+/// manifest adoption, git attribution (degraded outside a repo), Engram orphan
+/// sweep (nothing cited yet) and the post-commit job count.
+#[test]
+fn sync_pipeline_indexes_code_and_records_manifest_adoptions() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let repo = MiniRepo::new(temp.path());
+    let daemon = Daemon::spawn(temp.path());
+
+    let report = expect_ok(daemon.post(
+        "/sync",
+        json!({"root": repo.root.to_string_lossy()}),
+    ));
+    assert_eq!(report["files_scanned"], 2, "{report}");
+    assert_eq!(report["files_persisted"], 2, "{report}");
+    assert_eq!(report["files_skipped"], 0, "{report}");
+    assert!(
+        report["symbols"].as_i64().is_some_and(|symbols| symbols > 0),
+        "{report}"
+    );
+    assert!(
+        report["unresolved"].as_i64().is_some_and(|refs| refs >= 1),
+        "the cross-file import is queued as an unresolved ref: {report}"
+    );
+    assert_eq!(report["manifest_count"], 1, "{report}");
+    assert_eq!(report["manifests"][0]["path"], "package.json", "{report}");
+    assert_eq!(report["manifests"][0]["entries"], 2, "{report}");
+    assert_eq!(report["manifests"][0]["changed"], 0, "first scan has no bump");
+    assert_eq!(report["adoptions"], 2, "{report}");
+    assert_eq!(report["adoptions_created"], 2, "{report}");
+    assert_eq!(report["jobs_enqueued"], 0, "no version bump yet: {report}");
+    assert_eq!(report["drift"]["current"], 2, "{report}");
+
+    // Git attribution degrades to a typed note outside a repository (never an
+    // injected failure): the response says so instead of inventing commits.
+    assert!(report["git"].is_object(), "{report}");
+    assert!(
+        report["git"]["note"].as_str().is_some_and(|note| !note.is_empty()),
+        "git degradation is reported: {report}"
+    );
+    assert!(
+        report["notes"]
+            .as_array()
+            .is_some_and(|notes| notes.iter().any(|note| note.as_str().is_some_and(|text| text.contains("git")))),
+        "{report}"
+    );
+
+    // Engram orphan sweep ran (fail-open; nothing cited, reader untouched).
+    assert_eq!(report["orphan_sweep"]["checked"], 0, "{report}");
+    assert_eq!(report["orphan_sweep"]["orphaned"], 0, "{report}");
+    assert!(
+        report["orphan_sweep"]["note"]
+            .as_str()
+            .is_some_and(|note| !note.is_empty()),
+        "{report}"
+    );
+
+    let summary = expect_ok(daemon.get("/summary"));
+    assert!(
+        summary["totals"]["symbols_total"].as_i64().is_some_and(|symbols| symbols > 0),
+        "{summary}"
+    );
+    assert_eq!(summary["totals"]["by_lang"]["ts"], 2, "{summary}");
+    assert_eq!(summary["last_sync"]["files"], 2, "{summary}");
+    assert!(
+        summary["last_sync"]["ts"].as_str().is_some_and(|stamp| !stamp.is_empty()),
+        "{summary}"
+    );
+    assert!(
+        summary["last_sync"]["age_seconds"].as_i64().is_some_and(|age| age >= 0),
+        "{summary}"
+    );
+}
+
+/// (10) A manifest version bump enqueues one `evidence_fetch` job; `/jobs/run`
+/// executes it against context7, stores the source row, completes the job and
+/// creates NO facts (D24-H3).
+#[test]
+fn jobs_run_executes_an_evidence_fetch_without_creating_facts() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let repo = MiniRepo::new(temp.path());
+    let daemon = Daemon::spawn(temp.path());
+
+    expect_ok(daemon.post("/sync", json!({"root": repo.root.to_string_lossy()})));
+    repo.bump_version("2.0.0");
+    let second = expect_ok(daemon.post("/sync", json!({"root": repo.root.to_string_lossy()})));
+    assert_eq!(second["jobs_enqueued"], 1, "version bump queues a fetch: {second}");
+    assert_eq!(second["manifests"][0]["changed"], 1, "{second}");
+    assert_eq!(second["adoptions"], 2, "both declarations are re-recorded: {second}");
+    assert_eq!(
+        second["adoptions_created"], 1,
+        "only the bumped version appends history: {second}"
+    );
+
+    let status = expect_ok(daemon.get("/status"));
+    assert_eq!(status["jobs"]["queued"], 1, "{status}");
+    assert_eq!(status["jobs"]["failed"], 0, "{status}");
+
+    let facts_before = summary_totals(&daemon)["facts_total"].clone();
+    let sources_before = summary_totals(&daemon)["sources"].as_i64().expect("sources");
+
+    let mock_port = start_json_mock(200, CONTEXT7_DOC_BODY);
+    let run = expect_ok(daemon.post(
+        "/jobs/run",
+        json!({"base_url": format!("http://127.0.0.1:{mock_port}"), "topic": "padding"}),
+    ));
+    assert_eq!(run["executed"], 1, "{run}");
+    assert_eq!(run["job"]["status"], "done", "{run}");
+    assert_eq!(run["job"]["attempts"], 1, "{run}");
+    assert_eq!(run["result"]["served_version"], "2.0.0", "{run}");
+    assert_eq!(run["result"]["requested_version"], "2.0.0", "{run}");
+    assert!(
+        run["result"]["source_id"].as_i64().is_some_and(|id| id > 0),
+        "{run}"
+    );
+
+    let after = summary_totals(&daemon);
+    assert_eq!(after["sources"], sources_before + 1, "one source row: {after}");
+    assert_eq!(after["facts_total"], facts_before, "no auto-created facts: {after}");
+
+    let status = expect_ok(daemon.get("/status"));
+    assert_eq!(status["jobs"]["queued"], 0, "{status}");
+    assert_eq!(status["jobs"]["failed"], 0, "{status}");
+
+    // The queue is empty: a second run executes nothing.
+    let idle = expect_ok(daemon.post("/jobs/run", json!({})));
+    assert_eq!(idle["executed"], 0, "{idle}");
+}
+
+/// (13) Stopping the daemon during a non-empty queue preserves the rows: a new
+/// daemon on the same data dir still reports the queued jobs.
+#[test]
+fn queued_jobs_survive_a_daemon_restart() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let repo = MiniRepo::new(temp.path());
+    let mut first = Daemon::spawn(temp.path());
+
+    expect_ok(first.post("/sync", json!({"root": repo.root.to_string_lossy()})));
+    repo.bump_version("3.0.0");
+    let second_sync = expect_ok(first.post("/sync", json!({"root": repo.root.to_string_lossy()})));
+    assert_eq!(second_sync["jobs_enqueued"], 1, "{second_sync}");
+    assert_eq!(expect_ok(first.get("/status"))["jobs"]["queued"], 1);
+
+    let output = first.stop_cli();
+    assert!(output.status.success(), "stop: {output:?}");
+    assert!(
+        first
+            .wait_exit(std::time::Duration::from_secs(10))
+            .expect("first daemon exited")
+            .success()
+    );
+    drop(first);
+
+    let second = Daemon::spawn(temp.path());
+    let status = expect_ok(second.get("/status"));
+    assert_eq!(status["jobs"]["queued"], 1, "queue survived the restart: {status}");
+    assert_eq!(status["jobs"]["failed"], 0, "{status}");
+    let summary = expect_ok(second.get("/summary"));
+    assert_eq!(summary["last_sync"]["files"], 2, "index rows survived: {summary}");
+    assert!(
+        summary["totals"]["symbols_total"].as_i64().is_some_and(|symbols| symbols > 0),
+        "{summary}"
+    );
+}

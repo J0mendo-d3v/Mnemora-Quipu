@@ -1,0 +1,80 @@
+[package]
+name = "engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rusqlite = { workspace = true }
+thiserror = { workspace = true }
+
+# F4 Engram reader (task T8 [S6,D15]): read-only HTTP client for the installed
+# Engram 3.7.2 API (`GET /search`, `GET /observations/{id}`; PA9). Version is
+# the exact one the parent-authorized engine `cargo fetch` resolved on
+# 2026-12-01 and that `Cargo.lock` already pins for crates/context7 (ureq
+# 2.12.1); the `json` feature re-exports serde_json (`ureq::serde_json`), so
+# the reader needs no second dependency declaration. Only GETs are issued:
+# the reader never POSTs/PATCHes Engram (D24-H3, read-only reader).
+ureq = { version = "=2.12.1", features = ["json"] }
+
+# F3a code-graph anchor (task T5 [S11,S15], D13/D14): tree-sitter grammars are
+# loaded lazily per language pack; the v1 anchor pack = TS/TSX/JS.
+# Exact versions are the ones the parent-authorized single `cargo fetch`
+# resolved against the crates.io index on 2026-12-01 (see Cargo.lock):
+# tree-sitter 0.25.10 (the authorized 0.25.x line; 0.27.2 is also served),
+# tree-sitter-typescript 0.23.2 (latest served), tree-sitter-javascript 0.23.1
+# (0.25.0 is served too — this pin is what the one authorized fetch resolved,
+# and re-pinning to 0.25.0 needs a second fetch, so it stays a parent decision).
+tree-sitter = "=0.25.10"
+tree-sitter-javascript = "=0.23.1"
+tree-sitter-typescript = "=0.23.2"
+
+# F3b/c language packs (task T6 [S11], D14 lazy grammar packs). The anchor
+# pack's grammars above stay unconditional; every pack grammar below is an
+# optional dependency behind `pack-b` / `pack-c` so a lean release can build
+# without it (`cargo build --no-default-features --features "pack-ts"`).
+# Exact versions are the resolved set of the parent-authorized second
+# `cargo fetch` for the engine, 2026-12-01 (see Cargo.lock): tree-sitter-rust
+# 0.24.2, tree-sitter-go 0.25.0, tree-sitter-python 0.25.0, tree-sitter-c
+# 0.24.2, tree-sitter-cpp 0.23.4, tree-sitter-java 0.23.5, tree-sitter-c-sharp
+# 0.24.0, tree-sitter-ruby 0.23.1, tree-sitter-php 0.25.2.
+tree-sitter-rust = { version = "=0.24.2", optional = true }
+tree-sitter-go = { version = "=0.25.0", optional = true }
+tree-sitter-python = { version = "=0.25.0", optional = true }
+tree-sitter-c = { version = "=0.24.2", optional = true }
+tree-sitter-cpp = { version = "=0.23.4", optional = true }
+tree-sitter-java = { version = "=0.23.5", optional = true }
+tree-sitter-c-sharp = { version = "=0.24.0", optional = true }
+tree-sitter-ruby = { version = "=0.23.1", optional = true }
+tree-sitter-php = { version = "=0.25.2", optional = true }
+
+[features]
+# Default build = anchor + both packs (what the test suite exercises).
+default = ["pack-ts", "pack-b", "pack-c"]
+# The anchor pack (TS/TSX/JS, task T5) is not optional; `pack-ts` exists so the
+# lean build command names it explicitly and never silently loses the anchor.
+pack-ts = []
+# Pack B (D14): Rust, Go, Python.
+pack-b = [
+    "dep:tree-sitter-rust",
+    "dep:tree-sitter-go",
+    "dep:tree-sitter-python",
+]
+# Pack C (D14): the C family plus the JVM/.NET/scripting set.
+pack-c = [
+    "dep:tree-sitter-c",
+    "dep:tree-sitter-cpp",
+    "dep:tree-sitter-java",
+    "dep:tree-sitter-c-sharp",
+    "dep:tree-sitter-ruby",
+    "dep:tree-sitter-php",
+]
+
+[dev-dependencies]
+tempfile = { workspace = true }
+
+# LOCAL MOCK TEST SERVER ONLY (dev): the F4 reader tests hit
+# 127.0.0.1:<ephemeral port>; the real Engram daemon is never contacted by
+# tests (zero network). Same pin as crates/context7 (Cargo.lock: tiny_http
+# 0.12.0).
+tiny_http = "=0.12.0"

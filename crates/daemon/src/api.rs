@@ -1,0 +1,2300 @@
+//! HTTP endpoint handlers over the frozen T9 endpoint map (task T12; PA10).
+//!
+//! The daemon **posts** engine behavior, it never duplicates it: capture goes
+//! through [`engine::knowledge::capture_fact`], retrieval through
+//! [`engine::query::search`], tracing through [`engine::trace::trace_fact`],
+//! review decisions through [`engine::store::freshness::decide_candidate`],
+//! sync/jobs through [`crate::pipeline`]. The only daemon-owned SQL is the
+//! read-only `/summary`/`/status` aggregation (the engine exposes no aggregate
+//! query) and the lifecycle transition path, which has no public engine API
+//! yet (see [`lifecycle`]).
+//!
+//! Wire shapes follow the T9 client (`tools/typescript/src/daemon.js` +
+//! `types.d.ts`) and the T12 handoff:
+//!
+//! - every envelope is a JSON object; errors are `{"error": "..."}` with
+//!   `400` (bad request), `404` (unknown path/id), `405` (wrong method),
+//!   `409` (operation-id conflict) or `500` (internal);
+//! - `/summary` carries the aggregate totals the handoff names
+//!   (`facts_total`, `facts_unvalidated`, `symbols_total`, `by_lang`,
+//!   `stale_count`, `pending_review`, `last_sync{ts,files,delta}`) **and** the
+//!   T9 widget aliases (`facts`, `nodes`, `edges`, `sources`,
+//!   `pending_reviews`, `last_sync{at,age_seconds}`), because the frozen T9
+//!   widget reads the aliases while the T12 contract names the aggregates;
+//! - search rows carry both the engine shape (`kind`, `id`, `label`, `score`)
+//!   and the handoff aliases (`kind_label`, `title`, `preview`, `truncated`);
+//! - scope: this daemon serves exactly one canonical scope (resolved at
+//!   startup). A request may pass that same scope or omit it; any other scope
+//!   is a `400` (multi-scope serving is outside v1 — fail closed, D10/D15).
+//!
+//! Observability surfaces (T12 hardening):
+//!
+//! - `GET /metrics?since=<rfc3339>` reports persisted behaviour aggregates
+//!   (D28: aggregates only, never raw rows), defaulting to the last 24 h and
+//!   capped at 40 operations;
+//! - `GET /doctor` runs the self-diagnosis checks and is the exact payload
+//!   `mnemora doctor` prints;
+//! - instrumentation: every routed request appends
+//!   `request.<endpoint>.duration_ms` (endpoint normalised, ids removed) and an
+//!   error response appends `error.<endpoint> = 1`; `/sync`, `/search` and
+//!   `/jobs/run` add their own series. Every append is best-effort — a metrics
+//!   failure never changes the answer the caller already earned.
+//!
+//! Concurrency: all handlers share one [`engine::Store`], whose single
+//! `BEGIN IMMEDIATE` writer connection serializes every write (D18
+//! single-writer). `/search` in particular runs inside `Store::write` because
+//! the ACT-R access bookkeeping is a write.
+
+use std::io::{Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use engine::engram_reader::ReaderConfig;
+use engine::knowledge::{
+    self, ConflictClass, CuratedFact, EvidenceRef, FactObject, NewNode,
+};
+use engine::query::{self, Budget};
+use engine::scope::ScopeId;
+use engine::store::Store;
+use engine::store::freshness::Decision;
+use engine::trace;
+use rusqlite::{OptionalExtension, params};
+use serde_json::{Value, json};
+
+use crate::Logger;
+use crate::Level;
+use crate::http::{Request, Response};
+use crate::pipeline;
+
+/// Frozen bridge vocabulary (D4; the sole author is `quipu_link`).
+const BRIDGE_RELATIONS: &[&str] = &["justifies", "affects", "implemented_as", "observed_in"];
+
+/// Shared daemon state: one engine store (single writer, D18) and the
+/// canonical scope this process serves.
+pub struct DaemonState {
+    pub store: Arc<Store>,
+    pub scope: ScopeId,
+    pub started: Instant,
+    pub db_path: PathBuf,
+    pub port: u16,
+    /// Default filesystem root for `/sync` (the daemon's working directory).
+    pub root: PathBuf,
+    pub engram: ReaderConfig,
+    pub logger: Logger,
+}
+
+impl DaemonState {
+    /// Append one metric observation for the served scope, best-effort.
+    ///
+    /// Telemetry never becomes a failure mode: an unwritable metric (a busy
+    /// writer, a store error, a re-entrant call site) is dropped silently,
+    /// exactly like a log line that cannot be written.
+    pub(crate) fn record_metric(&self, name: &str, value: f64) {
+        let scope = self.scope.to_string();
+        let _ = self.store.record_metric(&scope, name, value);
+    }
+}
+
+/// One endpoint failure, rendered as the `{"error": "..."}` envelope.
+#[derive(Debug)]
+pub enum ApiError {
+    BadRequest(String),
+    NotFound(String),
+    MethodNotAllowed(String),
+    Conflict(String),
+    Internal(String),
+}
+
+impl ApiError {
+    fn status(&self) -> u16 {
+        match self {
+            ApiError::BadRequest(_) => 400,
+            ApiError::NotFound(_) => 404,
+            ApiError::MethodNotAllowed(_) => 405,
+            ApiError::Conflict(_) => 409,
+            ApiError::Internal(_) => 500,
+        }
+    }
+
+    fn message(&self) -> &str {
+        match self {
+            ApiError::BadRequest(message)
+            | ApiError::NotFound(message)
+            | ApiError::MethodNotAllowed(message)
+            | ApiError::Conflict(message)
+            | ApiError::Internal(message) => message,
+        }
+    }
+
+    pub fn into_response(self) -> Response {
+        Response::error(self.status(), self.message())
+    }
+}
+
+impl From<engine::store::StoreError> for ApiError {
+    fn from(error: engine::store::StoreError) -> Self {
+        ApiError::Internal(format!("store: {error}"))
+    }
+}
+
+impl From<engine::codegraph::CodeGraphError> for ApiError {
+    fn from(error: engine::codegraph::CodeGraphError) -> Self {
+        ApiError::Internal(format!("code graph: {error}"))
+    }
+}
+
+/// Deterministic knowledge rejections are client errors; the store wrapper is
+/// an internal failure. `OperationConflict` is a `409` (idempotency-key reuse).
+fn knowledge_error(error: engine::knowledge::KnowledgeError) -> ApiError {
+    use engine::knowledge::KnowledgeError;
+    let message = error.to_string();
+    match error {
+        KnowledgeError::Store(_) | KnowledgeError::Sqlite(_) => ApiError::Internal(message),
+        KnowledgeError::OperationConflict { .. } => ApiError::Conflict(message),
+        KnowledgeError::NodeNotFound(_)
+        | KnowledgeError::NodeNotInScope(_)
+        | KnowledgeError::AmbiguousNodeName { .. }
+        | KnowledgeError::FactNotFound(_)
+        | KnowledgeError::FactNotInScope(_)
+        | KnowledgeError::EpisodeRefNotInScope(_)
+        | KnowledgeError::CodeSymbolNotFound { .. } => ApiError::BadRequest(message),
+    }
+}
+
+pub fn route(request: &Request, state: &DaemonState) -> Response {
+    let started = Instant::now();
+    let endpoint = endpoint_key(&request.path);
+    let result = match request.path.as_str() {
+        "/health" => method(request, "GET").and_then(|()| health(state)),
+        "/summary" => method(request, "GET").and_then(|()| summary(state)),
+        "/capture" => method(request, "POST").and_then(|()| capture(request, state)),
+        "/link" => method(request, "POST").and_then(|()| link(request, state)),
+        "/search" => method(request, "GET").and_then(|()| search(request, state)),
+        "/graph/query" => method(request, "GET").and_then(|()| graph_query(request, state)),
+        "/sync" => method(request, "POST").and_then(|()| sync(request, state)),
+        "/review" => method(request, "POST").and_then(|()| review(request, state)),
+        "/status" => method(request, "GET").and_then(|()| status(state)),
+        "/jobs/run" => method(request, "POST").and_then(|()| jobs_run(request, state)),
+        "/metrics" => method(request, "GET").and_then(|()| metrics(request, state)),
+        "/doctor" => method(request, "GET").and_then(|()| doctor(state)),
+        path if path.starts_with("/trace/") => method(request, "GET")
+            .and_then(|()| trace_fact(state, path.trim_start_matches("/trace/"))),
+        other => Err(ApiError::NotFound(format!("unknown endpoint {other}"))),
+    };
+
+    // Observability, both best-effort: a metrics append or a log write never
+    // changes the answer the caller already earned. `/metrics` therefore
+    // reports its own duration only for LATER requests (it is recorded after
+    // the payload is built).
+    let duration_ms = started.elapsed().as_millis();
+    state.record_metric(&format!("request.{endpoint}.duration_ms"), duration_ms as f64);
+    let request_id = next_request_id();
+    match result {
+        Ok(value) => {
+            state.logger.log_at(
+                Level::Info,
+                &request_id,
+                &format!(
+                    "{} {endpoint} status=200 duration_ms={duration_ms}",
+                    request.method
+                ),
+            );
+            Response::ok(value)
+        }
+        Err(error) => {
+            let status = error.status();
+            state.record_metric(&format!("error.{endpoint}"), 1.0);
+            let level = if status >= 500 { Level::Error } else { Level::Warn };
+            let message = format!(
+                "{} {endpoint} status={status} duration_ms={duration_ms} error={}",
+                request.method,
+                error.message()
+            );
+            state.logger.log_at(level, &request_id, &message);
+            error.into_response()
+        }
+    }
+}
+
+/// Endpoints that own a metric/log identity. `/trace/{id}` collapses to
+/// `/trace`, and any path outside this map to `unknown`, so caller-supplied
+/// paths cannot inflate the metric series (no ids, bounded cardinality).
+const ENDPOINT_KEYS: &[&str] = &[
+    "/health",
+    "/summary",
+    "/capture",
+    "/link",
+    "/search",
+    "/graph/query",
+    "/sync",
+    "/review",
+    "/status",
+    "/jobs/run",
+    "/metrics",
+    "/doctor",
+];
+
+fn endpoint_key(path: &str) -> &'static str {
+    if path.starts_with("/trace/") {
+        return "/trace";
+    }
+    ENDPOINT_KEYS
+        .iter()
+        .copied()
+        .find(|key| *key == path)
+        .unwrap_or("unknown")
+}
+
+/// Process-wide request counter: the `request_id` column of the structured
+/// log line, so the lines of one request can be told apart.
+static REQUEST_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn next_request_id() -> String {
+    format!("r{}", REQUEST_SEQ.fetch_add(1, Ordering::Relaxed))
+}
+
+fn method(request: &Request, expected: &str) -> Result<(), ApiError> {
+    if request.method == expected {
+        Ok(())
+    } else {
+        Err(ApiError::MethodNotAllowed(format!(
+            "{} only accepts {expected}",
+            request.path
+        )))
+    }
+}
+
+/// Resolve the request scope. One daemon = one canonical scope (fail closed).
+fn scope_for(
+    request: &Request,
+    body: Option<&Value>,
+    state: &DaemonState,
+) -> Result<ScopeId, ApiError> {
+    let requested = request
+        .query("scope")
+        .map(str::to_owned)
+        .or_else(|| body.and_then(|body| body.get("scope")).and_then(Value::as_str).map(str::to_owned));
+    match requested {
+        None => Ok(state.scope.clone()),
+        Some(scope) if scope == state.scope.to_string() => Ok(state.scope.clone()),
+        Some(scope) => Err(ApiError::BadRequest(format!(
+            "this daemon serves scope {} only (requested {scope:?}); multi-scope serving is outside v1",
+            state.scope
+        ))),
+    }
+}
+
+fn usizefield(request: &Request, names: &[&str], default: usize) -> Result<usize, ApiError> {
+    for name in names {
+        if let Some(raw) = request.query(name) {
+            return raw.parse::<usize>().map_err(|_| {
+                ApiError::BadRequest(format!("{name} must be a non-negative integer, got {raw:?}"))
+            });
+        }
+    }
+    Ok(default)
+}
+
+fn intfield(request: &Request, names: &[&str]) -> Result<Option<i64>, ApiError> {
+    for name in names {
+        if let Some(raw) = request.query(name) {
+            return raw.parse::<i64>().map_err(|_| {
+                ApiError::BadRequest(format!("{name} must be an integer, got {raw:?}"))
+            }).map(Some);
+        }
+    }
+    Ok(None)
+}
+
+fn string_field(value: &Value, key: &str) -> Option<String> {
+    value.get(key).and_then(Value::as_str).map(str::to_owned)
+}
+
+// ---------------------------------------------------------------------------
+// GET /health, /summary, /status
+// ---------------------------------------------------------------------------
+
+fn health(state: &DaemonState) -> Result<Value, ApiError> {
+    Ok(json!({
+        "ok": true,
+        "version": env!("CARGO_PKG_VERSION"),
+        "schema_version": state.store.schema_version()?,
+    }))
+}
+
+fn summary(state: &DaemonState) -> Result<Value, ApiError> {
+    // Aggregation semantics (documented so the widget contract is inspectable):
+    // - `facts_unvalidated` = candidate/disputed/at_review lifecycle rows;
+    // - `stale_count` = facts whose derived freshness is not `active`;
+    // - `by_lang` = indexed files per language (`mq_files.language`);
+    // - `last_sync.delta` = files whose drift is not `current` (D13 fileDrift);
+    // - `last_sync.age_seconds` is computed by SQLite from `last_sync.ts`.
+    let scope = state.scope.clone();
+    let canonical = scope.to_string();
+    let value = state.store.write(|tx| {
+        let scope_row = engine::store::scope_bindings::ensure_scope(tx, &scope)?;
+
+        let facts_total: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM mq_facts WHERE scope_id = ?1",
+            params![scope_row],
+            |row| row.get(0),
+        )?;
+        let facts_unvalidated: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM mq_facts
+             WHERE scope_id = ?1 AND lifecycle_state IN ('candidate','disputed','at_review')",
+            params![scope_row],
+            |row| row.get(0),
+        )?;
+        let stale_count: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM mq_facts
+             WHERE scope_id = ?1 AND derived_freshness IN ('needs_review','expired','orphaned')",
+            params![scope_row],
+            |row| row.get(0),
+        )?;
+        let nodes: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM mq_nodes WHERE scope_id = ?1",
+            params![scope_row],
+            |row| row.get(0),
+        )?;
+        let edges: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM mq_edges WHERE scope_id = ?1",
+            params![scope_row],
+            |row| row.get(0),
+        )?;
+        let sources: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM mq_sources WHERE scope_id = ?1",
+            params![scope_row],
+            |row| row.get(0),
+        )?;
+        let symbols_total: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM mq_code_symbols WHERE scope_id = ?1",
+            params![&canonical],
+            |row| row.get(0),
+        )?;
+        let pending_review: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM mq_review_candidates
+             WHERE scope_id = ?1 AND status = 'pending'",
+            params![&canonical],
+            |row| row.get(0),
+        )?;
+
+        let mut by_lang = serde_json::Map::new();
+        {
+            let mut statement = tx.prepare(
+                "SELECT language, COUNT(*) FROM mq_files
+                 WHERE scope_id = ?1 GROUP BY language ORDER BY language",
+            )?;
+            let rows = statement
+                .query_map(params![&canonical], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            for (language, count) in rows {
+                by_lang.insert(language, json!(count));
+            }
+        }
+
+        let files: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM mq_files WHERE scope_id = ?1",
+            params![&canonical],
+            |row| row.get(0),
+        )?;
+        let delta: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM mq_files WHERE scope_id = ?1 AND drift <> 'current'",
+            params![&canonical],
+            |row| row.get(0),
+        )?;
+        let last_ts: Option<String> = tx.query_row(
+            "SELECT MAX(indexed_at) FROM mq_files WHERE scope_id = ?1",
+            params![&canonical],
+            |row| row.get(0),
+        )?;
+        let age_seconds: Option<i64> = match &last_ts {
+            Some(stamp) => tx
+                .query_row(
+                    "SELECT strftime('%s','now') - strftime('%s', ?1)",
+                    params![stamp],
+                    |row| row.get(0),
+                )
+                .optional()?,
+            None => None,
+        };
+
+        Ok(json!({
+            "scope": canonical,
+            "totals": {
+                // T12 aggregate names.
+                "facts_total": facts_total,
+                "facts_unvalidated": facts_unvalidated,
+                "symbols_total": symbols_total,
+                "by_lang": by_lang,
+                "stale_count": stale_count,
+                "pending_review": pending_review,
+                // T9 widget aliases (tools/typescript/src/widget.js).
+                "facts": facts_total,
+                "nodes": nodes,
+                "edges": edges,
+                "sources": sources,
+                "pending_reviews": pending_review,
+            },
+            "last_sync": {
+                // T12 shape.
+                "ts": last_ts.clone(),
+                "files": files,
+                "delta": delta,
+                // T9 widget shape (formatAge reads age_seconds).
+                "at": last_ts,
+                "age_seconds": age_seconds,
+            },
+        }))
+    })?;
+    Ok(value)
+}
+
+fn status(state: &DaemonState) -> Result<Value, ApiError> {
+    let canonical = state.scope.to_string();
+    let schema_version = state.store.schema_version()?;
+    let (queued, running, failed, last_run_at) = state.store.with_connection(|conn| {
+        let queued: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM mq_sync_jobs WHERE scope_id = ?1 AND status = 'queued'",
+            params![&canonical],
+            |row| row.get(0),
+        )?;
+        let running: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM mq_sync_jobs WHERE scope_id = ?1 AND status = 'running'",
+            params![&canonical],
+            |row| row.get(0),
+        )?;
+        let failed: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM mq_sync_jobs WHERE scope_id = ?1 AND status = 'failed'",
+            params![&canonical],
+            |row| row.get(0),
+        )?;
+        let last_run_at: Option<String> = conn
+            .query_row(
+                "SELECT MAX(last_run_at) FROM mq_reader_state WHERE scope_id = ?1",
+                params![&canonical],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten();
+        Ok((queued, running, failed, last_run_at))
+    })?;
+    Ok(json!({
+        "ok": true,
+        "daemon": "mnemora",
+        "version": env!("CARGO_PKG_VERSION"),
+        "db_path": state.db_path.to_string_lossy(),
+        "scope": canonical,
+        "healthy": true,
+        "port": state.port,
+        "uptime": state.started.elapsed().as_secs(),
+        "migrations_applied": schema_version,
+        "jobs": {"queued": queued, "running": running, "failed": failed},
+        "engram": {"last_run_at": last_run_at},
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// GET /metrics — persisted aggregates (D28: aggregates only, never raw rows)
+// ---------------------------------------------------------------------------
+
+/// Operations returned at most by one `/metrics` answer (D28 reading budget:
+/// the busiest series win, then the series name breaks ties).
+const METRICS_MAX_OPERATIONS: usize = 40;
+/// Default `/metrics` window when `since` is omitted (documented: the last 24 h).
+const METRICS_DEFAULT_WINDOW: &str = "-24 hours";
+
+fn metrics(request: &Request, state: &DaemonState) -> Result<Value, ApiError> {
+    let scope = scope_for(request, None, state)?;
+    let canonical = scope.to_string();
+    let since = metrics_since(request, state)?;
+    let names = state
+        .store
+        .metric_names(&canonical, &since, METRICS_MAX_OPERATIONS)?;
+    let mut operations = Vec::new();
+    for name in names {
+        let summary = state.store.metric_summary(&canonical, &name, &since)?;
+        // A series enumerated by `metric_names` always has rows, but keeping the
+        // guard makes the payload honest if a row disappears mid-read.
+        if summary.count == 0 {
+            continue;
+        }
+        operations.push(json!({
+            "name": name,
+            "count": summary.count,
+            "avg": summary.avg,
+            "p50": summary.p50,
+            "p95": summary.p95,
+            "max": summary.max,
+        }));
+    }
+    Ok(json!({
+        "scope": canonical,
+        "since": since,
+        "operations": operations,
+    }))
+}
+
+/// `since` normalised to the store's RFC3339 UTC millisecond shape.
+///
+/// Normalising through SQLite (rather than trusting the string) keeps
+/// `recorded_at >= since` a valid range comparison for every accepted input
+/// form, and turns an unparseable value into a `400` instead of a quietly
+/// empty answer.
+fn metrics_since(request: &Request, state: &DaemonState) -> Result<String, ApiError> {
+    match request.query("since") {
+        Some(raw) => {
+            let normalised = state.store.read(|conn| {
+                conn.query_row(
+                    "SELECT strftime('%Y-%m-%dT%H:%M:%fZ', ?1)",
+                    params![raw],
+                    |row| row.get::<_, Option<String>>(0),
+                )
+            })?;
+            normalised.ok_or_else(|| {
+                ApiError::BadRequest(format!(
+                    "since must be an RFC3339 timestamp (e.g. 2026-12-01T00:00:00Z), got {raw:?}"
+                ))
+            })
+        }
+        None => Ok(state.store.read(|conn| {
+            conn.query_row(
+                "SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now', ?1)",
+                params![METRICS_DEFAULT_WINDOW],
+                |row| row.get(0),
+            )
+        })?),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// GET /doctor — self-diagnosis (same payload as `mnemora doctor`)
+// ---------------------------------------------------------------------------
+
+/// Free space below which `/doctor` warns on the data-dir volume (100 MiB).
+const DISK_WARN_BYTES: u64 = 100 * 1024 * 1024;
+/// A `running` sync job older than this is reported as stuck.
+const STUCK_JOB_WINDOW: &str = "-10 minutes";
+/// Optional-dependency probe budget: a diagnostic never waits on a peer.
+const OPTIONAL_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
+/// Environment override of the context7 base the doctor probe targets.
+const CONTEXT7_URL_ENV: &str = "MNEMORA_CONTEXT7_URL";
+
+/// Everything the diagnostic payload reads, so the HTTP endpoint and the CLI
+/// build the SAME payload from one implementation.
+pub struct DoctorContext<'a> {
+    pub store: &'a Store,
+    pub db_path: &'a Path,
+    pub scope: &'a ScopeId,
+    pub engram_base_url: &'a str,
+    pub context7_base_url: &'a str,
+}
+
+/// One check of the `/doctor` payload.
+#[derive(Debug)]
+struct Check {
+    name: &'static str,
+    status: &'static str,
+    detail: String,
+}
+
+impl Check {
+    fn ok(name: &'static str, detail: impl Into<String>) -> Check {
+        Check { name, status: "ok", detail: detail.into() }
+    }
+
+    fn warn(name: &'static str, detail: impl Into<String>) -> Check {
+        Check { name, status: "warn", detail: detail.into() }
+    }
+
+    fn fail(name: &'static str, detail: impl Into<String>) -> Check {
+        Check { name, status: "fail", detail: detail.into() }
+    }
+}
+
+/// Base URL the `/doctor` context7 probe targets: the documented production
+/// base unless an operator points `MNEMORA_CONTEXT7_URL` at a local mirror.
+///
+/// context7 has no daemon-wide base in v1 (`/jobs/run` takes `base_url` per
+/// request), so this is the only configured value to probe.
+pub fn context7_probe_url() -> String {
+    std::env::var(CONTEXT7_URL_ENV)
+        .map(|value| value.trim().to_owned())
+        .ok()
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| context7::DOCUMENTED_PRODUCTION_URL.to_owned())
+}
+
+/// Build the `/doctor` payload: one check per rule, `ok` false only when a
+/// check is `fail` (an optional dependency can warn, never fail).
+///
+/// Never returns an error: each check reports its own failure as a status, so a
+/// diagnostic never fails to run because the thing it diagnoses is broken.
+pub fn doctor_report(context: &DoctorContext<'_>) -> Value {
+    let canonical = context.scope.to_string();
+    let data_dir = context.db_path.parent().unwrap_or(context.db_path);
+    let checks = vec![
+        db_integrity_check(context.store),
+        migrations_check(context.store),
+        stale_lock_check(context.db_path),
+        orphan_refs_check(context.store, &canonical),
+        stuck_jobs_check(context.store, &canonical),
+        dependency_check("engram", context.engram_base_url),
+        dependency_check("context7", context.context7_base_url),
+        disk_check(data_dir),
+    ];
+    let ok = !checks.iter().any(|check| check.status == "fail");
+    let checks: Vec<Value> = checks
+        .iter()
+        .map(|check| {
+            json!({
+                "name": check.name,
+                "status": check.status,
+                "detail": check.detail,
+            })
+        })
+        .collect();
+    json!({"ok": ok, "scope": canonical, "checks": checks})
+}
+
+/// `mnemora doctor` summary of that payload (`--json` prints it raw).
+pub fn format_doctor(payload: &Value) -> String {
+    let ok = payload.get("ok").and_then(Value::as_bool).unwrap_or(false);
+    let scope = payload
+        .get("scope")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    let verdict = if ok { "ok" } else { "FAILED" };
+    let mut out = format!("doctor: {verdict} (scope {scope})\n");
+    for check in payload
+        .get("checks")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+    {
+        out.push_str(&format!(
+            "  {:<5} {:<13} {}\n",
+            check.get("status").and_then(Value::as_str).unwrap_or("?"),
+            check.get("name").and_then(Value::as_str).unwrap_or("?"),
+            check.get("detail").and_then(Value::as_str).unwrap_or("")
+        ));
+    }
+    out
+}
+
+/// `PRAGMA integrity_check`: `fail` on anything but `ok` (a corrupt store is the
+/// one thing this payload must never soften).
+fn db_integrity_check(store: &Store) -> Check {
+    match store.read(|conn| conn.query_row("PRAGMA integrity_check", [], |row| row.get::<_, String>(0))) {
+        Ok(result) if result == "ok" => Check::ok("db_integrity", "PRAGMA integrity_check returned ok"),
+        Ok(result) => Check::fail("db_integrity", format!("PRAGMA integrity_check reported: {result}")),
+        Err(error) => Check::fail("db_integrity", format!("PRAGMA integrity_check failed: {error}")),
+    }
+}
+
+/// Applied schema version against the compiled latest: `fail` in both
+/// directions (behind = pending migration, ahead = binary downgrade).
+fn migrations_check(store: &Store) -> Check {
+    let latest = store.latest_schema_version();
+    match store.schema_version() {
+        Ok(applied) if applied == latest => {
+            Check::ok("migrations", format!("applied schema {applied} is the latest"))
+        }
+        Ok(applied) if applied < latest => Check::fail(
+            "migrations",
+            format!("applied schema {applied} is behind the compiled latest {latest}; the next open migrates"),
+        ),
+        Ok(applied) => Check::fail(
+            "migrations",
+            format!("applied schema {applied} is newer than this binary's latest {latest}; upgrade mnemora"),
+        ),
+        Err(error) => Check::fail("migrations", format!("cannot read the applied schema version: {error}")),
+    }
+}
+
+/// A leftover startup lock whose owner is dead or older than the staleness cap
+/// is a `warn`: the next open breaks it, but it means a migrator died.
+fn stale_lock_check(db_path: &Path) -> Check {
+    let path = engine::store::migrate_lock_path(db_path);
+    if !path.exists() {
+        return Check::ok("stale_lock", "no migrate.lock at startup");
+    }
+    if engine::store::migrate_lock_is_stale(&path) {
+        return Check::warn(
+            "stale_lock",
+            format!(
+                "{} looks abandoned (owner dead or older than the staleness cap); the next open breaks it",
+                path.display()
+            ),
+        );
+    }
+    Check::ok("stale_lock", format!("{} is held by a live migrator", path.display()))
+}
+
+/// Episode refs no surviving fact cites (the observable form of "its facts are
+/// all gone": the citation is the `mq_fact_evidence` row).
+fn orphan_refs_check(store: &Store, canonical: &str) -> Check {
+    let counted = store.read(|conn| {
+        conn.query_row(
+            "SELECT COUNT(*) FROM mq_episode_refs r
+             WHERE r.scope_id = ?1
+               AND NOT EXISTS (
+                   SELECT 1
+                   FROM mq_fact_evidence e
+                   JOIN mq_facts f ON f.id = e.fact_id
+                   JOIN mq_scopes s ON s.id = f.scope_id
+                   WHERE e.episode_ref_id = CAST(r.id AS TEXT) AND s.scope_id = ?1
+               )",
+            params![canonical],
+            |row| row.get::<_, i64>(0),
+        )
+    });
+    match counted {
+        Ok(0) => Check::ok("orphan_refs", "every episode ref is cited by a live fact"),
+        Ok(count) => Check::warn(
+            "orphan_refs",
+            format!("{count} episode ref(s) are not cited by any live fact"),
+        ),
+        Err(error) => Check::warn("orphan_refs", format!("cannot count orphan refs: {error}")),
+    }
+}
+
+/// `running` jobs older than the documented window (`warn`); a stuck job holds
+/// the queue head, it never corrupts the store.
+fn stuck_jobs_check(store: &Store, canonical: &str) -> Check {
+    let counted = store.read(|conn| {
+        conn.query_row(
+            "SELECT COUNT(*) FROM mq_sync_jobs
+             WHERE scope_id = ?1 AND status = 'running'
+               AND COALESCE(started_at, created_at) < strftime('%Y-%m-%dT%H:%M:%fZ','now', ?2)",
+            params![canonical, STUCK_JOB_WINDOW],
+            |row| row.get::<_, i64>(0),
+        )
+    });
+    match counted {
+        Ok(0) => Check::ok("stuck_jobs", "no sync job has been running past the window"),
+        Ok(count) => Check::warn(
+            "stuck_jobs",
+            format!("{count} sync job(s) have been 'running' for more than 10 minutes"),
+        ),
+        Err(error) => Check::warn("stuck_jobs", format!("cannot count stuck jobs: {error}")),
+    }
+}
+
+/// Optional dependency: reachable → `ok`, anything else → `warn` (never
+/// `fail`; Engram and context7 are optional, the brain works without them).
+fn dependency_check(name: &'static str, base_url: &str) -> Check {
+    if base_url.starts_with("https://") {
+        // The probe is hand-rolled over std, which has no TLS: an https base is
+        // reported unprobed rather than guessed (and never opens a DNS lookup a
+        // diagnostic would have to wait on).
+        return Check::ok(
+            name,
+            format!("{base_url} is https; the std-only probe cannot speak TLS (not probed)"),
+        );
+    }
+    match probe_http(base_url) {
+        Ok(detail) => Check::ok(name, format!("{base_url}: {detail}")),
+        Err(detail) => Check::warn(name, format!("{base_url} unreachable: {detail}")),
+    }
+}
+
+/// Short, bounded `GET /health` probe over std: TCP reachability is the answer,
+/// the HTTP status line is extra detail. `Err` carries a readable reason.
+fn probe_http(base_url: &str) -> Result<String, String> {
+    let rest = base_url
+        .strip_prefix("http://")
+        .ok_or_else(|| format!("unsupported scheme in {base_url:?} (http:// only)"))?;
+    let host_port = rest.split('/').next().unwrap_or(rest);
+    if host_port.is_empty() {
+        return Err(format!("no host in {base_url:?}"));
+    }
+    let address = host_port
+        .to_socket_addrs()
+        .map_err(|error| format!("cannot resolve {host_port}: {error}"))?
+        .next()
+        .ok_or_else(|| format!("{host_port} resolved to no address"))?;
+    let mut stream = TcpStream::connect_timeout(&address, OPTIONAL_PROBE_TIMEOUT)
+        .map_err(|error| format!("connect {host_port}: {error}"))?;
+    let _ = stream.set_read_timeout(Some(OPTIONAL_PROBE_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(OPTIONAL_PROBE_TIMEOUT));
+    let request = format!("GET /health HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\n\r\n");
+    stream
+        .write_all(request.as_bytes())
+        .map_err(|error| format!("send to {host_port}: {error}"))?;
+    let mut buffer = [0u8; 256];
+    let read = stream.read(&mut buffer).unwrap_or(0);
+    let first_line = String::from_utf8_lossy(&buffer[..read])
+        .lines()
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_owned();
+    if first_line.is_empty() {
+        return Ok(format!("connected to {host_port} (no HTTP status within {OPTIONAL_PROBE_TIMEOUT:?})"));
+    }
+    Ok(first_line)
+}
+
+/// Free space on the data-dir volume (`warn` below 100 MiB).
+#[cfg(unix)]
+fn disk_check(data_dir: &Path) -> Check {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let Ok(path) = CString::new(data_dir.as_os_str().as_bytes()) else {
+        return Check::warn("disk", format!("data dir path {:?} is not a valid C string", data_dir));
+    };
+    // SAFETY: `statvfs` only writes into the zeroed struct we own, and `path` is
+    // a valid NUL-terminated C string for the whole call.
+    let mut stats: libc::statvfs = unsafe { std::mem::zeroed() };
+    let status = unsafe { libc::statvfs(path.as_ptr(), &mut stats) };
+    if status != 0 {
+        return Check::warn(
+            "disk",
+            format!("statvfs {}: {}", data_dir.display(), std::io::Error::last_os_error()),
+        );
+    }
+    let block_size = if stats.f_frsize > 0 { stats.f_frsize } else { stats.f_bsize } as u64;
+    let free = (stats.f_bavail as u64).saturating_mul(block_size);
+    let free_mib = free / (1024 * 1024);
+    if free < DISK_WARN_BYTES {
+        return Check::warn(
+            "disk",
+            format!("{free_mib} MiB free on {}, below the 100 MiB floor", data_dir.display()),
+        );
+    }
+    Check::ok("disk", format!("{free_mib} MiB free on {}", data_dir.display()))
+}
+
+/// Non-Unix: no `statvfs` here, so the check reports itself as unsupported
+/// instead of inventing a number (and never fails).
+#[cfg(not(unix))]
+fn disk_check(data_dir: &Path) -> Check {
+    Check::ok(
+        "disk",
+        format!("free-space probe is not implemented on this platform ({})", data_dir.display()),
+    )
+}
+
+fn doctor(state: &DaemonState) -> Result<Value, ApiError> {
+    let context7_base_url = context7_probe_url();
+    Ok(doctor_report(&DoctorContext {
+        store: &state.store,
+        db_path: &state.db_path,
+        scope: &state.scope,
+        engram_base_url: &state.engram.base_url,
+        context7_base_url: &context7_base_url,
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// POST /capture
+// ---------------------------------------------------------------------------
+
+struct OwnedEvidence {
+    source_type: String,
+    uri: String,
+    locator: Option<String>,
+    excerpt: Option<String>,
+    content_hash: Option<String>,
+    episode_ref_id: Option<i64>,
+}
+
+enum OwnedObject {
+    Node(i64),
+    /// Node named by the caller; resolved/created inside the capture tx.
+    NodeName(String),
+    Value(String),
+}
+
+struct OwnedAnchor {
+    node_id: Option<i64>,
+    node: Option<String>,
+    predicate: String,
+    object: OwnedObject,
+    text: Option<String>,
+}
+
+struct CaptureRequest {
+    what: Option<String>,
+    why: Option<String>,
+    where_text: Option<String>,
+    expires_at: Option<String>,
+    operation_id: Option<String>,
+    evidence: Vec<OwnedEvidence>,
+    anchors: Vec<OwnedAnchor>,
+}
+
+fn parse_object(value: &Value) -> Result<OwnedObject, ApiError> {
+    match value {
+        Value::String(text) => Ok(OwnedObject::Value(text.clone())),
+        Value::Number(number) => number
+            .as_i64()
+            .filter(|id| *id > 0)
+            .map(OwnedObject::Node)
+            .ok_or_else(|| ApiError::BadRequest("numeric objects must be positive node ids".to_owned())),
+        Value::Object(map) => {
+            if let Some(id) = map.get("node_id").and_then(Value::as_i64) {
+                return Ok(OwnedObject::Node(id));
+            }
+            if let Some(name) = map.get("node").and_then(Value::as_str) {
+                return Ok(OwnedObject::NodeName(name.to_owned()));
+            }
+            Err(ApiError::BadRequest(
+                "object needs a string value, a node id, or {\"node_id\":N}/{\"node\":\"name\"}"
+                    .to_owned(),
+            ))
+        }
+        _ => Err(ApiError::BadRequest(
+            "object needs a string value or a node reference".to_owned(),
+        )),
+    }
+}
+
+fn parse_anchor(item: &Value) -> Result<OwnedAnchor, ApiError> {
+    let object = item
+        .get("object")
+        .ok_or_else(|| ApiError::BadRequest("anchor needs an object".to_owned()))?;
+    let predicate = item
+        .get("predicate")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|predicate| !predicate.is_empty())
+        .ok_or_else(|| ApiError::BadRequest("anchor needs a predicate".to_owned()))?;
+    let node_id = item
+        .get("node_id")
+        .and_then(Value::as_i64)
+        .or_else(|| item.get("node").and_then(Value::as_i64));
+    let node = item
+        .get("node")
+        .and_then(Value::as_str)
+        .or_else(|| item.get("subject").and_then(Value::as_str))
+        .map(str::to_owned);
+    Ok(OwnedAnchor {
+        node_id,
+        node,
+        predicate: predicate.to_owned(),
+        object: parse_object(object)?,
+        text: item.get("text").and_then(Value::as_str).map(str::to_owned),
+    })
+}
+
+fn parse_evidence(item: &Value) -> Result<OwnedEvidence, ApiError> {
+    match item {
+        Value::String(uri) if !uri.is_empty() => Ok(OwnedEvidence {
+            source_type: "note".to_owned(),
+            uri: uri.clone(),
+            locator: None,
+            excerpt: None,
+            content_hash: None,
+            episode_ref_id: None,
+        }),
+        Value::Object(map) => {
+            let uri = map
+                .get("uri")
+                .and_then(Value::as_str)
+                .filter(|uri| !uri.is_empty())
+                .ok_or_else(|| ApiError::BadRequest("evidence object needs a uri".to_owned()))?;
+            Ok(OwnedEvidence {
+                source_type: map
+                    .get("source_type")
+                    .and_then(Value::as_str)
+                    .unwrap_or("note")
+                    .to_owned(),
+                uri: uri.to_owned(),
+                locator: map.get("locator").and_then(Value::as_str).map(str::to_owned),
+                excerpt: map.get("excerpt").and_then(Value::as_str).map(str::to_owned),
+                content_hash: map
+                    .get("content_hash")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                episode_ref_id: map.get("episode_ref_id").and_then(Value::as_i64),
+            })
+        }
+        _ => Err(ApiError::BadRequest(
+            "evidence entries are strings or {source_type, uri, locator?, excerpt?, content_hash?}"
+                .to_owned(),
+        )),
+    }
+}
+
+fn parse_capture(body: &Value) -> Result<CaptureRequest, ApiError> {
+    let evidence = match body.get("evidence") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(items)) => items
+            .iter()
+            .map(parse_evidence)
+            .collect::<Result<Vec<_>, _>>()?,
+        Some(_) => {
+            return Err(ApiError::BadRequest(
+                "evidence must be an array".to_owned(),
+            ));
+        }
+    };
+
+    let anchors = match body.get("anchors") {
+        Some(Value::Array(items)) => {
+            if items.is_empty() {
+                return Err(ApiError::BadRequest("anchors must not be empty".to_owned()));
+            }
+            items
+                .iter()
+                .map(parse_anchor)
+                .collect::<Result<Vec<_>, _>>()?
+        }
+        Some(_) => return Err(ApiError::BadRequest("anchors must be an array".to_owned())),
+        // T9 flat capture shape: {text, why, where, evidence, operation_id}.
+        // A text-only capture has no explicit entity/predicate pair, so it maps
+        // to the scope's project node with the documented `stated_as` predicate
+        // and the text as the scalar object; `anchors` remains the rich path.
+        None => {
+            let text = string_field(body, "text");
+            let object = match body.get("object") {
+                Some(value) => parse_object(value)?,
+                None => match &text {
+                    Some(text) => OwnedObject::Value(text.clone()),
+                    None => {
+                        return Err(ApiError::BadRequest(
+                            "capture needs anchors[{node_id|node, predicate, object}] or a text"
+                                .to_owned(),
+                        ));
+                    }
+                },
+            };
+            vec![OwnedAnchor {
+                node_id: body
+                    .get("subject_node_id")
+                    .and_then(Value::as_i64)
+                    .or_else(|| body.get("node_id").and_then(Value::as_i64)),
+                node: string_field(body, "subject")
+                    .or_else(|| string_field(body, "node")),
+                predicate: string_field(body, "predicate")
+                    .unwrap_or_else(|| "stated_as".to_owned()),
+                object,
+                text,
+            }]
+        }
+    };
+
+    Ok(CaptureRequest {
+        what: string_field(body, "what"),
+        why: string_field(body, "why"),
+        where_text: string_field(body, "where"),
+        expires_at: string_field(body, "expires_at"),
+        operation_id: string_field(body, "operation_id"),
+        evidence,
+        anchors,
+    })
+}
+
+fn dedup_outcome(result: &engine::knowledge::CaptureResult) -> &'static str {
+    if result.created {
+        "created"
+    } else if result.class == ConflictClass::Supporting {
+        "merged"
+    } else {
+        "duplicate"
+    }
+}
+
+fn capture(request: &Request, state: &DaemonState) -> Result<Value, ApiError> {
+    let body = request.json().map_err(ApiError::BadRequest)?;
+    let scope = scope_for(request, Some(&body), state)?;
+    let capture = parse_capture(&body)?;
+
+    let evidence: Vec<EvidenceRef<'_>> = capture
+        .evidence
+        .iter()
+        .map(|reference| EvidenceRef {
+            source_type: &reference.source_type,
+            uri: &reference.uri,
+            locator: reference.locator.as_deref(),
+            excerpt: reference.excerpt.as_deref(),
+            content_hash: reference.content_hash.as_deref(),
+            episode_ref_id: reference.episode_ref_id,
+        })
+        .collect();
+
+    let results = state
+        .store
+        .write_knowledge(|tx| {
+            let mut results = Vec::with_capacity(capture.anchors.len());
+            for anchor in &capture.anchors {
+                let subject_node_id = match (anchor.node_id, anchor.node.as_deref()) {
+                    (Some(node_id), _) => node_id,
+                    (None, Some(name)) => knowledge::upsert_node(
+                        tx,
+                        &scope,
+                        &NewNode {
+                            node_id: None,
+                            node_type: "topic",
+                            canonical_name: name,
+                            attributes_json: None,
+                        },
+                    )?
+                    .node_id,
+                    (None, None) => knowledge::upsert_node(
+                        tx,
+                        &scope,
+                        &NewNode {
+                            node_id: None,
+                            node_type: "topic",
+                            canonical_name: scope.project(),
+                            attributes_json: None,
+                        },
+                    )?
+                    .node_id,
+                };
+                let object = match &anchor.object {
+                    OwnedObject::Node(node_id) => FactObject::Node(*node_id),
+                    OwnedObject::NodeName(name) => FactObject::Node(
+                        knowledge::upsert_node(
+                            tx,
+                            &scope,
+                            &NewNode {
+                                node_id: None,
+                                node_type: "entity",
+                                canonical_name: name,
+                                attributes_json: None,
+                            },
+                        )?
+                        .node_id,
+                    ),
+                    OwnedObject::Value(value) => FactObject::Value(value.as_str()),
+                };
+                let result = knowledge::capture_fact(
+                    tx,
+                    &scope,
+                    &CuratedFact {
+                        subject_node_id,
+                        predicate: &anchor.predicate,
+                        object,
+                        fact_text: anchor.text.as_deref(),
+                        confidence: 1.0,
+                        evidence: evidence.clone(),
+                        what: capture.what.as_deref(),
+                        why: capture.why.as_deref(),
+                        where_text: capture.where_text.as_deref(),
+                        valid_from: None,
+                        expires_at: capture.expires_at.as_deref(),
+                        operation_id: capture.operation_id.as_deref(),
+                        supersedes: None,
+                    },
+                )?;
+                results.push((result, subject_node_id));
+            }
+            Ok(results)
+        })
+        .map_err(knowledge_error)?;
+
+    let created_count = results.iter().filter(|(result, _)| result.created).count();
+    let (first, first_subject) = results
+        .first()
+        .expect("parse_capture always yields at least one anchor");
+    let facts: Vec<Value> = results
+        .iter()
+        .map(|(result, subject_node_id)| {
+            json!({
+                "fact_id": result.fact_id,
+                "class": result.class.as_str(),
+                "created": result.created,
+                "lifecycle_state": result.lifecycle_state,
+                "derived_freshness": result.derived_freshness,
+                "occurrence_count": result.occurrence_count,
+                "review_candidate_id": result.review_candidate_id,
+                "counts_written": usize::from(result.created),
+                "dedup_outcome": dedup_outcome(result),
+                "subject_node_id": subject_node_id,
+            })
+        })
+        .collect();
+    let outcome = if results.len() == 1 {
+        dedup_outcome(first).to_owned()
+    } else if created_count > 0 {
+        "created".to_owned()
+    } else {
+        "duplicate".to_owned()
+    };
+    Ok(json!({
+        "fact_id": first.fact_id,
+        "class": first.class.as_str(),
+        "created": first.created,
+        "lifecycle_state": first.lifecycle_state,
+        "derived_freshness": first.derived_freshness,
+        "occurrence_count": first.occurrence_count,
+        "review_candidate_id": first.review_candidate_id,
+        "counts_written": created_count,
+        "dedup_outcome": outcome,
+        "subject_node_id": first_subject,
+        "facts": facts,
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// POST /link
+// ---------------------------------------------------------------------------
+
+enum NodeRef {
+    Id(i64),
+    Name(String),
+    /// A `mq_code_symbols.qualified_name` end (D-S1/D-S2).
+    SymbolName(String),
+}
+
+/// Which reference family one bridge-end body key carries.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RefKind {
+    /// The pre-existing `mq_nodes` id / canonical name forms.
+    Node,
+    /// One code symbol by qualified name.
+    SymbolName,
+}
+
+/// Keys of the `from` end, in resolution order (D-S1: explicit id form, then
+/// the name form, then the symbol form).
+const FROM_REF_KEYS: &[(&str, RefKind)] = &[
+    ("from_node", RefKind::Node),
+    ("source_id", RefKind::Node),
+    ("source_symbol", RefKind::SymbolName),
+];
+
+/// Keys of the `to` end, same order as [`FROM_REF_KEYS`].
+const TO_REF_KEYS: &[(&str, RefKind)] = &[
+    ("to_node", RefKind::Node),
+    ("target_id", RefKind::Node),
+    ("target_symbol", RefKind::SymbolName),
+];
+
+/// The retired shared symbol keys of commit 19de738.
+///
+/// One flat key fed both ends, so a body naming two symbols silently resolved
+/// both ends to the same symbol and stored a self-edge instead of the requested
+/// bridge. Removed in D-S1; a body carrying one is refused, never re-read.
+const REMOVED_REF_KEYS: &[&str] = &["symbol", "symbol_id"];
+
+/// Refuse the retired shared symbol keys, naming the per-end replacement.
+fn reject_removed_ref_keys(body: &Value) -> Result<(), ApiError> {
+    let present: Vec<String> = REMOVED_REF_KEYS
+        .iter()
+        .filter(|key| body.get(**key).is_some_and(|value| !value.is_null()))
+        .map(|key| format!("\"{key}\""))
+        .collect();
+    if present.is_empty() {
+        return Ok(());
+    }
+    Err(ApiError::BadRequest(format!(
+        "link end {} is removed: use source_symbol or target_symbol",
+        present.join(" and ")
+    )))
+}
+
+fn node_ref(body: &Value, keys: &[(&str, RefKind)]) -> Result<NodeRef, ApiError> {
+    for (key, kind) in keys {
+        match (kind, body.get(*key)) {
+            (_, None | Some(Value::Null)) => {}
+            (RefKind::Node, Some(Value::Number(number))) => {
+                if let Some(id) = number.as_i64() {
+                    return Ok(NodeRef::Id(id));
+                }
+                return Err(ApiError::BadRequest(format!("{key} must be a node id or name")));
+            }
+            (RefKind::Node, Some(Value::String(name))) if !name.trim().is_empty() => {
+                return Ok(NodeRef::Name(name.clone()));
+            }
+            (RefKind::Node, Some(_)) => {
+                return Err(ApiError::BadRequest(format!(
+                    "{key} must be a node id or a non-empty name"
+                )));
+            }
+            (RefKind::SymbolName, Some(Value::String(name))) if !name.trim().is_empty() => {
+                return Ok(NodeRef::SymbolName(name.clone()));
+            }
+            (RefKind::SymbolName, Some(_)) => {
+                return Err(ApiError::BadRequest(format!(
+                    "{key} must be a non-empty code symbol qualified name"
+                )));
+            }
+        }
+    }
+    Err(ApiError::BadRequest(format!(
+        "link needs {}",
+        keys.iter().map(|(key, _)| *key).collect::<Vec<_>>().join(" or ")
+    )))
+}
+
+/// The selected columns of one resolved code symbol (see [`CodeSymbol`]).
+const CODE_SYMBOL_COLUMNS: &str = "s.id, s.file_id, s.kind, s.name, s.qualified_name, f.path";
+
+/// One resolved `mq_code_symbols` row plus the path of its file.
+struct CodeSymbol {
+    id: i64,
+    file_id: i64,
+    kind: String,
+    name: String,
+    qualified_name: String,
+    path: String,
+}
+
+fn read_code_symbol(row: &rusqlite::Row<'_>) -> rusqlite::Result<CodeSymbol> {
+    Ok(CodeSymbol {
+        id: row.get(0)?,
+        file_id: row.get(1)?,
+        kind: row.get(2)?,
+        name: row.get(3)?,
+        qualified_name: row.get(4)?,
+        path: row.get(5)?,
+    })
+}
+
+/// Look one code symbol up by qualified name inside `scope`.
+///
+/// A qualified name is the symbol's identity (`alpha` at the top level,
+/// `Beta.run` for a member), so it is the only name a bridge end accepts.
+/// Overloads legitimately share a qualified name, and the projection's identity
+/// is that name, so every match would land on the same node row anyway: the
+/// lowest id is the deterministic pick (never a guess between outcomes).
+fn code_symbol_by_qualified_name(
+    tx: &rusqlite::Connection,
+    scope: &ScopeId,
+    qualified_name: &str,
+) -> Result<Option<CodeSymbol>, rusqlite::Error> {
+    tx.query_row(
+        &format!(
+            "SELECT {CODE_SYMBOL_COLUMNS}
+               FROM mq_code_symbols s JOIN mq_files f ON f.id = s.file_id
+              WHERE s.scope_id = ?1 AND s.qualified_name = ?2
+              ORDER BY s.id LIMIT 1"
+        ),
+        params![scope.to_string(), qualified_name],
+        read_code_symbol,
+    )
+    .optional()
+}
+
+/// Project a resolved code symbol onto its `mq_nodes` row and return the id.
+///
+/// The frozen v1.1 projection: `node_type = 'code_symbol'`,
+/// `canonical_name` = the qualified name (falling back to the bare name), and
+/// `attributes_json` recording the symbol identity ("symbol_id", "file_id",
+/// "kind", "path"). [`knowledge::upsert_node`] owns the identity precedence,
+/// so projecting the same symbol twice reuses the row (idempotent) and a name
+/// already stored as another node type is updated in place instead of
+/// duplicated.
+///
+/// Lingering projections: re-indexing a symbol away (or deleting its file)
+/// leaves this node row behind. That is accepted v1.1 behavior (D25: history is
+/// never deleted); no sweep pass exists and none is built here.
+fn project_code_symbol(
+    tx: &rusqlite::Connection,
+    scope: &ScopeId,
+    symbol: &CodeSymbol,
+) -> Result<i64, engine::knowledge::KnowledgeError> {
+    let canonical_name = if symbol.qualified_name.trim().is_empty() {
+        symbol.name.as_str()
+    } else {
+        symbol.qualified_name.as_str()
+    };
+    let attributes = json!({
+        "symbol_id": symbol.id,
+        "file_id": symbol.file_id,
+        "kind": symbol.kind,
+        "path": symbol.path,
+    })
+    .to_string();
+    Ok(knowledge::upsert_node(
+        tx,
+        scope,
+        &NewNode {
+            node_id: None,
+            node_type: "code_symbol",
+            canonical_name,
+            attributes_json: Some(&attributes),
+        },
+    )?
+    .node_id)
+}
+
+fn resolve_link_node(
+    tx: &rusqlite::Connection,
+    scope: &ScopeId,
+    scope_row: i64,
+    node: &NodeRef,
+) -> Result<i64, engine::knowledge::KnowledgeError> {
+    match node {
+        NodeRef::Name(name) => Ok(knowledge::upsert_node(
+            tx,
+            scope,
+            &NewNode {
+                node_id: None,
+                node_type: "entity",
+                canonical_name: name,
+                attributes_json: None,
+            },
+        )?
+        .node_id),
+        NodeRef::Id(node_id) => {
+            let stored: Option<i64> = tx
+                .query_row(
+                    "SELECT scope_id FROM mq_nodes WHERE id = ?1",
+                    params![node_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            match stored {
+                None => Err(engine::knowledge::KnowledgeError::NodeNotFound(*node_id)),
+                Some(row) if row != scope_row => {
+                    Err(engine::knowledge::KnowledgeError::NodeNotInScope(*node_id))
+                }
+                Some(_) => Ok(*node_id),
+            }
+        }
+        NodeRef::SymbolName(qualified_name) => {
+            let symbol = code_symbol_by_qualified_name(tx, scope, qualified_name)?.ok_or_else(|| {
+                engine::knowledge::KnowledgeError::CodeSymbolNotFound {
+                    reference: format!("qualified name {qualified_name:?}"),
+                }
+            })?;
+            project_code_symbol(tx, scope, &symbol)
+        }
+    }
+}
+
+fn link(request: &Request, state: &DaemonState) -> Result<Value, ApiError> {
+    let body = request.json().map_err(ApiError::BadRequest)?;
+    reject_removed_ref_keys(&body)?;
+    let scope = scope_for(request, Some(&body), state)?;
+    let from = node_ref(&body, FROM_REF_KEYS)?;
+    let to = node_ref(&body, TO_REF_KEYS)?;
+    let kind = string_field(&body, "kind")
+        .or_else(|| string_field(&body, "relation"))
+        .ok_or_else(|| ApiError::BadRequest("link needs a kind".to_owned()))?;
+    if !BRIDGE_RELATIONS.contains(&kind.as_str()) {
+        return Err(ApiError::BadRequest(format!(
+            "bridge kind {kind:?} is not in the frozen vocabulary {BRIDGE_RELATIONS:?}"
+        )));
+    }
+    let note = string_field(&body, "note")
+        .or_else(|| string_field(&body, "justification"))
+        .unwrap_or_default();
+    let attributes = json!({"note": note}).to_string();
+
+    let value = state
+        .store
+        .write_knowledge(|tx| {
+            let scope_row = engine::store::scope_bindings::ensure_scope(tx, &scope)?;
+            let source_id = resolve_link_node(tx, &scope, scope_row, &from)?;
+            let target_id = resolve_link_node(tx, &scope, scope_row, &to)?;
+            let inserted = tx.execute(
+                "INSERT OR IGNORE INTO mq_edges
+                     (scope_id, source_node_id, target_node_id, relation_type, fact_text,
+                      attributes_json, provenance, confidence, status)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'curated', 1.0, 'active')",
+                params![scope_row, source_id, target_id, kind, note, attributes],
+            )?;
+            let edge_id: i64 = tx.query_row(
+                "SELECT id FROM mq_edges
+                 WHERE source_node_id = ?1 AND target_node_id = ?2 AND relation_type = ?3",
+                params![source_id, target_id, kind],
+                |row| row.get(0),
+            )?;
+            Ok(json!({
+                "edge_id": edge_id,
+                "bridge_edges": 1,
+                "created": inserted == 1,
+                "from_node_id": source_id,
+                "to_node_id": target_id,
+                "kind": kind,
+            }))
+        })
+        .map_err(knowledge_error)?;
+    Ok(value)
+}
+
+// ---------------------------------------------------------------------------
+// GET /search, /graph/query, /trace/{id}
+// ---------------------------------------------------------------------------
+
+fn requested_kinds(request: &Request) -> Result<Option<Vec<&'static str>>, ApiError> {
+    let raw = request
+        .query("kind")
+        .or_else(|| request.query("kinds"));
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let mut kinds = Vec::new();
+    for name in raw.split(',').map(str::trim).filter(|name| !name.is_empty()) {
+        match name.to_ascii_lowercase().as_str() {
+            "fact" | "facts" => kinds.push("fact"),
+            "node" | "nodes" => kinds.push("node"),
+            "symbol" | "symbols" => kinds.push("symbol"),
+            // T9 allows "edge" in its kind enum; the engine index has no edge
+            // rows, so the filter is accepted and matches nothing.
+            "edge" | "edges" => {}
+            other => {
+                return Err(ApiError::BadRequest(format!(
+                    "unknown kind {other:?} (fact|node|symbol)"
+                )));
+            }
+        }
+    }
+    Ok(Some(kinds))
+}
+
+fn search(request: &Request, state: &DaemonState) -> Result<Value, ApiError> {
+    let started = Instant::now();
+    let scope = scope_for(request, None, state)?;
+    let term = request
+        .query("q")
+        .or_else(|| request.query("query"))
+        .ok_or_else(|| ApiError::BadRequest("q is required".to_owned()))?
+        .to_owned();
+    let max_bytes = usizefield(request, &["max_bytes"], query::consts::DEFAULT_MAX_BYTES)?;
+    let max_rows = usizefield(
+        request,
+        &["max_rows", "limit"],
+        query::consts::DEFAULT_MAX_ROWS,
+    )?;
+    let kinds = requested_kinds(request)?;
+    let budget = Budget { max_bytes, max_rows };
+
+    let report = state.store.write(|tx| {
+        let scope_row = engine::store::scope_bindings::ensure_scope(tx, &scope)?;
+        query::search(tx, scope_row, &budget, &term)
+    })?;
+
+    let mut rows: Vec<Value> = report
+        .rows
+        .iter()
+        .filter(|hit| match &kinds {
+            None => true,
+            Some(kinds) => kinds.contains(&hit.key.kind.as_str()),
+        })
+        .map(|hit| {
+            let label = hit.label.as_str();
+            json!({
+                "id": hit.key.id,
+                "kind": hit.key.kind.as_str(),
+                "kind_label": hit.key.kind.as_str(),
+                "label": label,
+                "preview": label,
+                "title": label,
+                "score": hit.score,
+                // Engine previews are char-capped at PREVIEW_CHARS without a
+                // marker; a full-width preview is reported as possibly cut.
+                "truncated": label.chars().count() >= query::consts::PREVIEW_CHARS,
+            })
+        })
+        .collect();
+
+    // The engine measured its own row shape; the daemon's richer row shape is
+    // re-trimmed here so the caller-visible payload stays inside the same
+    // budget. Rows are dropped whole, never sliced.
+    let mut truncated = report.truncated || rows.len() < report.rows.len();
+    loop {
+        let bytes = serde_json::to_vec(&rows)
+            .map(|encoded| encoded.len())
+            .unwrap_or(usize::MAX);
+        if bytes <= max_bytes || rows.is_empty() {
+            let row_count = rows.len();
+            // Recorded after every store access finished: `record_metric` takes
+            // the same writer mutex, so it must not run inside one.
+            state.record_metric("search.duration_ms", started.elapsed().as_millis() as f64);
+            state.record_metric("search.rows", row_count as f64);
+            return Ok(json!({
+                "rows": rows,
+                "truncated": truncated,
+                "bytes": bytes,
+                "max_bytes": max_bytes,
+                "max_rows": max_rows,
+            }));
+        }
+        rows.pop();
+        truncated = true;
+    }
+}
+
+/// Default page of a `kind=code` listing (D1).
+const CODE_MAP_DEFAULT_LIMIT: usize = 100;
+
+/// `GET /graph/query?kind=code&path=<prefix>` — the read side of the code graph
+/// (D1/D2, unit D).
+///
+/// `kind=code` is a different question on the same endpoint (which symbols live
+/// under this path?), so it is answered **instead of** the node lookup, before
+/// any node resolution: a symbol listing over `mq_code_symbols` joined to its
+/// `mq_files` row. The only filter this branch honors is the repo-relative path
+/// **prefix** (`crates` or `crates/engine/src`); symbol name search is not
+/// implemented, so a path-less request fails honestly (D3) rather than listing
+/// the whole scope.
+///
+/// Determinism: the order is `path, start_line, name`, so two calls on the same
+/// graph answer byte for byte. Bounds: `limit` caps the page (default 100, the
+/// endpoint's D13 row cap applies) and the payload is re-trimmed to the D28-P5
+/// byte budget by dropping rows whole — never slicing one.
+fn code_map_listing(request: &Request, state: &DaemonState) -> Result<Value, ApiError> {
+    // D3: symbol name search is not implemented, so the prefix is the only
+    // filter this branch honors and a path-less request is refused by name. An
+    // empty `path=` is no prefix at all — it would list the whole scope, which
+    // is exactly what the rule refuses.
+    let prefix = request
+        .query("path")
+        .filter(|path| !path.is_empty())
+        .map(str::to_owned);
+    let Some(prefix) = prefix else {
+        return Err(ApiError::BadRequest(
+            "kind=code needs a path prefix".to_owned(),
+        ));
+    };
+    let limit = usizefield(request, &["limit"], CODE_MAP_DEFAULT_LIMIT)?
+        .min(query::consts::GRAPH_ROW_CAP);
+    let max_bytes = usizefield(request, &["max_bytes"], query::consts::DEFAULT_MAX_BYTES)?;
+
+    // The code-graph tables key their scope by the canonical TEXT id (unlike
+    // the knowledge tables' integer scope row), and this is a pure read: no
+    // ensure_scope write, no mutation of the code data.
+    let scope = state.scope.to_string();
+    // One row over `limit` is fetched to tell "exactly a full page" apart from
+    // "there is more"; the prefix match is `substr`, so a `%` or `_` in the
+    // caller's path stays a literal character instead of a LIKE wildcard.
+    let rows: Vec<(i64, String, String, String, String, i64)> = state.store.with_connection(
+        |conn| {
+            let mut statement = conn.prepare(
+                "SELECT s.id, s.name, s.qualified_name, s.kind, f.path, s.start_line
+                   FROM mq_code_symbols s
+                   JOIN mq_files f ON f.id = s.file_id
+                  WHERE s.scope_id = ?1 AND substr(f.path, 1, length(?2)) = ?2
+                  ORDER BY f.path ASC, s.start_line ASC, s.name ASC
+                  LIMIT ?3",
+            )?;
+            let rows = statement.query_map(
+                params![scope, prefix, (limit + 1) as i64],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                    ))
+                },
+            )?;
+            rows.collect()
+        },
+    )?;
+
+    let mut truncated = rows.len() > limit;
+    let mut symbols: Vec<Value> = rows
+        .into_iter()
+        .take(limit)
+        .map(|(id, name, qualified_name, kind, path, start_line)| {
+            json!({
+                "id": id,
+                "name": name,
+                "qualified_name": qualified_name,
+                "kind": kind,
+                "path": path,
+                "start_line": start_line,
+            })
+        })
+        .collect();
+
+    // The richer row shape may exceed the caller's budget even when the engine
+    // row cap did not: drop trailing rows whole until the page fits (D28-P5).
+    while !symbols.is_empty() {
+        let bytes = serde_json::to_vec(&symbols)
+            .map(|encoded| encoded.len())
+            .unwrap_or(usize::MAX);
+        if bytes <= max_bytes {
+            break;
+        }
+        symbols.pop();
+        truncated = true;
+    }
+
+    Ok(json!({
+        "kind": "code",
+        "root": state.root.to_string_lossy(),
+        "path": prefix,
+        "count": symbols.len(),
+        "symbols": symbols,
+        "truncated": truncated,
+    }))
+}
+
+fn graph_query(request: &Request, state: &DaemonState) -> Result<Value, ApiError> {
+    let scope = scope_for(request, None, state)?;
+    // D1: `kind=code` asks the code graph for a symbol listing, so it is
+    // answered before any node resolution (id, name and the depth bound below
+    // belong to the knowledge walk, not to this branch).
+    if request.query("kind") == Some("code") {
+        return code_map_listing(request, state);
+    }
+    let requested_depth = match request.query("depth") {
+        Some(raw) => raw
+            .parse::<usize>()
+            .map_err(|_| ApiError::BadRequest(format!("depth must be an integer, got {raw:?}")))?,
+        None => query::consts::GRAPH_MAX_DEPTH,
+    };
+    // D13 traversal bound: the daemon never accepts an unbounded depth.
+    let depth = requested_depth.min(query::consts::GRAPH_MAX_DEPTH);
+    let limit = usizefield(request, &["limit"], query::consts::GRAPH_ROW_CAP)?
+        .min(query::consts::GRAPH_ROW_CAP);
+    let node_id = intfield(request, &["node", "node_id"])?;
+    let name = request.query("query").map(str::to_owned);
+    if node_id.is_none() && name.is_none() {
+        return Err(ApiError::BadRequest(
+            "node (id) or query (node name) is required".to_owned(),
+        ));
+    }
+
+    // Scope rows are created by the ensure helper (write channel); the graph
+    // walk itself is a read on the same single-writer connection.
+    let scope_row =
+        state
+            .store
+            .write(|tx| engine::store::scope_bindings::ensure_scope(tx, &scope))?;
+    let value = state.store.with_connection(|conn| {
+        let resolved = match node_id {
+            Some(id) => Some(id),
+            None => {
+                let normalized = knowledge::normalize_node_name(name.as_deref().unwrap_or_default());
+                conn.query_row(
+                    "SELECT id FROM mq_nodes
+                     WHERE scope_id = ?1 AND normalized_name = ?2
+                     ORDER BY id LIMIT 1",
+                    params![scope_row, normalized],
+                    |row| row.get(0),
+                )
+                .optional()?
+            }
+        };
+        let Some(node_id) = resolved else {
+            return Ok(None);
+        };
+        let neighbors = query::graph_neighbors(conn, scope_row, node_id, depth)?;
+        let rows: Vec<Value> = neighbors
+            .iter()
+            .take(limit)
+            .map(|hit| {
+                json!({
+                    "id": hit.node_id,
+                    "node_id": hit.node_id,
+                    "kind": "node",
+                    "label": hit.label,
+                    "depth": hit.depth,
+                })
+            })
+            .collect();
+        let truncated = neighbors.len() > rows.len();
+        let bytes = serde_json::to_vec(&rows)
+            .map(|encoded| encoded.len())
+            .unwrap_or(0);
+        Ok(Some(json!({
+            "rows": rows,
+            "node_id": node_id,
+            "depth": depth,
+            "requested_depth": requested_depth,
+            "truncated": truncated,
+            "bytes": bytes,
+        })))
+    })?;
+    value.ok_or_else(|| {
+        ApiError::NotFound(format!(
+            "node name {:?} not found in scope",
+            name.unwrap_or_default()
+        ))
+    })
+}
+
+fn trace_fact(state: &DaemonState, raw_id: &str) -> Result<Value, ApiError> {
+    let fact_id: i64 = raw_id
+        .parse()
+        .map_err(|_| ApiError::BadRequest(format!("trace id must be a fact id, got {raw_id:?}")))?;
+    let report = match state
+        .store
+        .with_connection(|conn| trace::trace_fact(conn, fact_id))
+    {
+        Ok(report) => report,
+        Err(engine::store::StoreError::Sqlite(rusqlite::Error::QueryReturnedNoRows)) => {
+            return Err(ApiError::NotFound(format!("fact {fact_id} not found")));
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let evidences: Vec<Value> = report
+        .evidences
+        .iter()
+        .map(|line| {
+            json!({
+                "role": line.role,
+                "source_type": line.source_type,
+                "locator": line.locator,
+                "excerpt_hash": line.excerpt_hash,
+                "state": line.state.as_str(),
+            })
+        })
+        .collect();
+    let bridge: Vec<Value> = report
+        .bridge
+        .iter()
+        .map(|line| {
+            json!({
+                "edge_id": line.edge_id,
+                "kind": line.kind,
+                "source_node_id": line.source_node_id,
+                "target_node_id": line.target_node_id,
+                "provenance": line.provenance,
+                "invalidated": line.invalidated,
+            })
+        })
+        .collect();
+    Ok(json!({
+        "fact_id": report.fact_id,
+        "predicate": report.predicate,
+        "fact_text": report.fact_text,
+        "lifecycle_state": report.lifecycle_state,
+        "derived_freshness": report.derived_freshness,
+        "expires_at": report.expires_at,
+        "superseded_by": report.superseded_by,
+        "recorded_at": report.recorded_at,
+        "attributes_json": report.attributes_json,
+        "evidences": evidences,
+        "bridge": bridge,
+        "verdict": report.verdict.as_str(),
+        "reason": report.reason,
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// POST /sync, /jobs/run
+// ---------------------------------------------------------------------------
+
+fn sync(request: &Request, state: &DaemonState) -> Result<Value, ApiError> {
+    let body = request.json().map_err(ApiError::BadRequest)?;
+    let scope = scope_for(request, Some(&body), state)?;
+    let root = match body.get("root").and_then(Value::as_str) {
+        Some(root) => PathBuf::from(root),
+        None => state.root.clone(),
+    };
+    let mode = string_field(&body, "mode").unwrap_or_else(|| "incremental".to_owned());
+    let paths = sync_paths(&body)?;
+    pipeline::run_sync(state, &scope, &root, &mode, paths.as_deref())
+}
+
+/// The `paths` filter of one `/sync` request, normalized, or `None` when the
+/// body carries no filter (a missing key and an empty array are the same
+/// request: today's whole-repo sync).
+///
+/// Path hygiene fails closed, because a prefix is matched literally against the
+/// repo-relative paths the scan reports: an entry with a `..` segment and an
+/// empty entry are `400`s that name the entry, and a leading `/` is stripped
+/// (the chosen behavior: `"/crates/x"` means `"crates/x"`, never a path outside
+/// the served root).
+fn sync_paths(body: &Value) -> Result<Option<Vec<String>>, ApiError> {
+    let Some(value) = body.get("paths") else {
+        return Ok(None);
+    };
+    let Some(entries) = value.as_array() else {
+        return Err(ApiError::BadRequest(
+            "paths must be a JSON array of repo-relative strings".to_owned(),
+        ));
+    };
+    if entries.is_empty() {
+        return Ok(None);
+    }
+    let mut paths = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let Some(raw) = entry.as_str() else {
+            return Err(ApiError::BadRequest(format!(
+                "paths entry {entry} is not a string"
+            )));
+        };
+        // Absolute-looking entries are normalized by stripping the leading
+        // slash, so a filter can only ever name a path inside the served root.
+        let path = raw.trim_start_matches('/');
+        if path.is_empty() {
+            return Err(ApiError::BadRequest(format!(
+                "paths entry \"{raw}\" is empty"
+            )));
+        }
+        if path.split('/').any(|segment| segment == "..") {
+            return Err(ApiError::BadRequest(format!(
+                "paths entry \"{raw}\" contains a .. segment"
+            )));
+        }
+        paths.push(path.to_owned());
+    }
+    Ok(Some(paths))
+}
+
+fn jobs_run(request: &Request, state: &DaemonState) -> Result<Value, ApiError> {
+    let body = request.json().map_err(ApiError::BadRequest)?;
+    let scope = scope_for(request, Some(&body), state)?;
+    pipeline::run_next_job(state, &scope, &body)
+}
+
+// ---------------------------------------------------------------------------
+// POST /review (typed candidates + T9 lifecycle routing)
+// ---------------------------------------------------------------------------
+
+fn review(request: &Request, state: &DaemonState) -> Result<Value, ApiError> {
+    let body = request.json().map_err(ApiError::BadRequest)?;
+    let scope = scope_for(request, Some(&body), state)?;
+    let kind = string_field(&body, "kind");
+    let action = string_field(&body, "action");
+    let decision = string_field(&body, "decision").or_else(|| action.clone());
+    let candidate_id = body
+        .get("id")
+        .and_then(Value::as_i64)
+        .or_else(|| body.get("candidate_id").and_then(Value::as_i64));
+    let fact_id = body.get("fact_id").and_then(Value::as_i64);
+
+    if kind.as_deref() == Some("lifecycle")
+        || (fact_id.is_some()
+            && matches!(
+                action.as_deref(),
+                Some("expire" | "revalidate" | "supersede")
+            ))
+    {
+        return lifecycle(
+            state,
+            &scope,
+            fact_id,
+            action.as_deref(),
+            body.get("superseded_by").and_then(Value::as_i64),
+            body.get("note").and_then(Value::as_str),
+        );
+    }
+
+    if let Some(id) = candidate_id {
+        let decision = decision.ok_or_else(|| {
+            ApiError::BadRequest(
+                "decision (approve|reject|dismiss) or action (accept|reject) is required"
+                    .to_owned(),
+            )
+        })?;
+        let mapped = match decision.as_str() {
+            "approve" | "accept" => Decision::Approve,
+            "reject" => Decision::Reject,
+            "dismiss" => Decision::Dismiss,
+            other => {
+                return Err(ApiError::BadRequest(format!(
+                    "unknown decision {other:?} (approve|reject|dismiss)"
+                )));
+            }
+        };
+        let decided_by = string_field(&body, "decided_by").unwrap_or_else(|| "reviewer".to_owned());
+        let canonical = scope.to_string();
+        let owner: Option<String> = state.store.with_connection(|conn| {
+            conn.query_row(
+                "SELECT scope_id FROM mq_review_candidates WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .optional()
+        })?;
+        if owner.as_deref() != Some(canonical.as_str()) {
+            return Err(ApiError::NotFound(format!(
+                "review candidate {id} not found in this scope"
+            )));
+        }
+        let candidate = state
+            .store
+            .write(|tx| {
+                engine::store::freshness::decide_candidate(tx, id, mapped, &decided_by)
+            })?;
+        return Ok(json!({
+            "reviewed": 1,
+            "candidate": candidate_json(&candidate),
+        }));
+    }
+
+    // List the pending queue (optionally filtered by kind). This is the T9
+    // panel/gateway shape; a typed kind other than "lifecycle" is accepted.
+    let canonical = scope.to_string();
+    let candidates: Vec<Value> = state.store.with_connection(|conn| {
+        let mut statement = conn.prepare(
+            "SELECT id, kind, status, provenance, payload_json, proposed_a, proposed_b,
+                    reason, created_at, decided_at, decided_by
+             FROM mq_review_candidates
+             WHERE scope_id = ?1 AND status = 'pending'
+               AND (?2 IS NULL OR kind = ?2)
+             ORDER BY id",
+        )?;
+        let rows = statement
+            .query_map(params![canonical, kind], |row| {
+                let proposed_a: Option<String> = row.get(5)?;
+                let reason: Option<String> = row.get(7)?;
+                let kind: String = row.get(1)?;
+                let label = proposed_a.clone().or_else(|| reason.clone()).unwrap_or_else(|| kind.clone());
+                Ok(json!({
+                    "id": row.get::<_, i64>(0)?,
+                    "kind": kind,
+                    "status": row.get::<_, String>(2)?,
+                    "provenance": row.get::<_, String>(3)?,
+                    "payload_json": row.get::<_, String>(4)?,
+                    "proposed_a": proposed_a,
+                    "proposed_b": row.get::<_, Option<String>>(6)?,
+                    "reason": reason,
+                    "created_at": row.get::<_, String>(8)?,
+                    "decided_at": row.get::<_, Option<String>>(9)?,
+                    "decided_by": row.get::<_, Option<String>>(10)?,
+                    "label": label,
+                }))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    })?;
+    Ok(json!({
+        "reviewed": 0,
+        "candidates": candidates,
+        "rows": candidates,
+    }))
+}
+
+fn candidate_json(candidate: &engine::store::freshness::ReviewCandidate) -> Value {
+    json!({
+        "id": candidate.id,
+        "kind": candidate.kind,
+        "status": candidate.status,
+        "provenance": candidate.provenance,
+        "payload_json": candidate.payload_json,
+        "decided_at": candidate.decided_at,
+        "decided_by": candidate.decided_by,
+        "label": candidate.kind,
+    })
+}
+
+/// Lifecycle transitions (T9 `quipu_lifecycle` rides `POST /review
+/// kind=lifecycle`). The engine exposes no public lifecycle writer yet, so the
+/// daemon issues the minimal UPDATE through [`Store::write`] — the same
+/// `BEGIN IMMEDIATE` single-writer channel, keeping the D18 invariant and the
+/// D25 rule that a transition flags history and never deletes it.
+fn lifecycle(
+    state: &DaemonState,
+    scope: &ScopeId,
+    fact_id: Option<i64>,
+    action: Option<&str>,
+    superseded_by: Option<i64>,
+    note: Option<&str>,
+) -> Result<Value, ApiError> {
+    let fact_id = fact_id.ok_or_else(|| {
+        ApiError::BadRequest("lifecycle needs fact_id".to_owned())
+    })?;
+    let action = action
+        .filter(|action| matches!(*action, "expire" | "revalidate" | "supersede"))
+        .ok_or_else(|| {
+            ApiError::BadRequest(
+                "lifecycle needs action expire|revalidate|supersede".to_owned(),
+            )
+        })?
+        .to_owned();
+    if action == "supersede" && superseded_by.is_none() {
+        return Err(ApiError::BadRequest(
+            "supersede needs superseded_by".to_owned(),
+        ));
+    }
+    let target = scope.clone();
+    let value = state.store.write(|tx| {
+        let scope_row = engine::store::scope_bindings::ensure_scope(tx, &target)?;
+        let stored_scope: Option<i64> = tx
+            .query_row(
+                "SELECT scope_id FROM mq_facts WHERE id = ?1",
+                params![fact_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match stored_scope {
+            None => return Err(rusqlite::Error::QueryReturnedNoRows),
+            Some(row) if row != scope_row => return Err(rusqlite::Error::QueryReturnedNoRows),
+            Some(_) => {}
+        }
+        match action.as_str() {
+            "expire" => {
+                tx.execute(
+                    "UPDATE mq_facts
+                     SET derived_freshness = 'expired',
+                         updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+                     WHERE id = ?1",
+                    params![fact_id],
+                )?;
+            }
+            "revalidate" => {
+                tx.execute(
+                    "UPDATE mq_facts
+                     SET derived_freshness = 'active',
+                         lifecycle_state = CASE
+                             WHEN lifecycle_state = 'superseded' THEN lifecycle_state
+                             ELSE 'validated'
+                         END,
+                         updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+                     WHERE id = ?1",
+                    params![fact_id],
+                )?;
+            }
+            _ => {
+                let replacement = superseded_by.expect("validated before the transaction");
+                let replacement_scope: Option<i64> = tx
+                    .query_row(
+                        "SELECT scope_id FROM mq_facts WHERE id = ?1",
+                        params![replacement],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                if replacement_scope != Some(scope_row) {
+                    return Err(rusqlite::Error::QueryReturnedNoRows);
+                }
+                tx.execute(
+                    "UPDATE mq_facts
+                     SET lifecycle_state = 'superseded',
+                         superseded_by = ?2,
+                         invalidated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now'),
+                         updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+                     WHERE id = ?1",
+                    params![fact_id, replacement],
+                )?;
+            }
+        }
+        let (lifecycle_state, derived_freshness): (String, String) = tx.query_row(
+            "SELECT lifecycle_state, derived_freshness FROM mq_facts WHERE id = ?1",
+            params![fact_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        Ok(json!({
+            "fact_id": fact_id,
+            "action": action,
+            "lifecycle_state": lifecycle_state,
+            "derived_freshness": derived_freshness,
+            "note": note,
+        }))
+    });
+    match value {
+        Ok(value) => Ok(json!({"reviewed": 1, "fact": value})),
+        Err(engine::store::StoreError::Sqlite(rusqlite::Error::QueryReturnedNoRows)) => {
+            Err(ApiError::NotFound(format!("fact {fact_id} not found in this scope")))
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture_store() -> (tempfile::TempDir, Store, ScopeId, PathBuf) {
+        let dir = tempfile::tempdir().expect("system temp dir");
+        let path = dir.path().join("mnemora.db");
+        let store = Store::open(&path).expect("open the fixture store");
+        let scope = ScopeId::from_identity("doctor-fixture", "/tmp/doctor-fixture");
+        store
+            .write(|tx| engine::store::scope_bindings::ensure_scope(tx, &scope))
+            .expect("ensure the scope row");
+        (dir, store, scope, path)
+    }
+
+    /// `/doctor` rule: a healthy store reports `ok` on the store and host
+    /// checks, and the two data-shaped warnings only fire when the data they
+    /// describe is actually there (orphan refs, stuck jobs).
+    #[test]
+    fn doctor_checks_warn_only_on_the_data_they_describe() {
+        let (_dir, store, scope, db_path) = fixture_store();
+        let canonical = scope.to_string();
+
+        assert_eq!(db_integrity_check(&store).status, "ok");
+        assert_eq!(migrations_check(&store).status, "ok");
+        assert_eq!(stale_lock_check(&db_path).status, "ok");
+        assert_eq!(orphan_refs_check(&store, &canonical).status, "ok");
+        assert_eq!(stuck_jobs_check(&store, &canonical).status, "ok");
+
+        // An episode ref no surviving fact cites: the observable orphan shape.
+        store
+            .write(|tx| {
+                tx.execute(
+                    "INSERT INTO mq_episode_refs
+                         (scope_id, engram_observation_id, engram_sync_id, engram_project)
+                     VALUES (?1, 1, 'sync-1', 'fixture')",
+                    params![canonical],
+                )
+            })
+            .expect("seed an uncited episode ref");
+        let orphans = orphan_refs_check(&store, &canonical);
+        assert_eq!(orphans.status, "warn", "{orphans:?}");
+        assert!(orphans.detail.contains('1'), "{}", orphans.detail);
+
+        // A job stuck in `running` past the window.
+        store
+            .write(|tx| {
+                tx.execute(
+                    "INSERT INTO mq_sync_jobs
+                         (scope_id, job_kind, payload_json, status, started_at)
+                     VALUES (?1, 'evidence_fetch', '{}', 'running',
+                             strftime('%Y-%m-%dT%H:%M:%fZ','now','-20 minutes'))",
+                    params![canonical],
+                )
+            })
+            .expect("seed a stuck job");
+        let stuck = stuck_jobs_check(&store, &canonical);
+        assert_eq!(stuck.status, "warn", "{stuck:?}");
+        assert!(stuck.detail.contains('1'), "{}", stuck.detail);
+
+        // Close that job, then a fresh `running` one is not stuck yet.
+        store
+            .write(|tx| tx.execute("UPDATE mq_sync_jobs SET status = 'failed'", []))
+            .expect("close the stuck job");
+        store
+            .write(|tx| {
+                tx.execute(
+                    "INSERT INTO mq_sync_jobs
+                         (scope_id, job_kind, payload_json, status, started_at)
+                     VALUES (?1, 'evidence_fetch', '{}', 'running',
+                             strftime('%Y-%m-%dT%H:%M:%fZ','now'))",
+                    params![canonical],
+                )
+            })
+            .expect("seed a fresh running job");
+        assert_eq!(stuck_jobs_check(&store, &canonical).status, "ok");
+
+        // The whole payload stays `ok: true`: warnings never fail the report.
+        let payload = doctor_report(&DoctorContext {
+            store: &store,
+            db_path: &db_path,
+            scope: &scope,
+            engram_base_url: "http://127.0.0.1:1",
+            context7_base_url: "https://context7.com/api",
+        });
+        assert_eq!(payload["ok"], Value::Bool(true), "{payload}");
+        let checks = payload["checks"].as_array().expect("checks");
+        assert_eq!(checks.len(), 8, "{payload}");
+        let summary = format_doctor(&payload);
+        assert!(summary.starts_with("doctor: ok"), "{summary}");
+        assert!(summary.contains("warn  orphan_refs"), "{summary}");
+        assert!(summary.contains("ok    stuck_jobs"), "{summary}");
+        // An unreachable optional dependency is a warning, never a failure.
+        let engram = checks
+            .iter()
+            .find(|check| check["name"] == "engram")
+            .expect("engram check")
+            .clone();
+        assert_ne!(engram["status"], "fail", "{engram}");
+    }
+
+    /// The store lives at `<data>/mnemora.db` in this fixture; `/doctor` reads
+    /// the migrate lock next to it.
+    #[test]
+    fn stale_lock_warns_and_a_live_looking_lock_does_not() {
+        let dir = tempfile::tempdir().expect("system temp dir");
+        let db_path = dir.path().join("mnemora.db");
+        let lock = engine::store::migrate_lock_path(&db_path);
+
+        assert_eq!(stale_lock_check(&db_path).status, "ok");
+        std::fs::write(&lock, "1 0\n").expect("seed a stale lock");
+        let stale = stale_lock_check(&db_path);
+        assert_eq!(stale.status, "warn", "{stale:?}");
+        assert!(stale.detail.contains("migrate.lock"), "{}", stale.detail);
+    }
+}

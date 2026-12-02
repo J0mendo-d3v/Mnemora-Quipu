@@ -1,0 +1,45 @@
+[package]
+name = "daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Mnemora-Quipu local daemon: run/ps/stop/logs lifecycle + the frozen T9 HTTP endpoint map over the engine and context7 public APIs (D18/D20/PA10)."
+
+[[bin]]
+name = "mnemora"
+path = "src/main.rs"
+
+[dependencies]
+# The engine is the only behavior owner: the daemon posts its public APIs
+# (Store, knowledge::capture, query::search, trace::trace_fact,
+# codegraph::persist_batch/file_drift, registry::sync_manifest/jobs,
+# gitmeta::attribute, engram_reader::sweep_orphans). No engine change lands
+# with this crate. The language packs are forwarded as daemon features so a
+# lean build (`--no-default-features --features pack-ts`) stays possible.
+engine = { path = "../engine", default-features = false }
+# F7 suffix: /jobs/run executes a queued evidence_fetch job through the
+# context7 reader's public client only (no context7 API change).
+context7 = { path = "../context7" }
+
+# Exact versions already resolved in Cargo.lock (no new fetch): rusqlite is
+# the workspace pin the engine uses, serde_json is the T11/T10 shared pin, and
+# libc backs the SIGTERM/SIGINT graceful-shutdown handler. The HTTP server
+# itself is hand-rolled over std (no HTTP framework dependency).
+rusqlite = { workspace = true }
+serde_json = "=1.0.154"
+libc = "=0.2.191"
+
+[dev-dependencies]
+# LOCAL TEST SCRATCH ONLY: every test lives in the system temp dir (never the
+# worktree) and every HTTP peer is a local tiny_http mock on 127.0.0.1:0.
+tempfile = { workspace = true }
+tiny_http = "=0.12.0"
+
+[features]
+# Language-pack passthrough (task contract): the default daemon build is the
+# full anchor + pack-b + pack-c engine; a lean build can select the anchor
+# alone with `--no-default-features --features pack-ts`.
+default = ["pack-ts", "pack-b", "pack-c"]
+pack-ts = ["engine/pack-ts"]
+pack-b = ["engine/pack-b"]
+pack-c = ["engine/pack-c"]

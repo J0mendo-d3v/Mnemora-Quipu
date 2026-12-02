@@ -1,0 +1,83 @@
+# Mnemora-Quipu — Design Plan v1
+
+Graph-based second brain for the pi-agent harness (Gentle Shell). Hard constraint: **must not modify Engram or gentle-shell** — consumer/provider relationship only. Task registry: `odd/tasks/plan-v1.md` (spec quotes verbatim).
+
+## 1. Objective (S1)
+
+Two synergistic graphs — knowledge + code — joined by a bridge table, persistent via own SQLite engine, exposing curated capture and retrieval to the agent through a native pi extension, with full provenance and freshness traceability. Engram remains the episodic/memory owner; Mnemora covers exactly what Engram does not do (G1–G9 coverage map: entities, typed relations, bitemporal facts, deterministic entity resolution, code graph, structural queries, episode→knowledge linking, real scopes).
+
+## 2. Decision registry D1–D28 (authoritative; rationale + quotes in `odd/tasks/plan-v1.md` §Specs and project memory)
+
+| ID | Decision |
+|---|---|
+| D1/D18 | Rust core as **local daemon** (Engram pattern: run/ps/stop/logs) + HTTP API; TS bridge = **native pi extension** + MCP stdio both talking to the same daemon; rusqlite, WAL, `BEGIN IMMEDIATE`, single serialized write path; Rayon-parallel analysis + single commit queue; gitoxide for git attribution |
+| D2 | v1 use cases: agent context recap · repo/code map · accumulated learning (= curated accumulation, never learned policies) |
+| D3 | Own `mnemora.db`; never open/share Engram tables; Engram read only via public HTTP API; standalone-capable |
+| D4/D16 | **Two graphs + bridge table**; bridge vocabulary frozen v1: `justifies / affects / implemented_as / observed_in` |
+| D5 | Real scopes day 0 (`owner_user_id, visibility_policy, sync_policy`); scope ≠ authorization |
+| D6 | First cycle = contracts + schema v0 (tests frozen before engine writes) |
+| D7a | Framework refs v1 = **Graphiti + Engram**; KAG → backlog; point-patterns from other verified sources allowed iff D8-compatible + source-cited (below) |
+| D8 | **No machine learning** anywhere; no embeddings; retrieval = FTS5 + graph traversal + RRF; entity resolution 100% deterministic (ambiguity → pending human); ranking params are compile-time constants (D24) |
+| D9 | **Curated capture** by the agent + deterministic parsers; no internal LLM pipelines; integration mechanics copied from gentle-engram (native `pi.registerTool` + session hooks) and improved |
+| D10 | Scope identity = canonical resolver (config → git → fail-closed; worktrees share identity) |
+| D11 | Review queue v1 = candidates table + tools only |
+| D12 | ACT-R decay/reinforcement ranking in v1 — recorded-axis only, never mutates `valid_*`; α fixed |
+| D13 | Code graph = full symbols multi-language; deferred resolution (`unresolved_refs`); **rename-tolerant identity** (qualified_name + content-hash lineage); on-demand sync + fileDrift staleness; caps 10k nodes / 50k edges / traversal 1000; filesystem-first change detection (never `git status`) |
+| D14 | Language pack v1 = TS/JS/TSX (anchor) + Rust + Go + Python + C/C++/Java/C#/Ruby/PHP; language-agnostic core + lazy grammar packs; 34-language catalog = long-term goal |
+| D15 | Engram binding table (`engram.project ↔ scope_id`); fail-closed on mismatch/ambiguity |
+| D17 | Git axis S1 in v1 (attribution delta: `last_commit`/`commit_count` one-pass; blame-lite on demand); S2/S3 backlog |
+| D19/D21/D23 | TUI: tool chrome (per-call data only) + summary widget (totals only) injected by our package via `setWidget`/`setStatus`; interactive panel (`ui.custom`); **visual pass deferred** — interaction contract frozen |
+| D20 | Durable layout: extension as independent pi-package in user `settings.json`; daemon+data in `~/.mnemora/` + `~/.local/bin/mnemora`; nothing inside harness-owned trees |
+| D24 | Spec-audit resolutions: chrome/per-call vs widget/totals boundary (H1); `mq_episode_refs` table (H2); `quipu_link` sole bridge author (H3) |
+| D25 | Freshness mechanism: code_drift / evidence_orphan / declared_expiry (+ version_drift from D26); in-transaction propagation; **freshness ≠ salience axiom**; no auto-delete; tests T1–T5 |
+| D26 | Context7 **native HTTP** reader; version pinning (requested+servida, mismatch banner); manifests 4+C-family; auto re-fetch on bump (post-commit job); full-topic cache; egress default-ON + toggle; payload = library+topic only |
+| D28 | **Token economy axiom**: progressive disclosure everywhere; no raw-content injection (references over copies); minimal tool surface; cost-ordered retrieval with sufficiency early-stop; config budgets; TUI one-fact-one-surface |
+| D27 | Process-audit fixes: post-commit evidence jobs (never network in tx); sync = full external evidence sync; access_log+occurrence split; typed review kinds; daemon port 7461/pidfile/health; shutdown cleanup; capture-time staleness check; one-pass S1 |
+
+## 3. Runtime architecture
+
+```text
+~/.mnemora/data/mnemora.db          (own SQLite, WAL, 1-writer discipline)
+~/.local/bin/mnemora daemon          (ps/stop/logs; port 7461 default; pidfile; /health)
+        │ HTTP API  ← extension TS (pi tools + hooks)   and   ← MCP stdio (external agents)
+        ├── graph core: knowledge graph + code graph + bridge (D4)
+        ├── ingestion: curated capture + deterministic parsers (tree-sitter packs, manifests, git S1, Engram refs F4, Context7 F7)
+        ├── freshness engine: in-tx propagation (code_drift/version_drift/evidence_orphan/declared_expiry)
+        └── retrieval: FTS5 → graph CTE → RRF → ACT-R salience (α constant)
+```
+
+Distribution (D20): extension = independent pi-package declared in user `~/.pi/agent/settings.json` `packages`; version pinned at release. Redaction gate pre-write; API keys/secrets only in `~/.mnemora/config`, never in DB.
+
+## 4. Schema v0 (tables; full DDL authored in T1–T3 with tests)
+
+- `mq_schema_migrations`, `mq_scopes` (owner/visibility/sync policies), `mq_scope_bindings`
+- Graph: `mq_nodes` (typed, scope-scoped, aliases separate), `mq_edges` (+provenance), `mq_facts` (bitemporal + `lifecycle_state/derived_freshness/expires_at/superseded_by` + `access_count`…split), `mq_fact_evidence` (multi-evidence, roles)
+- Sources: `mq_sources`, `mq_source_versions`, `mq_episode_refs` (dual IDs), `mq_libraries`, `mq_library_adoptions`
+- Code side: `mq_files` (content_hash, indexed_at, drift), `unresolved_refs` (typed lifecycle), rename-tolerant symbol identity, `mq_bridge` (4-edge vocab)
+- Lifecycle: `mq_review_candidates` (typed enum, versioned), `mq_access_log` (≤32 timestamps, coalesced)
+- FTS5 external-content tables with **column-scoped triggers** (cited: claude-mem database doc)
+
+## 5. Tools (surface contract; D28-P3 minimal)
+
+`quipu_brief · quipu_capture · quipu_link · quipu_search · quipu_graph_query · quipu_trace · quipu_review · quipu_code_map · quipu_sync · quipu_status · quipu_lifecycle` — all reading tools preview→IDs first, detail on second call; byte budgets from config; chrome per-call, widget totals (H1).
+
+## 6. Phases (tracked in `odd/tasks/plan-v1.md`)
+
+F1 core store+scopes+freshness tables (T1–T3) · F2 knowledge builder (T4) · F3a-d code graph (T5–T7) · F4 Engram reader (T8) · F5 extension+MCP (T9) · F6 retrieval+trace+budgets (T10) · F7 Context7 (T11) · hardening/release (T12). Acceptance tests frozen: T1–T6 (D25/D26) + budget tests (D28).
+
+## 7. Pattern citations (per D7a)
+
+- **Graphiti RE doc** (`docs/research/MNEMORA_QUIPU_GRAPHITI_REVERSE_ENGINEERING.md`): bitemporality, entity-resolution cascade, conflict classes, staged ingestion/ChangeSet discipline, search profiles, evidence binding.
+- **Engram RE doc** (`docs/research/MNEMORA_QUIPU_ENGRAM_REVERSE_ENGINEERING.md`): single-writer SQLite discipline, topic_key/versioning, dedupe+idempotency, canonical project resolution (fail-closed), progressive disclosure context, review relations, consolidation preview+fingerprint.
+- **claude-mem** (repo review, session memory): review-only dedup with discriminating-token veto, capture idempotency keys, column-scoped FTS5 triggers, accept-gap-no-replay doctrine, progressive-disclosure tool shape, occurrence_count.
+- **codegraph** (repo review, session memory): code node/edge schema shape, `unresolved_refs` lifecycle, fileDrift staleness, result caps, one-pass filesystem reconcile (size/mtime→sha256), RWR ranking (v2 candidate).
+- **KAG** (RE doc): deferred entirely to post-v1 backlog (Knowledge Units, multi-index, solver) per D7 — reference preserved in `docs/plan.md` history: adoption criteria parked until v1 running.
+- Explicitly rejected: OpenSPG/knext clients, KGWriter, regex logical parser, unsandboxed LLM-code execution, observer-LLM pipeline, vector search, cosine-as-resolution-rule, auto entity merges, communities-as-truth.
+
+## 8. Non-goals v1 (explicit)
+
+No ML/embeddings · no learned parameters · no wiki compiler (curated-pages candidate in backlog) · no git commit-nodes graph (S2/S3 backlog) · no resident watcher daemon · no automatic capture of raw agent traffic · no multiuser sync (Engram owns episodic sync).
+
+## 9. Backlog post-v1
+
+S2/S3 git graph · RWR ranking α=0.25 · KAG knowledge units/multi-index/solver · curated LLM-free wiki compilation · breaking-change watch (label/topic diff) · release-notes ingestion · monorepo duplicate canonicalization (`duplicate_of`) · gentle-pi INTEGRATIONS-card public API enhancement (if upstream publishes one).

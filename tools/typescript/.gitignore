@@ -1,0 +1,4 @@
+node_modules/
+
+# The pnpm lockfile is committed so installs are reproducible — keep it tracked.
+!pnpm-lock.yaml

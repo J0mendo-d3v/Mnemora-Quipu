@@ -1,0 +1,806 @@
+// F5 extension surface (T9): tools, chrome, summary widget, panel, lifecycle.
+// Drives the real entry point through tests/host.mjs — no pi SDK needed.
+
+import test from "node:test";
+import assert from "node:assert/strict";
+
+import activate from "../src/main.js";
+import { buildTools } from "../src/tools.js";
+import { WIDGET_ID, STATUS_ID } from "../src/widget.js";
+import {
+  SUMMARY_FIXTURE,
+  EMPTY_SUMMARY_FIXTURE,
+  REVIEW_FIXTURE,
+  STATUS_FIXTURE,
+  UNHEALTHY_STATUS_FIXTURE,
+  DOCTOR_FIXTURE,
+  doctorFixture,
+  jsonResponse,
+  installFetch,
+  offlineFetch,
+  createFakeHost,
+  createFakeTheme,
+  createFakeTui,
+  createFakeKeybindings,
+  key,
+  sleep,
+} from "./host.mjs";
+
+const TOOL_NAMES = [
+  "quipu_brief",
+  "quipu_capture",
+  "quipu_link",
+  "quipu_search",
+  "quipu_graph_query",
+  "quipu_trace",
+  "quipu_review",
+  "quipu_code_map",
+  "quipu_sync",
+  "quipu_status",
+  "quipu_lifecycle",
+];
+
+// D24: coalesced refreshes, window >= 250ms. Tests wait one window + slack.
+const DEBOUNCE_MS = 250;
+const WAIT_MS = DEBOUNCE_MS + 150;
+
+function routes(url, init) {
+  if (url.endsWith("/summary")) return jsonResponse(SUMMARY_FIXTURE);
+  if (url.endsWith("/status")) return jsonResponse(STATUS_FIXTURE);
+  if (url.endsWith("/doctor")) return jsonResponse(DOCTOR_FIXTURE);
+  if (url.endsWith("/review")) return jsonResponse(REVIEW_FIXTURE);
+  return jsonResponse({ ok: true, url, method: init?.method ?? "GET" });
+}
+
+/** Daemon state a test can flip between refreshes (`status`, `doctor`, `summary`). */
+function stateful(state) {
+  return (url, init) => {
+    if (url.endsWith("/summary")) return jsonResponse(state.summary ?? SUMMARY_FIXTURE);
+    if (url.endsWith("/status")) return jsonResponse(state.status ?? STATUS_FIXTURE);
+    if (url.endsWith("/doctor")) return jsonResponse(state.doctor ?? DOCTOR_FIXTURE);
+    if (url.endsWith("/review")) return jsonResponse(REVIEW_FIXTURE);
+    if (url.endsWith("/capture")) return jsonResponse({ fact_id: 11, created: true });
+    return jsonResponse({ ok: true, url, method: init?.method ?? "GET" });
+  };
+}
+
+/**
+ * `GET /graph/query` exactly as the daemon answers it (crates/daemon/src/api.rs
+ * `graph_query`): `node`/`node_id` is the id form, `query` is the name lookup,
+ * everything else (`q`) is ignored, and neither of the two accepted forms means
+ * `400`. A name that resolves is answered with rows. `kind=code` is the code
+ * listing (unit D): it needs a `path` prefix and never resolves a node.
+ */
+function graphQueryRoute(url) {
+  const params = new URL(url).searchParams;
+  if (params.get("kind") === "code") {
+    const prefix = params.get("path");
+    if (!prefix) return jsonResponse({ error: "kind=code needs a path prefix" }, 400);
+    const limit = Number(params.get("limit") ?? 100);
+    const symbols = [
+      {
+        id: 4,
+        name: "graph_query",
+        qualified_name: "graph_query",
+        kind: "function",
+        path: `${prefix}/src/api.rs`,
+        start_line: 1621,
+      },
+      {
+        id: 7,
+        name: "code_map",
+        qualified_name: "code_map",
+        kind: "function",
+        path: `${prefix}/src/api.rs`,
+        start_line: 1700,
+      },
+    ].slice(0, limit);
+    return jsonResponse({
+      kind: "code",
+      root: "/repo",
+      path: prefix,
+      count: symbols.length,
+      symbols,
+      truncated: limit < 2,
+    });
+  }
+  const id = params.get("node_id") ?? params.get("node");
+  const name = params.get("query");
+  if (!id && !name) return jsonResponse({ error: "node (id) or query (node name) is required" }, 400);
+  const nodeId = id ? Number(id) : 1;
+  return jsonResponse({
+    rows: [{ id: nodeId, node_id: nodeId, kind: "node", label: name ?? `node ${nodeId}`, depth: 1 }],
+    node_id: nodeId,
+    depth: 2,
+    requested_depth: 2,
+    truncated: false,
+    bytes: 64,
+  });
+}
+
+/** {@link routes} with the real `/graph/query` contract in place. */
+function graphRoutes(url, init) {
+  if (new URL(url).pathname === "/graph/query") return graphQueryRoute(url);
+  return routes(url, init);
+}
+
+/**
+ * {@link routes} with the real `/link` contract in place: each end needs one of
+ * its own keys, and forgetting one is the daemon's 400, not a write.
+ */
+function linkRoutes(url, init) {
+  if (!url.endsWith("/link")) return routes(url, init);
+  const body = JSON.parse(init.body);
+  const ends = [
+    ["from_node", "source_id", "source_symbol"],
+    ["to_node", "target_id", "target_symbol"],
+  ];
+  for (const keys of ends) {
+    if (!keys.some((key) => body[key] !== undefined)) {
+      return jsonResponse({ error: `link needs ${keys.join(" or ")}` }, 400);
+    }
+  }
+  return jsonResponse({ bridge_edges: 1, created: true, edge_id: 3, from_node_id: 1, to_node_id: 2 });
+}
+
+function boot(t, handler = routes) {
+  const host = createFakeHost();
+  const calls = installFetch(t, handler);
+  activate(host.pi);
+  return { host, calls };
+}
+
+test("(1) registers the eleven quipu tools with compact JSON schemas and a byte budget", () => {
+  const { host } = boot();
+  assert.deepEqual([...host.tools.keys()], TOOL_NAMES);
+
+  const budgeted = [
+    "quipu_brief",
+    "quipu_search",
+    "quipu_graph_query",
+    "quipu_trace",
+    "quipu_review",
+    "quipu_code_map",
+    "quipu_status",
+  ];
+
+  for (const name of TOOL_NAMES) {
+    const definition = host.tools.get(name);
+    assert.equal(typeof definition.execute, "function", `${name} execute`);
+    assert.equal(typeof definition.description, "string", `${name} description`);
+    assert.ok(definition.description.length > 0, `${name} description is not empty`);
+    assert.equal(definition.parameters.type, "object", `${name} parameters`);
+    assert.equal(definition.parameters.additionalProperties, false, `${name} closed schema`);
+    const maxBytes = definition.parameters.properties.max_bytes;
+    if (budgeted.includes(name)) {
+      assert.equal(maxBytes?.default, 8192, `${name} budget hint`);
+    } else {
+      assert.equal(maxBytes, undefined, `${name} has no budget hint`);
+    }
+  }
+});
+
+test("(2) session_start on a healthy daemon hides the widget and shows the online chip", async (t) => {
+  const { host, calls } = boot(t);
+  await host.emit("session_start", { reason: "startup" });
+  await sleep(WAIT_MS);
+
+  assert.ok(calls.some((call) => call.url.endsWith("/summary")), "summary fetched");
+
+  // Nothing is wrong, so nothing stays on screen: hiding is itself a render,
+  // and an unchanged snapshot must not repeat it (D24).
+  const renders = host.widgetCalls.filter((call) => call.id === WIDGET_ID);
+  assert.equal(renders.length, 1, "one visibility decision");
+  assert.equal(renders[0].content, undefined, "a healthy daemon hides the widget");
+  assert.equal(host.widgetLines(WIDGET_ID), undefined);
+  assert.equal(host.status(STATUS_ID), "mnemora quipu · online");
+});
+
+test("(3) chrome call line is 🧠 + the first argument trimmed to 32 characters", () => {
+  const { host } = boot();
+  const theme = createFakeTheme();
+  const definition = host.tools.get("quipu_capture");
+
+  const long = definition
+    .renderCall({ text: "x".repeat(80) }, theme, {})
+    .render(200)[0];
+  assert.ok(long.startsWith("🧠 capture "), long);
+  const arg = long.slice("🧠 capture ".length);
+  assert.equal([...arg].length, 32, arg);
+  assert.ok(arg.endsWith("…"), arg);
+
+  const short = definition
+    .renderCall({ text: "use fts5" }, theme, {})
+    .render(200)[0];
+  assert.equal(short, "🧠 capture use fts5");
+});
+
+test("(4) chrome result line is ↳ ✓ + counts when the payload has them, plain otherwise", () => {
+  const { host } = boot();
+  const theme = createFakeTheme();
+  const definition = host.tools.get("quipu_capture");
+  const render = (details) =>
+    definition
+      .renderResult({ content: [{ type: "text", text: "{}" }], details }, { expanded: false, isPartial: false }, theme, {})
+      .render(200)[0];
+
+  assert.equal(
+    render({
+      ok: true,
+      data: {
+        fact_id: 42,
+        counts_written: { facts: 1, nodes: 2 },
+        dedup_outcome: "created",
+        bridge_edges: 1,
+      },
+    }),
+    "↳ ✓ saved #42 · 3 written · dedup:created · 1 bridge",
+  );
+
+  assert.equal(render({ ok: true, data: { fact_id: 7 } }), "↳ ✓ saved #7");
+
+  assert.equal(
+    render({ ok: true, data: { rows: [{ id: 1 }, { id: 2 }, { id: 3 }], truncated: true } }),
+    "↳ ✓ 3 hits · truncated",
+  );
+});
+
+test("(5) refreshes inside the 250ms window coalesce into one /summary fetch", async (t) => {
+  const { host, calls } = boot(t);
+  await host.emit("session_start", { reason: "startup" });
+
+  const sync = host.tools.get("quipu_sync");
+  const first = sync.execute("call-1", {}, undefined, undefined, host.ctx);
+  await sleep(10);
+  const second = sync.execute("call-2", {}, undefined, undefined, host.ctx);
+  await Promise.all([first, second]);
+  await sleep(WAIT_MS);
+
+  const summaryCalls = calls.filter((call) => call.url.endsWith("/summary"));
+  assert.equal(summaryCalls.length, 1);
+});
+
+test("(6) an identical summary hash skips the second widget render", async (t) => {
+  const { host } = boot(t);
+  await host.emit("session_start", { reason: "startup" });
+  await sleep(WAIT_MS);
+
+  const renders = () => host.widgetCalls.filter((call) => call.id === WIDGET_ID).length;
+  assert.equal(renders(), 1, "first snapshot rendered");
+
+  await host.tools.get("quipu_sync").execute("call-3", {}, undefined, undefined, host.ctx);
+  await sleep(WAIT_MS);
+
+  assert.equal(renders(), 1, "same totals never re-render");
+});
+
+test("(7) session_shutdown clears the widget and marks the status offline", async (t) => {
+  const state = { status: UNHEALTHY_STATUS_FIXTURE, summary: SUMMARY_FIXTURE };
+  const { host } = boot(t, stateful(state));
+  await host.emit("session_start", { reason: "startup" });
+  await sleep(WAIT_MS);
+  assert.ok(host.widgetLines(WIDGET_ID), "the degraded daemon shows the widget before shutdown");
+
+  await host.emit("session_shutdown", { reason: "quit" });
+
+  const lastWidget = host.widgetCalls.at(-1);
+  assert.equal(lastWidget.id, WIDGET_ID);
+  assert.equal(lastWidget.content, undefined);
+  assert.equal(host.widgetLines(WIDGET_ID), undefined);
+  assert.equal(host.status(STATUS_ID), "mnemora quipu · offline");
+});
+
+test("(8) offline daemon: chrome banner, offline status and a tool call that never throws", async (t) => {
+  const { host } = boot(t, offlineFetch);
+
+  const result = await host.tools
+    .get("quipu_capture")
+    .execute("call-9", { text: "note" }, undefined, undefined, host.ctx);
+
+  assert.equal(result.content[0].type, "text");
+  assert.match(result.content[0].text, /offline/i);
+
+  const line = host.tools
+    .get("quipu_capture")
+    .renderResult(result, { expanded: false, isPartial: false }, createFakeTheme(), {})
+    .render(200)[0];
+  assert.ok(line.startsWith("↳"), line);
+  assert.match(line, /offline/i);
+
+  await host.emit("session_start", { reason: "startup" });
+  await sleep(WAIT_MS);
+  assert.equal(host.status(STATUS_ID), "mnemora quipu · offline");
+  const offlineLines = host.widgetLines(WIDGET_ID);
+  assert.ok(Array.isArray(offlineLines) && offlineLines.length > 0, "offline widget rendered");
+  assert.equal(offlineLines[0], "Mnemora Quipu");
+  const offlineText = offlineLines.join("\n");
+  assert.match(offlineText, /offline since \d{2}:\d{2}/);
+  assert.doesNotMatch(offlineText, /degraded/);
+});
+
+test("(9) /quipu opens the review panel through ui.custom and ctrl+q is registered", async (t) => {
+  const { host } = boot(t);
+  assert.deepEqual([...host.shortcuts.keys()], ["ctrl+q"]);
+
+  const command = host.commands.get("quipu");
+  assert.equal(typeof command.handler, "function");
+  await command.handler("", host.ctx);
+  assert.equal(host.ui.customCalls.length, 1);
+
+  let closed = "unset";
+  const component = host.ui.customCalls[0](
+    createFakeTui(),
+    createFakeTheme(),
+    createFakeKeybindings(),
+    (value) => {
+      closed = value;
+    },
+  );
+  await sleep(10);
+
+  const lines = component.render(120);
+  assert.ok(lines.join("\n").includes("Quipu review"), lines.join("\n"));
+
+  component.handleInput(key("tui.select.down"));
+  component.handleInput("e");
+  const detailLines = component.render(120).join("\n");
+  assert.match(detailLines, /#7|fts5 trigger/, detailLines);
+
+  component.handleInput("q");
+  assert.equal(closed, null);
+});
+
+test("(10) a degraded daemon gets its own chip reason and widget line, distinct from empty", async (t) => {
+  const state = {
+    status: UNHEALTHY_STATUS_FIXTURE,
+    summary: SUMMARY_FIXTURE,
+    doctor: doctorFixture({ migrations: "fail" }),
+  };
+  const { host } = boot(t, stateful(state));
+  await host.emit("session_start", { reason: "startup" });
+  await sleep(WAIT_MS);
+
+  // /status alone knows the daemon is unwell but not why: never invent a reason.
+  assert.equal(host.status(STATUS_ID), "mnemora quipu · degraded");
+  let text = host.widgetLines(WIDGET_ID).join("\n");
+  assert.match(text, /^Mnemora Quipu · mnemora-quipu/);
+  assert.match(text, /degraded/);
+  assert.match(text, /error since \d{2}:\d{2}/);
+  assert.doesNotMatch(text, /sin datos todavía/);
+
+  // A write while degraded refreshes /doctor, so the reason reaches the chrome.
+  await host.tools.get("quipu_sync").execute("call-degraded", {}, undefined, undefined, host.ctx);
+  await sleep(WAIT_MS);
+
+  assert.equal(host.status(STATUS_ID), "mnemora quipu · degraded: migrations");
+  text = host.widgetLines(WIDGET_ID).join("\n");
+  assert.match(text, /degraded · migrations · error since \d{2}:\d{2}/);
+  assert.match(text, /facts 12/);
+});
+
+test("(11) a healthy but empty graph shows no widget; a degraded one states the emptiness", async (t) => {
+  const state = { status: STATUS_FIXTURE, summary: EMPTY_SUMMARY_FIXTURE };
+  const { host } = boot(t, stateful(state));
+  await host.emit("session_start", { reason: "startup" });
+  await sleep(WAIT_MS);
+
+  assert.equal(host.status(STATUS_ID), "mnemora quipu · online");
+  assert.equal(host.widgetLines(WIDGET_ID), undefined, "a healthy daemon needs no widget");
+
+  state.status = UNHEALTHY_STATUS_FIXTURE;
+  await host.tools.get("quipu_sync").execute("call-empty", {}, undefined, undefined, host.ctx);
+  await sleep(WAIT_MS);
+
+  const text = host.widgetLines(WIDGET_ID).join("\n");
+  assert.match(text, /sin datos todavía/);
+  assert.doesNotMatch(text, /facts 0/);
+  assert.doesNotMatch(text, /nodes 0/);
+  assert.doesNotMatch(text, /edges 0/);
+  assert.match(text, /degraded/);
+});
+
+test("(12) the lastError age survives a successful degraded refresh and recovery clears it", async (t) => {
+  const state = { status: UNHEALTHY_STATUS_FIXTURE, summary: SUMMARY_FIXTURE };
+  const { host } = boot(t, stateful(state));
+  await host.emit("session_start", { reason: "startup" });
+  await sleep(WAIT_MS);
+  assert.match(host.widgetLines(WIDGET_ID).join("\n"), /error since \d{2}:\d{2}/);
+
+  // A later refresh succeeds (HTTP 200) but the daemon is still unwell.
+  await host.tools.get("quipu_sync").execute("call-1", {}, undefined, undefined, host.ctx);
+  await sleep(WAIT_MS);
+  assert.equal(host.status(STATUS_ID), "mnemora quipu · degraded");
+  assert.match(host.widgetLines(WIDGET_ID).join("\n"), /degraded/);
+  assert.match(host.widgetLines(WIDGET_ID).join("\n"), /error since \d{2}:\d{2}/);
+
+  state.status = STATUS_FIXTURE;
+  await host.tools.get("quipu_sync").execute("call-2", {}, undefined, undefined, host.ctx);
+  await sleep(WAIT_MS);
+
+  assert.equal(host.status(STATUS_ID), "mnemora quipu · online");
+  assert.equal(host.widgetLines(WIDGET_ID), undefined, "recovery takes the widget off the screen");
+});
+
+test("(13) routine refreshes never fetch /doctor; a write after degradation does", async (t) => {
+  const state = { status: STATUS_FIXTURE, summary: SUMMARY_FIXTURE, doctor: DOCTOR_FIXTURE };
+  const { host, calls } = boot(t, stateful(state));
+  const doctorCalls = () => calls.filter((call) => call.url.endsWith("/doctor")).length;
+
+  await host.emit("session_start", { reason: "startup" });
+  await sleep(WAIT_MS);
+  await host.tools.get("quipu_sync").execute("call-1", {}, undefined, undefined, host.ctx);
+  await sleep(WAIT_MS);
+  assert.equal(doctorCalls(), 0, "routine refresh and a healthy write never poll /doctor");
+
+  state.status = UNHEALTHY_STATUS_FIXTURE;
+  await host.tools.get("quipu_sync").execute("call-2", {}, undefined, undefined, host.ctx);
+  await sleep(WAIT_MS);
+  assert.equal(doctorCalls(), 0, "that write happened while the client still looked healthy");
+  assert.equal(host.status(STATUS_ID), "mnemora quipu · degraded");
+
+  await host.tools.get("quipu_sync").execute("call-3", {}, undefined, undefined, host.ctx);
+  await sleep(WAIT_MS);
+  assert.equal(doctorCalls(), 1, "a write while degraded refreshes the doctor");
+});
+
+test("(14) /quipu doctor fetches the checks on demand and renders all eight in the panel", async (t) => {
+  const state = {
+    status: STATUS_FIXTURE,
+    summary: SUMMARY_FIXTURE,
+    doctor: doctorFixture({ migrations: "fail" }),
+  };
+  const { host, calls } = boot(t, stateful(state));
+  const doctorCalls = () => calls.filter((call) => call.url.endsWith("/doctor")).length;
+
+  await host.commands.get("quipu").handler("doctor", host.ctx);
+  assert.equal(host.ui.customCalls.length, 1);
+  assert.equal(doctorCalls(), 0, "nothing is fetched before the panel opens");
+
+  let closed = "unset";
+  const component = host.ui.customCalls[0](
+    createFakeTui(),
+    createFakeTheme(),
+    createFakeKeybindings(),
+    (value) => {
+      closed = value;
+    },
+  );
+  await sleep(10);
+  assert.equal(doctorCalls(), 1, "one on-demand fetch");
+
+  const lines = component.render(200);
+  assert.match(lines[0], /Quipu doctor/);
+  for (const name of [
+    "db_integrity",
+    "migrations",
+    "stale_lock",
+    "orphan_refs",
+    "stuck_jobs",
+    "engram",
+    "context7",
+    "disk",
+  ]) {
+    assert.ok(lines.some((line) => line.includes(name)), `${name} rendered`);
+  }
+  assert.ok(lines.some((line) => line.includes("PRAGMA integrity_check returned ok")), "full detail in the panel");
+
+  component.handleInput(key("tui.select.down"));
+  const selected = component.render(200).find((line) => line.startsWith("›"));
+  assert.ok(selected?.includes("fail migrations"), selected);
+
+  component.handleInput("q");
+  assert.equal(closed, null);
+});
+
+test("(15) the widget never renders per-call data, even right after a write", async (t) => {
+  const state = { status: UNHEALTHY_STATUS_FIXTURE, summary: SUMMARY_FIXTURE };
+  const { host } = boot(t, stateful(state));
+
+  await host.emit("session_start", { reason: "startup" });
+  await sleep(WAIT_MS);
+  await host.tools
+    .get("quipu_capture")
+    .execute("call-h1", { text: "ZEBRA-UNIQUE-FACT" }, undefined, undefined, host.ctx);
+  await sleep(WAIT_MS);
+
+  const text = host.widgetLines(WIDGET_ID).join("\n");
+  assert.doesNotMatch(text, /ZEBRA/);
+  assert.doesNotMatch(text, /capture/i);
+  assert.doesNotMatch(text, /last[- ]capture/i);
+  assert.doesNotMatch(text, /saved #/);
+  // The visible block is totals only when the daemon is not healthy (H1).
+  assert.match(text, /facts 12 · nodes 34 · edges 56/);
+  assert.match(text, /review 2 pending/);
+  assert.match(text, /sync 2m ago/);
+});
+
+test("(16) the offline widget states a clock time that does not drift while offline", async (t) => {
+  // Boot the client at a pinned instant so the failure time is predictable;
+  // the session then sits idle for five minutes before the next refresh.
+  const realNow = Date.now;
+  const base = new Date(2026, 11, 1, 14, 32, 0).getTime();
+  let offsetMs = 0;
+  Date.now = () => base + offsetMs;
+  t.after(() => {
+    Date.now = realNow;
+  });
+
+  const { host } = boot(t, offlineFetch);
+  await host.emit("session_start", { reason: "startup" });
+  await sleep(WAIT_MS);
+
+  const first = host.widgetLines(WIDGET_ID).join("\n");
+  assert.equal(first, "Mnemora Quipu\noffline since 14:32");
+
+  offsetMs = 5 * 60 * 1000;
+  await host.emit("session_start", { reason: "resume" });
+  await sleep(WAIT_MS);
+
+  assert.equal(host.widgetLines(WIDGET_ID).join("\n"), first, "same failure, same text");
+});
+
+test("(17) a timed-out write says so instead of claiming the daemon is offline", async () => {
+  const timeout = {
+    ok: false,
+    offline: false,
+    timeout: true,
+    error: "timeout after 60000ms — daemon may still be working; check /quipu doctor or quipu_brief",
+  };
+  const sync = buildTools({ client: { sync: async () => timeout } }).find((tool) => tool.name === "quipu_sync");
+
+  const result = await sync.execute("call-timeout", { mode: "full" });
+
+  assert.equal(result.content[0].text, timeout.error, "the tool text is the honest timeout message");
+  assert.doesNotMatch(result.content[0].text, /^offline:/);
+  assert.equal(result.details, timeout);
+
+  const line = sync
+    .renderResult(result, { expanded: false, isPartial: false }, createFakeTheme(), {})
+    .render(200)[0];
+  assert.ok(line.startsWith("↳"), line);
+  assert.match(line, /timeout after 60000ms/);
+  assert.doesNotMatch(line, /✓/);
+
+  // PRESERVE: a stopped daemon still reads as offline in both surfaces.
+  const offline = { ok: false, offline: true, error: "fetch failed" };
+  const capture = buildTools({ client: { capture: async () => offline } }).find(
+    (tool) => tool.name === "quipu_capture",
+  );
+  const failed = await capture.execute("call-offline", { text: "note" });
+  assert.equal(failed.content[0].text, "offline: fetch failed");
+  const offlineLine = capture
+    .renderResult(failed, { expanded: false, isPartial: false }, createFakeTheme(), {})
+    .render(200)[0];
+  assert.match(offlineLine, /offline · fetch failed/);
+});
+
+test("(18) the widget appears only while the daemon is offline or degraded", async (t) => {
+  const state = { status: STATUS_FIXTURE, summary: SUMMARY_FIXTURE, doctor: doctorFixture({ migrations: "fail" }) };
+  const handler = (url, init) => {
+    // The write itself lands; the probe right after it finds nothing listening.
+    if (state.mode === "offline" && !url.endsWith("/sync")) throw new TypeError("fetch failed");
+    return stateful(state)(url, init);
+  };
+  const { host } = boot(t, handler);
+  const contents = () => host.widgetCalls.filter((call) => call.id === WIDGET_ID).map((call) => call.content);
+  const sync = () => host.tools.get("quipu_sync").execute("call-toggle", {}, undefined, undefined, host.ctx);
+
+  // Healthy: nothing on screen, only the chip.
+  await host.emit("session_start", { reason: "startup" });
+  await sleep(WAIT_MS);
+  assert.deepEqual(contents(), [undefined], "a healthy daemon renders the hidden widget");
+  assert.equal(host.status(STATUS_ID), "mnemora quipu · online");
+
+  // Offline: the widget comes back and names the failure.
+  state.mode = "offline";
+  await sync();
+  await sleep(WAIT_MS);
+  assert.equal(host.status(STATUS_ID), "mnemora quipu · offline");
+  const offlineLines = host.widgetLines(WIDGET_ID);
+  assert.equal(offlineLines[0], "Mnemora Quipu");
+  assert.match(offlineLines[1], /^offline since \d{2}:\d{2}$/);
+
+  // Back online: hidden again, and hiding only fires on the change.
+  state.mode = "online";
+  await sync();
+  await sleep(WAIT_MS);
+  assert.equal(host.status(STATUS_ID), "mnemora quipu · online");
+  assert.equal(host.widgetLines(WIDGET_ID), undefined);
+  assert.equal(contents().at(-1), undefined);
+  const afterRecovery = contents().length;
+
+  await sync();
+  await sleep(WAIT_MS);
+  assert.equal(contents().length, afterRecovery, "an unchanged hidden snapshot never re-renders");
+
+  // Degraded: shown again, with totals and the degraded line.
+  state.status = UNHEALTHY_STATUS_FIXTURE;
+  await sync();
+  await sleep(WAIT_MS);
+  assert.equal(host.status(STATUS_ID), "mnemora quipu · degraded");
+  const degradedText = host.widgetLines(WIDGET_ID).join("\n");
+  assert.match(degradedText, /^Mnemora Quipu · mnemora-quipu/);
+  assert.match(degradedText, /facts 12/);
+  assert.match(degradedText, /degraded/);
+
+  // Healthy again: hidden (the write while degraded also re-ran /doctor).
+  state.status = STATUS_FIXTURE;
+  state.doctor = DOCTOR_FIXTURE;
+  await sync();
+  await sleep(WAIT_MS);
+  assert.equal(host.status(STATUS_ID), "mnemora quipu · online");
+  assert.equal(host.widgetLines(WIDGET_ID), undefined);
+});
+
+test("(19) a name lookup reaches /graph/query as `query`, never as an id", async (t) => {
+  const { host, calls } = boot(t, graphRoutes);
+  const graphQuery = host.tools.get("quipu_graph_query");
+
+  // The name wins over a node_id left in the same argument bag: the daemon
+  // resolves by id whenever `node_id` arrives, so a name lookup that kept it
+  // would traverse (or 404 on) a node the caller never asked for.
+  const result = await graphQuery.execute(
+    "call-name",
+    { node_id: 9, query: "mnemora-quipu", limit: 5, max_bytes: 4096 },
+    undefined,
+    undefined,
+    host.ctx,
+  );
+
+  const sent = new URL(calls.at(-1).url);
+  assert.equal(calls.at(-1).method, "GET");
+  assert.equal(`${sent.pathname}${sent.search}`, "/graph/query?query=mnemora-quipu&limit=5&max_bytes=4096");
+  assert.equal(sent.searchParams.get("node_id"), null, "a name lookup never sends node_id");
+  assert.equal(result.details.ok, true);
+  assert.equal(result.details.data.rows[0].label, "mnemora-quipu", "the daemon rows are returned");
+  assert.deepEqual(JSON.parse(result.content[0].text), result.details.data);
+});
+
+test("(20) an id lookup keeps the node_id form and passes depth/limit through", async (t) => {
+  const { host, calls } = boot(t, graphRoutes);
+  const graphQuery = host.tools.get("quipu_graph_query");
+
+  const result = await graphQuery.execute(
+    "call-id",
+    { node_id: 7, depth: 2, limit: 3 },
+    undefined,
+    undefined,
+    host.ctx,
+  );
+
+  const sent = new URL(calls.at(-1).url);
+  assert.equal(`${sent.pathname}${sent.search}`, "/graph/query?node_id=7&depth=2&limit=3");
+  assert.equal(sent.searchParams.get("query"), null, "an id lookup sends no name");
+  assert.equal(result.details.data.node_id, 7);
+  assert.equal(result.details.data.rows[0].label, "node 7");
+});
+
+test("(21) code_map sends the path prefix for a symbol listing and keeps the path-less 400", async (t) => {
+  const { host, calls } = boot(t, graphRoutes);
+  const codeMap = host.tools.get("quipu_code_map");
+
+  // kind=code is a symbol listing over the code graph: the path prefix is the
+  // filter, the listing comes back whole and the text body is that payload.
+  const listed = await codeMap.execute("call-map-path", { path: "crates/daemon", limit: 4 }, undefined, undefined, host.ctx);
+  const sent = new URL(calls.at(-1).url);
+  assert.equal(`${sent.pathname}${sent.search}`, "/graph/query?path=crates%2Fdaemon&limit=4&kind=code");
+  assert.equal(sent.searchParams.get("path"), "crates/daemon");
+  assert.equal(sent.searchParams.get("kind"), "code");
+  assert.equal(listed.details.ok, true);
+  assert.equal(listed.details.data.kind, "code");
+  assert.equal(listed.details.data.path, "crates/daemon");
+  assert.equal(listed.details.data.count, 2);
+  assert.equal(listed.details.data.truncated, false);
+  assert.deepEqual(
+    listed.details.data.symbols.map((symbol) => symbol.name),
+    ["graph_query", "code_map"],
+  );
+  assert.equal(listed.content[0].text, JSON.stringify(listed.details.data), "the listing is the text body");
+
+  // A name search over code symbols has no daemon branch today: the query still
+  // travels as `query`, and the path-less kind=code form answers with the one
+  // thing it needs instead of pretending the name filtered the symbols.
+  const pathLess = await codeMap.execute("call-map-query", { query: "graph_query", limit: 4 }, undefined, undefined, host.ctx);
+  const sentPathless = new URL(calls.at(-1).url);
+  assert.equal(`${sentPathless.pathname}${sentPathless.search}`, "/graph/query?query=graph_query&limit=4&kind=code");
+  assert.equal(pathLess.details.ok, false);
+  assert.equal(pathLess.details.status, 400);
+  assert.equal(pathLess.details.data.error, "kind=code needs a path prefix");
+  assert.equal(pathLess.content[0].text, "offline: HTTP 400 /graph/query");
+});
+
+test("(22) quipu_link sends a mixed id+symbol end pair as the flat per-end keys", async (t) => {
+  const { host, calls } = boot(t, linkRoutes);
+  const link = host.tools.get("quipu_link");
+  const linkCalls = () => calls.filter((call) => call.url.endsWith("/link"));
+
+  const mixed = await link.execute(
+    "call-link-mixed",
+    { source_id: 9, target_symbol: "plan_sync", relation: "implemented_as", justification: "sync owns the plan" },
+    undefined,
+    undefined,
+    host.ctx,
+  );
+
+  assert.equal(linkCalls().length, 1);
+  assert.equal(linkCalls()[0].method, "POST");
+  assert.deepEqual(JSON.parse(linkCalls()[0].body), {
+    source_id: 9,
+    target_symbol: "plan_sync",
+    relation: "implemented_as",
+    justification: "sync owns the plan",
+  });
+  assert.equal(mixed.details.ok, true);
+
+  // The symbol end may sit on either side of the bridge.
+  await link.execute(
+    "call-link-mixed-reverse",
+    { source_symbol: "Request.query", target_id: 4, relation: "observed_in" },
+    undefined,
+    undefined,
+    host.ctx,
+  );
+  assert.deepEqual(JSON.parse(linkCalls().at(-1).body), {
+    source_symbol: "Request.query",
+    target_id: 4,
+    relation: "observed_in",
+  });
+});
+
+test("(23) quipu_link resolves two symbol ends independently", async (t) => {
+  const { host, calls } = boot(t, linkRoutes);
+  const definition = host.tools.get("quipu_link");
+
+  for (const name of ["source_symbol", "target_symbol"]) {
+    assert.equal(definition.parameters.properties[name]?.type, "string", `${name} is a string param`);
+  }
+  assert.deepEqual(definition.parameters.required, ["relation"], "only the relation is required");
+  assert.match(definition.description, /qualified name/i);
+
+  await definition.execute(
+    "call-link-symbols",
+    { source_symbol: "plan_sync", target_symbol: "Request.query", relation: "affects" },
+    undefined,
+    undefined,
+    host.ctx,
+  );
+
+  // One shared `symbol` key would collapse both ends into one symbol; each end
+  // travels under its own key.
+  assert.deepEqual(JSON.parse(calls.filter((call) => call.url.endsWith("/link")).at(-1).body), {
+    source_symbol: "plan_sync",
+    target_symbol: "Request.query",
+    relation: "affects",
+  });
+});
+
+test("(24) quipu_link keeps the id-form body and invents no end", async (t) => {
+  const { host, calls } = boot(t, linkRoutes);
+  const link = host.tools.get("quipu_link");
+  const linkCalls = () => calls.filter((call) => call.url.endsWith("/link"));
+
+  await link.execute(
+    "call-link-ids",
+    { source_id: 7, target_id: 8, relation: "justifies" },
+    undefined,
+    undefined,
+    host.ctx,
+  );
+  assert.deepEqual(JSON.parse(linkCalls()[0].body), { source_id: 7, target_id: 8, relation: "justifies" });
+
+  // PRESERVE: a call without its target end is still an error that writes
+  // nothing — now the daemon's own per-end 400, since an end may also be
+  // satisfied by a symbol instead of an id.
+  const incomplete = await link.execute(
+    "call-link-incomplete",
+    { source_id: 7, relation: "justifies" },
+    undefined,
+    undefined,
+    host.ctx,
+  );
+  assert.deepEqual(JSON.parse(linkCalls().at(-1).body), { source_id: 7, relation: "justifies" });
+  assert.equal(incomplete.details.ok, false);
+  assert.equal(incomplete.details.status, 400);
+  assert.match(incomplete.details.data.error, /link needs to_node or target_id or target_symbol/);
+  assert.match(incomplete.content[0].text, /HTTP 400 \/link/);
+});

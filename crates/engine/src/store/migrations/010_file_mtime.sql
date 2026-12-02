@@ -1,0 +1,27 @@
+-- Mnemora-Quipu — code-graph scan stat gate (D13 one-pass filesystem
+-- reconcile, "size/mtime → sha256"; docs/plan.md §2).
+--
+-- WHY: `scan_changed_files` used to `read` and sha256 every indexable file on
+-- every `/sync`, so a warm sync that had nothing to do still paid a full read
+-- of the tree (and then paid it again in the drift reconcile). Storing the
+-- mtime lets the next scan compare `(size, modified_at)` from one `stat` and
+-- carry the stored `content_hash` forward when both match; a read+hash happens
+-- only when the stat differs, and the hash stays the authority in that case.
+--
+-- COLUMN CONTRACT: `modified_at` is the file's modification time in
+-- NANOSECONDS since the Unix epoch (what `fs::Metadata::modified` reports and
+-- the resolution Linux gives it). It is nullable on purpose:
+--   * rows written before this migration carry no recorded stat, and
+--     back-filling a made-up value would let a stale hash pass the gate;
+--   * a filesystem that cannot report an mtime, or a timestamp before the
+--     epoch, has no honest integer to store.
+-- NULL never matches a stat, so such a row is always re-read and re-hashed.
+--
+-- TRADE-OFF (documented in codegraph.rs as well): a content change that
+-- preserves BOTH size and mtime is invisible until either of them changes. The
+-- stat is a cheap pre-filter, never the authority — whenever size or mtime
+-- differs, the content hash decides. No trigger and no index ride along: the
+-- column is written by `codegraph::persist` and read by the planning query of
+-- `codegraph::plan_sync`, both single-writer (D18).
+
+ALTER TABLE mq_files ADD COLUMN modified_at INTEGER;

@@ -1,0 +1,23 @@
+[package]
+name = "context7"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# Dependency versions below are the exact set resolved by the one
+# parent-authorized `cargo fetch` against the crates.io index on 2026-12-01
+# (Cargo.lock entries): ureq 2.12.1, serde 1.0.229, serde_json 1.0.154,
+# tiny_http 0.12.0 — pinned so the offline-validated build stays reproducible.
+# Same provenance pattern T1 used in the root Cargo.toml. No hash dependency
+# is added: the mirror's content_hash is a pure-std FNV-1a digest (see
+# src/digest.rs).
+[dependencies]
+ureq = { version = "=2.12.1", features = ["json"] }
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = "=1.0.154"
+
+# LOCAL MOCK TEST SERVER ONLY (dev): every HTTP test in tests/ hits
+# 127.0.0.1:<ephemeral port>; the real context7 host is never contacted by
+# tests (zero network in tests).
+[dev-dependencies]
+tiny_http = "=0.12.0"

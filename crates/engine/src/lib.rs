@@ -1,0 +1,57 @@
+//! Mnemora-Quipu engine — graph second brain (knowledge + code + bridge) for the
+//! pi-agent harness. Heavy constraint: never touches Engram or gentle-shell;
+//!owns its own SQLite database file (D3).
+//!
+//! This crate is the F1a core store (task T1 [S14,S1]): SQLite data layer with
+//! WAL + one-writer discipline, versioned migrations under a startup lock
+//! file, and the curated schema v0 (9 tables). Contracts: `docs/plan.md` §2
+//! (D18) / §4; task registry `odd/tasks/plan-v1.md` T1; DSN discipline mirrors
+//! `docs/research/MNEMORA_QUIPU_ENGRAM_REVERSE_ENGINEERING.md` §2.2.
+//!
+//! F1b (task T2 [S1,S4]) adds the canonical scope resolver — [`scope`], D10:
+//! config → git → fail-closed, worktrees sharing one identity — plus migration
+//! 002 and the Engram binding helpers in
+//! [`store::scope_bindings`] (D15).
+//!
+//! F1c (task T3 [S9,S13]) adds the freshness/lifecycle substrate — migration
+//! 003 (`mq_episode_refs`, typed `mq_review_candidates`, bounded
+//! `mq_access_log`, `mq_facts.occurrence_count`) with its helpers in
+//! [`store::freshness`] (D24-H2/H3, D25, D27-PA5/PA7/PA9).
+//!
+//! F2 (task T4 [S1,S3,S4]) adds the curated knowledge builder — [`knowledge`],
+//! the typed capture API (identity cascade, operation-id idempotency, conflict
+//! classes, capture-time freshness check) over the F1 store (D9, D11, D25,
+//! D27-PA2).
+//!
+//! F3a (task T5 [S11,S15]) adds the code-graph anchor — [`codegraph`], the
+//! filesystem-first scanner, the TS/TSX/JS tree-sitter pack, symbol persistence
+//! with rename-tolerant identity and the `fileDrift` reconcile (D13 anchor,
+//! D14 lazy grammar packs).
+//!
+//! F3d (task T7 [S15,S10]) adds the manifest/git layer: [`gitmeta`], the
+//! one-pass git attribution delta (D17-S1 `last_commit`/`commit_count`, no
+//! blame), and [`registry`], the deterministic manifest parsers plus
+//! `mq_libraries` / `mq_library_adoptions` / `mq_sync_jobs` (D26 manifests,
+//! D25/D27-PA3 version_drift propagation and the post-commit job queue).
+//!
+//! F4 (task T8 [S6→D15]) adds the read-only Engram reader — [`engram_reader`],
+//! compact search previews, D15 fail-closed promotion into `mq_episode_refs`,
+//! the evidence-orphan sweep (D25) and the migration-007 reader cursor (D28).
+//!
+//! F6 (task T10 [S16,S3]) adds the retrieval pipeline — [`query`], FTS5 lexical
+//! search, bounded graph expansion, reciprocal-rank fusion and the ACT-R
+//! salience term behind one `Budget` (D8, D12, D28-P4/P5) — and the
+//! `quipu_trace` core in [`trace`] that explains a fact's freshness verdict
+//! from its stored evidence and edges (D25).
+
+pub mod codegraph;
+pub mod engram_reader;
+pub mod gitmeta;
+pub mod knowledge;
+pub mod query;
+pub mod registry;
+pub mod scope;
+pub mod store;
+pub mod trace;
+
+pub use store::{Store, StoreError};

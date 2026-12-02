@@ -1,0 +1,255 @@
+// The eleven quipu tools (docs/plan.md §5, D28-P3 minimal surface).
+//
+// Every reading tool previews first (ids + totals) and leaves detail to a
+// second call (D28-P1); budgeted tools advertise the D28-P5 byte ceiling so
+// the daemon can truncate UTF-8-safely at the same number. Each definition
+// carries the D19a chrome renderers and forwards successful writes to the
+// widget refresh hook.
+
+import { callRenderer, resultRenderer } from "./chrome.js";
+
+/** Default byte budget per reading tool (D28-P5). */
+export const BUDGET_DEFAULT = 8192;
+
+const BUDGET = Object.freeze({
+  type: "integer",
+  minimum: 1,
+  default: BUDGET_DEFAULT,
+  description: "Response byte budget (D28-P5).",
+});
+
+const str = (description) => ({ type: "string", description });
+const int = (description) => ({ type: "integer", description });
+const strings = (description) => ({ type: "array", items: { type: "string" }, description });
+
+const params = (properties, required) => ({
+  type: "object",
+  properties,
+  ...(required ? { required } : {}),
+  additionalProperties: false,
+});
+
+const BRIDGE_RELATIONS = ["justifies", "affects", "implemented_as", "observed_in"];
+
+/** Text for one failed call: a timeout is a busy daemon, not a missing one. */
+function failureText(response) {
+  return response.timeout ? response.error : `offline: ${response.error}`;
+}
+
+/**
+ * `/graph/query` parameters, shared by the two tools that read it.
+ *
+ * The daemon resolves by id whenever `node_id`/`node` arrives and by name only
+ * through `query` (crates/daemon/src/api.rs `graph_query`); `q` is not part of
+ * that endpoint, so a name must travel as `query`. A name lookup therefore
+ * drops any `node_id` from the argument bag instead of letting it win, and the
+ * budget/depth/limit knobs pass through untouched.
+ */
+function graphQueryArgs(args = {}) {
+  const named = typeof args.query === "string" && args.query.length > 0;
+  return {
+    query: named ? args.query : undefined,
+    node_id: named ? undefined : args.node_id,
+    path: args.path,
+    relation: args.relation,
+    depth: args.depth,
+    limit: args.limit,
+    max_bytes: args.max_bytes,
+  };
+}
+
+export const TOOL_SPECS = [
+  {
+    name: "quipu_brief",
+    label: "Quipu Brief",
+    description: "Scope brief: graph totals, freshness and pending reviews. No raw content.",
+    parameters: params({ max_bytes: BUDGET }),
+    run: (client, args) => client.summary(args),
+  },
+  {
+    name: "quipu_capture",
+    label: "Quipu Capture",
+    description: "Capture one curated fact with Why/Where evidence. Dedupes by content hash.",
+    parameters: params(
+      {
+        text: str("The fact, as one sentence."),
+        why: str("Why it matters (capture metadata)."),
+        where: str("Where it came from (path, doc section, session)."),
+        evidence: strings("Evidence refs: source locators or Engram observation ids."),
+        operation_id: str("Idempotency key; retrying the same id never duplicates."),
+        scope: str("Scope id; defaults to the daemon's canonical scope."),
+      },
+      ["text"],
+    ),
+    write: true,
+    run: (client, args) => client.capture(args),
+  },
+  {
+    name: "quipu_link",
+    label: "Quipu Link",
+    // Symbol ends resolve by qualified name on the daemon (D-S1/D-S2); the id
+    // keys of each end stay exactly as they were.
+    description:
+      "Author one bridge edge between knowledge and code (sole bridge author). " +
+      "A code symbol end resolves by qualified name (source_symbol/target_symbol).",
+    parameters: params(
+      {
+        source_id: int("Source node id."),
+        source_symbol: str("Source code symbol by qualified name (e.g. plan_sync or Request.query)."),
+        target_id: int("Target node id."),
+        target_symbol: str("Target code symbol by qualified name (e.g. plan_sync or Request.query)."),
+        relation: { type: "string", enum: BRIDGE_RELATIONS, description: "Frozen bridge vocabulary." },
+        justification: str("Why the edge holds."),
+        scope: str("Scope id; defaults to the daemon's canonical scope."),
+      },
+      ["relation"],
+    ),
+    write: true,
+    run: (client, args) => client.link(args),
+  },
+  {
+    name: "quipu_search",
+    label: "Quipu Search",
+    description: "Lexical+graph preview search: ids, labels, scores. Fetch detail by id.",
+    parameters: params(
+      {
+        query: str("Search terms (FTS5)."),
+        kinds: {
+          type: "array",
+          items: { type: "string", enum: ["fact", "node", "edge"] },
+          description: "Restrict to these kinds.",
+        },
+        limit: int("Max preview rows."),
+        max_bytes: BUDGET,
+      },
+      ["query"],
+    ),
+    run: (client, args) => client.search(args),
+  },
+  {
+    name: "quipu_graph_query",
+    label: "Quipu Graph Query",
+    description: "Bounded graph traversal from a node; returns neighbour ids and edge kinds.",
+    parameters: params({
+      node_id: int("Start node id."),
+      query: str("Node name lookup instead of an id."),
+      relation: str("Only these relations."),
+      depth: int("Traversal depth (cap 1000 nodes, D13)."),
+      limit: int("Max rows."),
+      max_bytes: BUDGET,
+    }),
+    run: (client, args) => client.graphQuery(graphQueryArgs(args)),
+  },
+  {
+    name: "quipu_trace",
+    label: "Quipu Trace",
+    description: "Full provenance chain and freshness verdict for one fact id.",
+    parameters: params({ fact_id: int("Fact id to trace."), max_bytes: BUDGET }, ["fact_id"]),
+    run: (client, args) => client.trace(args.fact_id, { max_bytes: args.max_bytes }),
+  },
+  {
+    name: "quipu_review",
+    label: "Quipu Review",
+    description: "List, accept or reject typed review candidates (never auto-merges).",
+    parameters: params({
+      action: {
+        type: "string",
+        enum: ["list", "accept", "reject"],
+        default: "list",
+        description: "Queue action.",
+      },
+      candidate_id: int("Candidate id for accept/reject."),
+      note: str("Decision note."),
+      max_bytes: BUDGET,
+    }),
+    write: (args) => (args.action ?? "list") !== "list",
+    run: (client, args) => client.review(args),
+  },
+  {
+    name: "quipu_code_map",
+    label: "Quipu Code Map",
+    description: "Code-graph slice: files/symbols/paths with ids and drift counts.",
+    parameters: params({
+      path: str("Repo-relative path prefix."),
+      query: str("Symbol or file name search."),
+      depth: int("Traversal depth."),
+      limit: int("Max rows."),
+      max_bytes: BUDGET,
+    }),
+    run: (client, args) => client.graphQuery({ ...graphQueryArgs(args), kind: "code" }),
+  },
+  {
+    name: "quipu_sync",
+    label: "Quipu Sync",
+    description: "Sync the code graph and external evidence (filesystem-first, D13).",
+    parameters: params({
+      scope: str("Scope id; defaults to the daemon's canonical scope."),
+      paths: strings("Only these paths."),
+      mode: { type: "string", enum: ["incremental", "full"], default: "incremental", description: "Sync mode." },
+    }),
+    write: true,
+    run: (client, args) => client.sync(args),
+  },
+  {
+    name: "quipu_status",
+    label: "Quipu Status",
+    description: "Daemon health, canonical scope, database path and model version.",
+    parameters: params({ max_bytes: BUDGET }),
+    run: (client, args) => client.status(args),
+  },
+  {
+    name: "quipu_lifecycle",
+    label: "Quipu Lifecycle",
+    description: "Move one fact through expire/revalidate/supersede; audited, never deletes.",
+    parameters: params(
+      {
+        fact_id: int("Fact to transition."),
+        action: {
+          type: "string",
+          enum: ["expire", "revalidate", "supersede"],
+          description: "Lifecycle move (D25).",
+        },
+        superseded_by: int("Replacement fact id (supersede only)."),
+        note: str("Reason for the transition."),
+      },
+      ["fact_id", "action"],
+    ),
+    write: true,
+    // Lifecycle moves ride the typed review surface (D11/D27-PA7) until the
+    // daemon grows a dedicated endpoint; only this line changes then.
+    run: (client, args) => client.review({ ...args, kind: "lifecycle" }),
+  },
+];
+
+/**
+ * Materialize the eleven pi tool definitions over one daemon client.
+ *
+ * @param {{ client: import("./types.d.ts").DaemonClient, onWrite?: () => void }} options
+ * @returns {import("./types.d.ts").ToolDefinition[]}
+ */
+export function buildTools(options) {
+  const { client, onWrite = () => {} } = options;
+
+  return TOOL_SPECS.map((spec) => ({
+    name: spec.name,
+    label: spec.label,
+    description: spec.description,
+    parameters: spec.parameters,
+    async execute(_toolCallId, args = {}) {
+      const response = await spec.run(client, args ?? {});
+      const wrote = typeof spec.write === "function" ? spec.write(args ?? {}) : spec.write === true;
+      if (response.ok && wrote) onWrite();
+      return {
+        content: [
+          {
+            type: "text",
+            text: response.ok ? JSON.stringify(response.data) : failureText(response),
+          },
+        ],
+        details: response,
+      };
+    },
+    renderCall: callRenderer(spec.name),
+    renderResult: resultRenderer(),
+  }));
+}
