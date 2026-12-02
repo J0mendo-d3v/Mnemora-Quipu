@@ -132,6 +132,35 @@ fn open_applies_dsn_discipline() {
     store.close().expect("close");
 }
 
+/// DSN-coverage rule (R3-DSN-COVERAGE): reopening an already-migrated database
+/// takes the fast path (no pending migration, no startup lock) and the reopened
+/// handle is still fully configured — latest schema version, WAL journal mode,
+/// and the busy handler window in place.
+#[test]
+fn fast_path_reopens_migrated_database() {
+    let (_dir, path) = temp_db();
+
+    // First open runs every migration (slow path, under `migrate.lock`).
+    let first = Store::open(&path).expect("first open");
+    assert_eq!(first.schema_version().expect("schema version"), 8);
+    first.close().expect("close");
+
+    // Second open finds the database already current: nothing to migrate, so
+    // the store must configure the connection on the fast path instead.
+    let reopened = Store::open(&path).expect("reopen migrated database");
+    assert_eq!(reopened.schema_version().expect("schema version"), 8);
+    let (journal, busy_timeout) = reopened
+        .with_connection(|conn| {
+            let journal: String = conn.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
+            let busy_timeout: i64 = conn.query_row("PRAGMA busy_timeout", [], |r| r.get(0))?;
+            Ok((journal, busy_timeout))
+        })
+        .expect("read DSN pragmas on the reopened store");
+    assert_eq!(journal.to_ascii_lowercase(), "wal", "reopened database keeps WAL");
+    assert_eq!(busy_timeout, 5000, "reopened connection keeps the busy handler window");
+    reopened.close().expect("close");
+}
+
 /// Migration rule (T1): opening twice on the same database is idempotent and
 /// `schema_version` stays at the latest migration with exactly one applied row
 /// per migration. (T3/T4/T5/T7/T8/T10 added migrations 003-008, so "latest"
@@ -426,7 +455,7 @@ fn stale_migrate_lock_is_broken() {
     let started = Instant::now();
     let store = Store::open(&path).expect("open must break the stale migrate.lock");
     let elapsed = started.elapsed();
-    assert_eq!(store.schema_version().expect("schema version"), 1, "stale lock still migrates");
+    assert!(store.schema_version().expect("schema version") > 0, "stale lock still migrates");
     store.close().expect("close");
     assert!(elapsed < Duration::from_secs(1), "stale lock broke after {elapsed:?}, not the timeout");
     assert!(
@@ -437,7 +466,8 @@ fn stale_migrate_lock_is_broken() {
 
 /// Startup-lock rule (self-healing): a lock owned by a LIVE process is not
 /// broken — the opener waits for its budget and reports `MigrateLockTimeout`.
-/// `MNEMORA_MIGRATE_LOCK_TIMEOUT_MS` keeps that budget short.
+/// The budget is injected explicitly: this test never mutates the process-wide
+/// environment, so parallel tests cannot pick up its shortened wait.
 #[test]
 fn live_lock_times_out() {
     let dir = tempdir().expect("system temp dir");
@@ -446,16 +476,12 @@ fn live_lock_times_out() {
     let owner = format!("{} {}\n", std::process::id(), unix_millis_now());
     fs::write(&lock, owner).expect("seed live lock");
 
-    // SAFETY: edition 2024 marks `set_var` unsafe for its process-wide race.
-    // The window is minimised (set -> open -> remove) below.
-    unsafe { std::env::set_var("MNEMORA_MIGRATE_LOCK_TIMEOUT_MS", "150") };
-    let result = Store::open(&path);
-    unsafe { std::env::remove_var("MNEMORA_MIGRATE_LOCK_TIMEOUT_MS") };
+    let result = Store::open_with_migrate_lock_timeout(&path, Duration::from_millis(150));
 
     match result.expect_err("a live migrate.lock must time out") {
         StoreError::MigrateLockTimeout { path: reported, timeout } => {
             assert_eq!(reported, lock, "the timeout names the migrate.lock path");
-            assert_eq!(timeout, Duration::from_millis(150), "the env override is honoured");
+            assert_eq!(timeout, Duration::from_millis(150), "the injected budget is honoured");
         }
         other => panic!("expected MigrateLockTimeout, got: {other:?}"),
     }

@@ -73,10 +73,20 @@ pub struct Store {
 impl Store {
     /// Open (creating the database and its data directory when missing) and
     /// apply all pending migrations; concurrent opens serialize on
-    /// `migrate.lock` inside the data directory.
+    /// `migrate.lock` inside the data directory. Waits up to the default budget
+    /// (`migrate_lock_timeout`: the `MNEMORA_MIGRATE_LOCK_TIMEOUT_MS` operator
+    /// override, else 30 s) for a concurrent migrator.
     pub fn open<P: AsRef<Path>>(db_path: P) -> Result<Store, StoreError> {
-        let db_path = db_path.as_ref();
+        Store::open_with_migrate_lock_timeout(db_path.as_ref(), migrate_lock_timeout())
+    }
 
+    /// Same open path with an injected `migrate.lock` wait budget, so a caller can
+    /// bound the wait without mutating the process-wide environment (which would
+    /// leak into every concurrently opening store in the same process).
+    pub fn open_with_migrate_lock_timeout(
+        db_path: &Path,
+        lock_timeout: Duration,
+    ) -> Result<Store, StoreError> {
         // Engram RE §2.2 step 2: ensure the data directory exists.
         if let Some(data_dir) = db_path.parent() {
             if !data_dir.as_os_str().is_empty() {
@@ -85,25 +95,26 @@ impl Store {
         }
 
         let mut conn = rusqlite::Connection::open(db_path)?;
-        // DSN before any query: the version probe below is already a statement,
-        // so the busy handler must be in place first or a held write lock
-        // surfaces as an immediate SQLITE_BUSY instead of a wait.
-        configure_dsn(&conn)?;
+        // Busy handler before any query: the version probe below is already a
+        // statement, so a held write lock must wait instead of failing at once.
+        configure_busy_timeout(&conn)?;
 
         // Fast path: nothing to migrate → the configured connection is enough,
-        // no startup lock needed.
+        // no startup lock needed (already WAL, so the journal switch is a no-op).
         if migrations::schema_version(&conn)? >= migrations::latest_version() {
+            configure_dsn(&conn)?;
             return Ok(Store { conn: Mutex::new(conn) });
         }
 
         // Slow path (fresh or out-of-date database): serialize the migrate
         // sequence so a second opener never races the migration transaction
-        // (the DSN is re-applied under the lock further down).
+        // (the DSN is applied under the lock further down).
         // (RED-step done: the stub variant of this block failed 6 behavior
         // tests; the real block below is the GREEN implementation.)
-        let _lock_guard = MigrationLock::acquire(&migrate_lock_path(db_path))?;
-        // Re-configured under the lock: the database-level journal switch is the
-        // one pragma a contender can have raced while we waited here.
+        let _lock_guard =
+            MigrationLock::acquire(&migrate_lock_path(db_path), lock_timeout)?;
+        // Configured only under the lock: the WAL switch is the one pragma a
+        // concurrent opener could race, and the lock winner already applied it.
         configure_dsn(&conn)?;
         // Re-read under the lock: the contender may have migrated while we
         // waited; `run_pending` no-ops when everything is already applied.
@@ -193,11 +204,22 @@ impl Store {
     }
 }
 
-/// Apply the DSN discipline from the paragraph above to one connection.
-fn configure_dsn(conn: &rusqlite::Connection) -> Result<(), StoreError> {
+/// Set only the busy handler window: it must be in place before the first
+/// statement and needs no startup lock, unlike [`configure_dsn`].
+fn configure_busy_timeout(conn: &rusqlite::Connection) -> Result<(), StoreError> {
     conn.busy_timeout(Duration::from_millis(BUSY_TIMEOUT_MS as u64))?;
-    // journal_mode is persistent at database level; the pragma returns the
-    // resulting mode and needs no extra lock on an already-WAL database.
+    Ok(())
+}
+
+/// Apply the rest of the DSN discipline from the paragraph above to one
+/// connection.
+///
+/// Caller contract: on the migrate path this runs only while `migrate.lock` is
+/// held. `PRAGMA journal_mode = WAL` switches the journal at database level and
+/// that switch does NOT invoke the busy handler — two openers issuing it at once
+/// make one fail immediately with SQLITE_BUSY ("database is locked"), while on
+/// an already-WAL database it is a no-op returning the current mode.
+fn configure_dsn(conn: &rusqlite::Connection) -> Result<(), StoreError> {
     conn.pragma_update(None, "journal_mode", "WAL")?;
     conn.pragma_update(None, "synchronous", 1 /* NORMAL */)?;
     conn.pragma_update(None, "foreign_keys", "ON")?;
@@ -256,6 +278,16 @@ pub fn migrate_lock_is_stale(path: &Path) -> bool {
         // Vanished (the holder just released it) or unreadable: not provably abandoned.
         return false;
     };
+    if content.trim().is_empty() {
+        // `create_new` publishes the file a moment before the owner line lands, so
+        // empty content is a LIVE acquisition mid-write; the age cap still breaks
+        // a holder killed between create and write.
+        let age = fs::metadata(path)
+            .and_then(|metadata| metadata.modified())
+            .ok()
+            .and_then(|written| SystemTime::now().duration_since(written).ok());
+        return age.is_some_and(|age| age > MIGRATE_LOCK_STALE);
+    }
     let Some((pid, unix_millis)) = parse_lock_owner(&content) else {
         return true;
     };
@@ -272,8 +304,7 @@ struct MigrationLock {
 }
 
 impl MigrationLock {
-    fn acquire(path: &Path) -> Result<MigrationLock, StoreError> {
-        let timeout = migrate_lock_timeout();
+    fn acquire(path: &Path, timeout: Duration) -> Result<MigrationLock, StoreError> {
         let deadline = Instant::now() + timeout;
         loop {
             match OpenOptions::new().write(true).create_new(true).open(path) {
