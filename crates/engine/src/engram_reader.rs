@@ -326,7 +326,7 @@ pub fn promote_candidate(
             project: String::new(),
             candidates: vec![hit.sync_id.clone()],
         })?;
-        let bound = store.with_connection(|conn| find_binding(conn, ENGRAM_SCOPE_KIND, project))?;
+        let bound = store.read(|conn| find_binding(conn, ENGRAM_SCOPE_KIND, project))?;
         if bound.as_deref() != Some(canonical_scope.as_str()) {
             let candidates = hits
                 .iter()
@@ -353,7 +353,7 @@ pub fn promote_candidate(
 
     // Candidate `captured_at` fallback: the moment of this pull (the
     // `last_run_at` the caller would persist), in the store's timestamp shape.
-    let run_at: String = store.with_connection(|conn| {
+    let run_at: String = store.read(|conn| {
         conn.query_row(
             "SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now')",
             [],
@@ -444,7 +444,7 @@ pub fn sweep_orphans(
     // The TEXT evidence column stores the ref row id as decimal text (T3);
     // facts key the INTEGER scope row, so the scope join goes through
     // mq_scopes (episode refs key the canonical TEXT scope id).
-    let observation_ids: Vec<i64> = store.with_connection(|conn| {
+    let observation_ids: Vec<i64> = store.read(|conn| {
         let mut stmt = conn.prepare(
             "SELECT DISTINCT r.engram_observation_id
              FROM mq_episode_refs r

@@ -4,7 +4,8 @@
 //! defaults (candidate/active at capture).
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Barrier};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rusqlite::params;
@@ -18,6 +19,11 @@ fn temp_db() -> (TempDir, PathBuf) {
     let dir = tempdir().expect("system temp dir");
     let path = dir.path().join("mnemora.db");
     (dir, path)
+}
+
+/// Startup lock path: a single source of naming truth, the store owns it.
+fn lock_path(db: &Path) -> PathBuf {
+    engine::store::migrate_lock_path(db)
 }
 
 struct Seed {
@@ -132,6 +138,118 @@ fn open_applies_dsn_discipline() {
     store.close().expect("close");
 }
 
+/// Read-channel rule (R2-001, R3-WITH-CONN-WRITE): `read` pins the shared
+/// connection read-only, so a write attempted inside its closure fails with
+/// SQLITE_READONLY, stores nothing, and leaves the store's write channel usable.
+#[test]
+fn read_rejects_writes() {
+    let (_dir, path) = temp_db();
+    let store = Store::open(&path).expect("open");
+    let seed = seed_scope_with_nodes(&store);
+
+    let rejected = store
+        .read(|conn| {
+            conn.execute(
+                "INSERT INTO mq_aliases (scope_id, node_id, normalized_alias, kind)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![seed.scope_id, seed.node_a, "forbidden", "curated_label"],
+            )
+        })
+        .expect_err("a write inside read must be rejected");
+    match &rejected {
+        StoreError::Sqlite(rusqlite::Error::SqliteFailure(ffi, msg)) => {
+            assert_eq!(
+                ffi.code,
+                rusqlite::ErrorCode::ReadOnly,
+                "expected a read-only database error, got: {msg:?}"
+            );
+        }
+        other => panic!("expected SQLITE_READONLY from a write inside read, got: {other:?}"),
+    }
+
+    let aliases: i64 = store
+        .read(|conn| conn.query_row("SELECT COUNT(*) FROM mq_aliases", [], |r| r.get(0)))
+        .expect("count aliases");
+    assert_eq!(aliases, 0, "the rejected write stored nothing");
+
+    // The BEGIN IMMEDIATE channel is untouched by the reject.
+    store
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO mq_aliases (scope_id, node_id, normalized_alias, kind)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![seed.scope_id, seed.node_a, "sqlite", "curated_label"],
+            )?;
+            Ok(())
+        })
+        .expect("write after a rejected read must succeed");
+    store.close().expect("close");
+}
+
+/// Read-channel rule (R2-001): a read closure that returns an error still
+/// restores the connection to read-write, so later writes on the shared handle
+/// keep working.
+#[test]
+fn read_restores_after_error() {
+    let (_dir, path) = temp_db();
+    let store = Store::open(&path).expect("open");
+    let seed = seed_scope_with_nodes(&store);
+
+    let failed = store
+        .read(|conn| {
+            conn.query_row("SELECT COUNT(*) FROM mq_missing_table", [], |r| r.get::<_, i64>(0))
+        })
+        .expect_err("the read closure error must surface");
+    match &failed {
+        StoreError::Sqlite(rusqlite::Error::SqliteFailure(_, Some(msg))) => {
+            assert!(msg.contains("no such table"), "unexpected sqlite error: {msg}");
+        }
+        other => panic!("expected a 'no such table' sqlite error, got: {other:?}"),
+    }
+
+    // If `read` left query_only raised, this write would fail with SQLITE_READONLY.
+    store
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO mq_aliases (scope_id, node_id, normalized_alias, kind)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![seed.scope_id, seed.node_a, "sqlite", "curated_label"],
+            )?;
+            Ok(())
+        })
+        .expect("write after a failed read must succeed");
+    let aliases: i64 = store
+        .read(|conn| conn.query_row("SELECT COUNT(*) FROM mq_aliases", [], |r| r.get(0)))
+        .expect("read after a failed read");
+    assert_eq!(aliases, 1);
+    store.close().expect("close");
+}
+
+/// PRESERVE: the raw accessor stays a raw escape hatch — `with_connection` is
+/// the name every existing fixture and daemon handler calls, and it must keep
+/// allowing the writes/migrations those callers already do.
+#[test]
+fn raw_connection_escape_hatch_is_not_read_only() {
+    let (_dir, path) = temp_db();
+    let store = Store::open(&path).expect("open");
+    let seed = seed_scope_with_nodes(&store);
+
+    store
+        .with_connection(|conn| {
+            conn.execute(
+                "INSERT INTO mq_aliases (scope_id, node_id, normalized_alias, kind)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![seed.scope_id, seed.node_b, "duckdb", "curated_label"],
+            )
+        })
+        .expect("the raw escape hatch still writes");
+    let aliases: i64 = store
+        .read(|conn| conn.query_row("SELECT COUNT(*) FROM mq_aliases", [], |r| r.get(0)))
+        .expect("count aliases");
+    assert_eq!(aliases, 1, "the escape-hatch write committed");
+    store.close().expect("close");
+}
+
 /// DSN-coverage rule (R3-DSN-COVERAGE): reopening an already-migrated database
 /// takes the fast path (no pending migration, no startup lock) and the reopened
 /// handle is still fully configured — latest schema version, WAL journal mode,
@@ -192,17 +310,22 @@ fn migrate_twice_is_idempotent_and_schema_version_stable() {
 }
 
 /// Startup-lock rule (T1): two concurrent open+migrate calls serialize on
-/// `migrate.lock` in the data directory, both succeed, and migration 001 runs
-/// to completion exactly once.
+/// the startup lock in the data directory, both succeed, and migration 001
+/// runs to completion exactly once. The barrier makes the overlap real: both
+/// openers reach `Store::open` together, so the test cannot pass on a run
+/// where one thread finished before the other started.
 #[test]
 fn concurrent_open_migrate_is_serialized_by_migrate_lock() {
     let dir = tempdir().expect("system temp dir");
     let path = dir.path().join("mnemora.db");
+    let barrier = Arc::new(Barrier::new(2));
 
     let handles: Vec<_> = (0..2)
         .map(|_| {
             let p = path.clone();
+            let barrier = Arc::clone(&barrier);
             std::thread::spawn(move || {
+                barrier.wait();
                 let store = Store::open(&p).expect("open under migrate.lock");
                 let version = store.schema_version().expect("schema version");
                 store.close().expect("close");
@@ -241,9 +364,108 @@ fn concurrent_open_migrate_is_serialized_by_migrate_lock() {
     store.close().expect("close");
 
     assert!(
-        !dir.path().join("migrate.lock").exists(),
+        !lock_path(&path).exists(),
         "migration lock cleaned up"
     );
+}
+
+/// Local-file-permission rule (R1-local-db-file-permissions): umask defaults
+/// must not leave the private store readable by other local users — the data
+/// directory ends up `0o700` and the database file `0o600`.
+#[cfg(unix)]
+#[test]
+fn data_dir_and_db_file_permissions_are_restricted() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempdir().expect("system temp dir");
+    // Start permissive so the assertion proves the store tightens the paths
+    // instead of inheriting a mode the owner never had to set.
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755)).expect("relax data dir");
+    let path = dir.path().join("mnemora.db");
+    fs::write(&path, b"").expect("pre-create a world-readable db file");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).expect("relax db file");
+
+    let store = Store::open(&path).expect("open");
+    let dir_mode = fs::metadata(dir.path()).expect("data dir metadata").permissions().mode() & 0o777;
+    let db_mode = fs::metadata(&path).expect("db file metadata").permissions().mode() & 0o777;
+    assert_eq!(dir_mode, 0o700, "the data directory is owner-only");
+    assert_eq!(db_mode, 0o600, "the database file is owner-only");
+    assert_eq!(store.schema_version().expect("schema version"), 8, "the store is still migrated");
+    store.close().expect("close");
+}
+
+/// Startup-lock rule (R4-shared-lock-file-cross-db): the startup lock is keyed
+/// by the database file name, so databases sharing one directory never contend
+/// for a single fixed lock file.
+#[test]
+fn migrate_lock_is_keyed_by_database_file() {
+    let dir = tempdir().expect("system temp dir");
+    let a = dir.path().join("a.db");
+    let b = dir.path().join("b.db");
+
+    assert_eq!(
+        lock_path(&a),
+        dir.path().join(".a.db.migrate.lock"),
+        "the lock name is hidden and derived from the database file name"
+    );
+    assert_ne!(
+        lock_path(&a),
+        lock_path(&b),
+        "distinct databases never share one lock file"
+    );
+
+    // A LIVE lock on database A is read from A's own path...
+    let live = engine::store::lock_owner_line(std::process::id(), unix_millis_now());
+    fs::write(lock_path(&a), live).expect("seed live lock for db A");
+    match Store::open_with_migrate_lock_timeout(&a, Duration::from_millis(150))
+        .expect_err("a live lock for db A must block db A")
+    {
+        StoreError::MigrateLockTimeout { path: reported, .. } => {
+            assert_eq!(
+                reported,
+                lock_path(&a),
+                "the timeout names db A's own lock file"
+            );
+        }
+        other => panic!("expected MigrateLockTimeout, got: {other:?}"),
+    }
+
+    // ...and it must never block a different database in that same directory:
+    // B opens even though A's lock is held (the wait budget only bounds lock
+    // contention, so an uncontended open is not time-boxed here).
+    let store_b = Store::open_with_migrate_lock_timeout(&b, Duration::from_millis(500))
+        .expect("db B must open while db A's lock is held");
+    assert_eq!(store_b.schema_version().expect("schema version"), 8);
+    store_b.close().expect("close");
+    assert!(
+        lock_path(&a).exists(),
+        "opening db B must not touch db A's lock file"
+    );
+    assert!(
+        !lock_path(&b).exists(),
+        "db B released its own lock"
+    );
+
+    // Two fresh databases in one directory still open concurrently.
+    fs::remove_file(lock_path(&a)).expect("release db A's seeded lock");
+    let barrier = Arc::new(Barrier::new(2));
+    let handles: Vec<_> = [dir.path().join("c.db"), dir.path().join("d.db")]
+        .into_iter()
+        .map(|db| {
+            let barrier = Arc::clone(&barrier);
+            std::thread::spawn(move || {
+                barrier.wait();
+                let store = Store::open_with_migrate_lock_timeout(&db, Duration::from_secs(2))
+                    .expect("concurrent open of a distinct database");
+                let version = store.schema_version().expect("schema version");
+                store.close().expect("close");
+                version
+            })
+        })
+        .collect();
+    for handle in handles {
+        assert_eq!(handle.join().expect("worker thread"), 8);
+    }
 }
 
 /// FK enforcement rule (T1): an edge row with a bad node reference (or a bad
@@ -450,7 +672,7 @@ fn stale_migrate_lock_is_broken() {
     let path = dir.path().join("mnemora.db");
     // "999999 1": unparseable-as-live by construction — pid 999999 is not the
     // current process and the timestamp is ~1970, far past MIGRATE_LOCK_STALE.
-    fs::write(dir.path().join("migrate.lock"), "999999 1\n").expect("seed stale lock");
+    fs::write(lock_path(&path), "999999 1\n").expect("seed stale lock");
 
     let started = Instant::now();
     let store = Store::open(&path).expect("open must break the stale migrate.lock");
@@ -459,7 +681,7 @@ fn stale_migrate_lock_is_broken() {
     store.close().expect("close");
     assert!(elapsed < Duration::from_secs(1), "stale lock broke after {elapsed:?}, not the timeout");
     assert!(
-        !dir.path().join("migrate.lock").exists(),
+        !lock_path(&path).exists(),
         "broken stale lock released after the migration window"
     );
 }
@@ -472,7 +694,7 @@ fn stale_migrate_lock_is_broken() {
 fn live_lock_times_out() {
     let dir = tempdir().expect("system temp dir");
     let path = dir.path().join("mnemora.db");
-    let lock = dir.path().join("migrate.lock");
+    let lock = lock_path(&path);
     let owner = format!("{} {}\n", std::process::id(), unix_millis_now());
     fs::write(&lock, owner).expect("seed live lock");
 
@@ -499,7 +721,7 @@ fn unix_millis_now() -> u128 {
 #[test]
 fn lock_owner_is_recorded_and_parsed() {
     let dir = tempdir().expect("system temp dir");
-    let lock = dir.path().join("migrate.lock");
+    let lock = lock_path(&dir.path().join("mnemora.db"));
 
     let line = engine::store::lock_owner_line(4242, 1_700_000_000_123);
     assert_eq!(line, "4242 1700000000123\n", "on-disk shape is `<pid> <unix_millis>`");
@@ -533,7 +755,7 @@ fn migrate_lock_file_removed_after_open() {
     let store = Store::open(&path).expect("open");
     store.close().expect("close");
     assert!(
-        !path.parent().unwrap().join("migrate.lock").exists(),
-        "migrate.lock removed after the migration window"
+        !lock_path(&path).exists(),
+        "the startup lock is removed after the migration window"
     );
 }

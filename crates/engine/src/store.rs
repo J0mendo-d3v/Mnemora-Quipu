@@ -10,16 +10,25 @@
 //!   cannot die on SQLITE_BUSY_SNAPSHOT and writers serialize at lock
 //!   acquisition; `Store::write` is the only write channel today — a single
 //!   writer connection for now (one `rusqlite::Connection` per `Store`, guarded
-//!   by a mutex so the handle is shareable across threads).
+//!   by a mutex so the handle is shareable across threads). Reads go through
+//!   `Store::read`, which pins the shared connection to `PRAGMA query_only`
+//!   while the closure runs, so a stray write cannot slip past that channel;
+//!   `Store::with_raw_connection` is the documented escape hatch for fixtures
+//!   and migrations.
 //! - Migrations are versioned SQL files compiled into the binary with
 //!   `include_str!` and applied in their own `BEGIN IMMEDIATE` transaction
 //!   each. Before any migration work the process takes an exclusive startup
-//!   lock file (`migrate.lock` in the data directory, the `.migrate.lock`
-//!   pattern observed in the Engram store) so two concurrent migrators cannot
-//!   fight: the contender waits for the lock, then re-reads the applied
-//!   version under it and no-ops. The file records its owner (`<pid> <ms>`) so
-//!   a lock abandoned by a killed migrator is broken instead of blocking the
-//!   store forever.
+//!   lock file (`.<db-file-name>.migrate.lock` in the data directory, the
+//!   `.migrate.lock` pattern observed in the Engram store, keyed by the
+//!   database file so two databases in one directory never contend) so two
+//!   concurrent migrators cannot fight: the contender waits for the lock, then
+//!   re-reads the applied version under it and no-ops. The file records its
+//!   owner (`<pid> <ms>`) so a lock abandoned by a killed migrator is broken
+//!   instead of blocking the store forever.
+//! - Local privacy: on Unix the data directory is restricted to `0o700` and the
+//!   database file (plus any `-wal`/`-shm` sidecar) to `0o600`, so the private
+//!   scopes are not world-readable under default umask. Other platforms keep
+//!   their own default ACL model and are left alone.
 
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -39,15 +48,19 @@ pub mod scope_bindings;
 const BUSY_TIMEOUT_MS: i64 = 5000;
 /// DSN: WAL/SHM growth cap on checkpointed content. Engram RE §2.2.
 const JOURNAL_SIZE_LIMIT_BYTES: i64 = 64 * 1024 * 1024;
-/// Startup lock file name, kept in the data directory (the DB's parent dir).
-const MIGRATE_LOCK_FILE: &str = "migrate.lock";
+/// Startup lock file suffix: the full name is `.<db-file-name>.migrate.lock`,
+/// so databases sharing one directory own distinct locks.
+const MIGRATE_LOCK_SUFFIX: &str = ".migrate.lock";
+/// Journal sidecars SQLite keeps next to the database file.
+#[cfg(unix)]
+const SIDECAR_SUFFIXES: [&str; 2] = ["-wal", "-shm"];
 /// Overall cap while waiting for a concurrent migrator.
 const MIGRATE_LOCK_TIMEOUT: Duration = Duration::from_secs(30);
 /// Runtime override of that cap in milliseconds (keeps tests fast).
 const MIGRATE_LOCK_TIMEOUT_ENV: &str = "MNEMORA_MIGRATE_LOCK_TIMEOUT_MS";
 /// Poll cadence while waiting for the lock file to appear free.
 const MIGRATE_LOCK_POLL: Duration = Duration::from_millis(50);
-/// Age past which a `migrate.lock` counts as abandoned by a killed migrator:
+/// Age past which a startup lock file counts as abandoned by a killed migrator:
 /// configure+migrate finishes far below it, and the cap also bounds PID reuse
 /// (a recycled pid would otherwise keep the file looking live).
 const MIGRATE_LOCK_STALE: Duration = Duration::from_secs(120);
@@ -72,15 +85,16 @@ pub struct Store {
 
 impl Store {
     /// Open (creating the database and its data directory when missing) and
-    /// apply all pending migrations; concurrent opens serialize on
-    /// `migrate.lock` inside the data directory. Waits up to the default budget
+    /// apply all pending migrations; concurrent opens serialize on the startup
+    /// lock (`.<db-file-name>.migrate.lock`) inside the data directory. Waits up
+    /// to the default budget
     /// (`migrate_lock_timeout`: the `MNEMORA_MIGRATE_LOCK_TIMEOUT_MS` operator
     /// override, else 30 s) for a concurrent migrator.
     pub fn open<P: AsRef<Path>>(db_path: P) -> Result<Store, StoreError> {
         Store::open_with_migrate_lock_timeout(db_path.as_ref(), migrate_lock_timeout())
     }
 
-    /// Same open path with an injected `migrate.lock` wait budget, so a caller can
+    /// Same open path with an injected startup-lock wait budget, so a caller can
     /// bound the wait without mutating the process-wide environment (which would
     /// leak into every concurrently opening store in the same process).
     pub fn open_with_migrate_lock_timeout(
@@ -91,6 +105,7 @@ impl Store {
         if let Some(data_dir) = db_path.parent() {
             if !data_dir.as_os_str().is_empty() {
                 fs::create_dir_all(data_dir)?;
+                restrict_dir_permissions(data_dir)?;
             }
         }
 
@@ -103,6 +118,7 @@ impl Store {
         // no startup lock needed (already WAL, so the journal switch is a no-op).
         if migrations::schema_version(&conn)? >= migrations::latest_version() {
             configure_dsn(&conn)?;
+            restrict_db_permissions(db_path)?;
             return Ok(Store { conn: Mutex::new(conn) });
         }
 
@@ -119,6 +135,7 @@ impl Store {
         // Re-read under the lock: the contender may have migrated while we
         // waited; `run_pending` no-ops when everything is already applied.
         migrations::run_pending(&mut conn)?;
+        restrict_db_permissions(db_path)?;
         Ok(Store { conn: Mutex::new(conn) })
     }
 
@@ -137,13 +154,52 @@ impl Store {
         migrations::schema_version(&conn)
     }
 
-    /// Read access to the underlying connection (one connection, guarded).
-    pub fn with_connection<T>(
+    /// Read access to the underlying connection, pinned read-only for the
+    /// duration of the closure: `PRAGMA query_only` is raised before `f` runs
+    /// and restored afterwards, so a write attempted here fails with
+    /// `SQLITE_READONLY` instead of bypassing the `BEGIN IMMEDIATE` channel.
+    /// The restore runs even when `f` returns an error. (A panicking closure
+    /// poisons the connection mutex, so the store then reports `Poisoned`
+    /// rather than staying silently read-only.)
+    pub fn read<T>(
+        &self,
+        f: impl FnOnce(&rusqlite::Connection) -> rusqlite::Result<T>,
+    ) -> Result<T, StoreError> {
+        let conn = self.connection()?;
+        conn.pragma_update(None, "query_only", "ON")?;
+        let value = f(&conn);
+        // Restored before the closure outcome is propagated: a `?` on the line
+        // above would leave this shared connection read-only for every later
+        // caller. The closure error wins when both fail (it is the real cause).
+        let restored = conn.pragma_update(None, "query_only", "OFF");
+        match value {
+            Ok(value) => {
+                restored?;
+                Ok(value)
+            }
+            Err(err) => Err(StoreError::Sqlite(err)),
+        }
+    }
+
+    /// Escape hatch for test fixtures and migrations: raw access to the
+    /// underlying connection. Writes performed here bypass the `BEGIN
+    /// IMMEDIATE` single-writer channel — prefer [`Store::read`] or
+    /// [`Store::write`].
+    pub fn with_raw_connection<T>(
         &self,
         f: impl FnOnce(&rusqlite::Connection) -> rusqlite::Result<T>,
     ) -> Result<T, StoreError> {
         let conn = self.connection()?;
         f(&conn).map_err(StoreError::Sqlite)
+    }
+
+    /// The pre-`read` name of [`Store::with_raw_connection`], kept so existing
+    /// fixtures and callers compile: same raw access, same caveat.
+    pub fn with_connection<T>(
+        &self,
+        f: impl FnOnce(&rusqlite::Connection) -> rusqlite::Result<T>,
+    ) -> Result<T, StoreError> {
+        self.with_raw_connection(f)
     }
 
     /// Write access: runs `f` inside a `BEGIN IMMEDIATE` transaction (the
@@ -214,8 +270,9 @@ fn configure_busy_timeout(conn: &rusqlite::Connection) -> Result<(), StoreError>
 /// Apply the rest of the DSN discipline from the paragraph above to one
 /// connection.
 ///
-/// Caller contract: on the migrate path this runs only while `migrate.lock` is
-/// held. `PRAGMA journal_mode = WAL` switches the journal at database level and
+/// Caller contract: on the migrate path this runs only while the startup lock
+/// is held. `PRAGMA journal_mode = WAL` switches the journal at database level
+/// and
 /// that switch does NOT invoke the busy handler — two openers issuing it at once
 /// make one fail immediately with SQLITE_BUSY ("database is locked"), while on
 /// an already-WAL database it is a no-op returning the current mode.
@@ -227,15 +284,56 @@ fn configure_dsn(conn: &rusqlite::Connection) -> Result<(), StoreError> {
     Ok(())
 }
 
-/// Data-directory path of the migration startup lock file.
-fn migrate_lock_path(db_path: &Path) -> PathBuf {
-    db_path
-        .parent()
-        .unwrap_or_else(|| Path::new(""))
-        .join(MIGRATE_LOCK_FILE)
+/// Data-directory path of the migration startup lock file: hidden, derived
+/// from the database file name so two databases in one directory never block
+/// each other.
+pub fn migrate_lock_path(db_path: &Path) -> PathBuf {
+    let mut name = std::ffi::OsString::from(".");
+    name.push(db_path.file_name().unwrap_or_default());
+    name.push(MIGRATE_LOCK_SUFFIX);
+    db_path.parent().unwrap_or_else(|| Path::new("")).join(name)
 }
 
-/// Owner line persisted in `migrate.lock`: `"<pid> <unix_millis>\n"`.
+/// Restrict the data directory to owner-only access (`0o700`).
+#[cfg(unix)]
+fn restrict_dir_permissions(data_dir: &Path) -> Result<(), StoreError> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(data_dir, fs::Permissions::from_mode(0o700))?;
+    Ok(())
+}
+
+/// Non-Unix: no-op. Ownership there comes from the platform's ACL/default
+/// inheritable permissions, and the store does not second-guess them.
+#[cfg(not(unix))]
+fn restrict_dir_permissions(_data_dir: &Path) -> Result<(), StoreError> {
+    Ok(())
+}
+
+/// Restrict the database file to owner-only access (`0o600`), plus the
+/// `-wal`/`-shm` sidecars when the journal has already created them (best
+/// effort: a missing sidecar is the normal state, not an error).
+#[cfg(unix)]
+fn restrict_db_permissions(db_path: &Path) -> Result<(), StoreError> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(db_path, fs::Permissions::from_mode(0o600))?;
+    for suffix in SIDECAR_SUFFIXES {
+        let mut sidecar = db_path.as_os_str().to_os_string();
+        sidecar.push(suffix);
+        let sidecar = PathBuf::from(sidecar);
+        if sidecar.exists() {
+            let _ = fs::set_permissions(&sidecar, fs::Permissions::from_mode(0o600));
+        }
+    }
+    Ok(())
+}
+
+/// Non-Unix: no-op, see [`restrict_dir_permissions`].
+#[cfg(not(unix))]
+fn restrict_db_permissions(_db_path: &Path) -> Result<(), StoreError> {
+    Ok(())
+}
+
+/// Owner line persisted in the startup lock: `"<pid> <unix_millis>\n"`.
 pub fn lock_owner_line(pid: u32, unix_millis: u128) -> String {
     format!("{pid} {unix_millis}\n")
 }
@@ -297,8 +395,9 @@ pub fn migrate_lock_is_stale(path: &Path) -> bool {
     !pid_is_alive(pid)
 }
 
-/// Exclusive create of `migrate.lock`, polling while a concurrent migrator
-/// holds it. Held for at most one configure+migrate window; removed on drop.
+/// Exclusive create of the startup lock file, polling while a concurrent
+/// migrator holds it. Held for at most one configure+migrate window; removed on
+/// drop.
 struct MigrationLock {
     path: PathBuf,
 }
