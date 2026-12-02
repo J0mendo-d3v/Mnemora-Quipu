@@ -33,6 +33,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use context7::Context7Client;
 use engine::codegraph;
@@ -121,6 +122,7 @@ pub fn run_sync(
             root.display()
         )));
     }
+    let started = Instant::now();
     let mut notes: Vec<String> = Vec::new();
 
     // 1. Filesystem-first scan (D13: never `git status`).
@@ -222,7 +224,11 @@ pub fn run_sync(
 
     // 6. Engram orphan sweep (D25 evidence_orphan), fail-open: transport
     // trouble skips the run and marks nothing.
-    let orphan_sweep = match engram_reader::sweep_orphans(&state.store, &state.engram, scope) {
+    let engram_started = Instant::now();
+    let sweep = engram_reader::sweep_orphans(&state.store, &state.engram, scope);
+    let engram_call_ms = engram_started.elapsed().as_millis() as f64;
+    let mut engram_failed = false;
+    let orphan_sweep = match sweep {
         Ok(report) => {
             let note = if report.skipped_offline_or_schema > 0 {
                 "engram offline or schema mismatch: sweep skipped (no obsolescence invented)"
@@ -239,6 +245,7 @@ pub fn run_sync(
             })
         }
         Err(error) => {
+            engram_failed = true;
             let note = format!("engram sweep skipped: {error}");
             notes.push(note.clone());
             json!({
@@ -249,6 +256,18 @@ pub fn run_sync(
             })
         }
     };
+
+    // Behavior telemetry, best-effort and after every store access: the answer
+    // below is already assembled, so a failed metric append cannot change it.
+    state.record_metric("sync.duration_ms", started.elapsed().as_millis() as f64);
+    state.record_metric("sync.files", summary.files_persisted as f64);
+    state.record_metric("sync.symbols", summary.symbols as f64);
+    state.record_metric("sync.adoptions", adoptions as f64);
+    state.record_metric("sync.jobs_enqueued", jobs_enqueued as f64);
+    state.record_metric("engram.call_ms", engram_call_ms);
+    if engram_failed {
+        state.record_metric("engram.error", 1.0);
+    }
 
     Ok(json!({
         "root": root.to_string_lossy(),
@@ -295,6 +314,7 @@ pub fn run_next_job(
     scope: &ScopeId,
     body: &Value,
 ) -> Result<Value, ApiError> {
+    let started = Instant::now();
     let base_url = body.get("base_url").and_then(Value::as_str).map(str::to_owned);
     let tokens = body.get("tokens").and_then(Value::as_u64);
     let job = state.store.write(|tx| registry::dequeue_next_job(tx, scope))?;
@@ -316,6 +336,7 @@ pub fn run_next_job(
                 JobCompletion::Failed("job payload has no library"),
             )
         })?;
+        record_job_metrics(state, started, true);
         return Ok(json!({
             "executed": 1,
             "job": job_json(&failed),
@@ -338,7 +359,11 @@ pub fn run_next_job(
         None => Context7Client::new(),
     };
     // Network work happens here, outside every transaction (D27-PA3).
-    match client.get_library_docs(&library, &topic, requested_version.clone(), tokens) {
+    let call_started = Instant::now();
+    let fetched = client.get_library_docs(&library, &topic, requested_version.clone(), tokens);
+    // Measured on both outcomes: a failed call still cost its latency.
+    state.record_metric("context7.call_ms", call_started.elapsed().as_millis() as f64);
+    match fetched {
         Ok(document) => {
             let encoded = serde_json::to_vec(&document)
                 .map_err(|error| ApiError::Internal(format!("cannot encode the document: {error}")))?;
@@ -414,6 +439,7 @@ pub fn run_next_job(
                         registry::complete_job(tx, job.id, JobCompletion::Succeeded)?;
                     Ok((source_id, completed))
                 })?;
+            record_job_metrics(state, started, false);
             Ok(json!({
                 "executed": 1,
                 "job": job_json(&completed),
@@ -434,11 +460,21 @@ pub fn run_next_job(
             let failed = state.store.write(|tx| {
                 registry::complete_job(tx, job.id, JobCompletion::Failed(&message))
             })?;
+            state.record_metric("context7.error", 1.0);
+            record_job_metrics(state, started, true);
             Ok(json!({
                 "executed": 1,
                 "job": job_json(&failed),
                 "error": message,
             }))
         }
+    }
+}
+
+/// One job's runtime plus its failure flag (best-effort telemetry).
+fn record_job_metrics(state: &DaemonState, started: Instant, failed: bool) {
+    state.record_metric("job.run_ms", started.elapsed().as_millis() as f64);
+    if failed {
+        state.record_metric("job.failed", 1.0);
     }
 }

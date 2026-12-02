@@ -17,7 +17,8 @@
 //!   and migrations.
 //! - Re-entrancy (JD-B-003): that one connection mutex is not reentrant, so
 //!   every channel reachable through `&Store` that takes it — `read`, `write`,
-//!   `write_knowledge`, `write_codegraph`, `schema_version` and
+//!   `write_knowledge`, `write_codegraph`, `schema_version`, `record_metric`,
+//!   `metric_summary`, `metric_names` and
 //!   `with_raw_connection` (including its `with_connection` alias) — records on
 //!   the calling thread that an access is in progress and refuses a second
 //!   access started from inside the first with `StoreError::ReentrantAccess`
@@ -36,6 +37,14 @@
 //!   re-reads the applied version under it and no-ops. The file records its
 //!   owner (`<pid> <ms>`) so a lock abandoned by a killed migrator is broken
 //!   instead of blocking the store forever.
+//! - Migration 009 adds persisted metric events. Retention is a WRITE rule, not
+//!   a trigger: [`Store::record_metric`] appends and trims inside one
+//!   `BEGIN IMMEDIATE` transaction, keeping at most
+//!   [`METRIC_RETENTION_PER_SERIES`] (5000) newest rows per
+//!   `(scope_id, name)`, so the diagnostic table cannot grow without bound.
+//!   [`Store::metric_summary`] aggregates in Rust over a bounded fetch (no SQL
+//!   percentile functions) and [`Store::metric_names`] bounds the series
+//!   discovery of `GET /metrics`.
 //! - Local privacy: on Unix a data directory the store itself creates is
 //!   restricted to `0o700` and the database file (plus any `-wal`/`-shm`
 //!   sidecar) to `0o600`, so the private scopes are not world-readable under
@@ -51,7 +60,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use rusqlite::TransactionBehavior;
+use rusqlite::{TransactionBehavior, params};
 
 use crate::knowledge::KnowledgeError;
 
@@ -75,6 +84,12 @@ const MIGRATE_LOCK_TIMEOUT: Duration = Duration::from_secs(30);
 const MIGRATE_LOCK_TIMEOUT_ENV: &str = "MNEMORA_MIGRATE_LOCK_TIMEOUT_MS";
 /// Poll cadence while waiting for the lock file to appear free.
 const MIGRATE_LOCK_POLL: Duration = Duration::from_millis(50);
+/// Metric rows retained per `(scope_id, name)` series (the write-side retention
+/// rule of migration 009). Bounded so the diagnostic table cannot grow without
+/// bound; 5000 samples keep a p95 meaningful for a day of traffic while
+/// staying a small, cheap scan.
+pub const METRIC_RETENTION_PER_SERIES: i64 = 5000;
+
 /// Age past which a startup lock file counts as abandoned by a killed migrator:
 /// configure+migrate finishes far below it, and the cap also bounds PID reuse
 /// (a recycled pid would otherwise keep the file looking live).
@@ -217,6 +232,123 @@ impl Store {
             Err(_) => return Err(StoreError::Poisoned),
         };
         conn.close().map_err(|(_connection, error)| StoreError::Sqlite(error))
+    }
+
+    /// Highest migration version compiled into this binary.
+    ///
+    /// The diagnostic surface (`/doctor`) compares this against
+    /// [`Store::schema_version`] instead of hardcoding a number, so a future
+    /// migration cannot make the check silently lie.
+    pub fn latest_schema_version(&self) -> i64 {
+        migrations::latest_version()
+    }
+
+    /// Append one metric observation and trim the series in the same
+    /// `BEGIN IMMEDIATE` transaction (D18 one-writer discipline, re-entrancy
+    /// guard inherited from [`Store::write`]).
+    ///
+    /// Retention is a write rule, not a schema constraint: the newest
+    /// [`METRIC_RETENTION_PER_SERIES`] rows of `(scope_id, name)` are kept and
+    /// older ones are dropped inside this transaction, so the table cannot
+    /// grow without bound and a reader never sees an over-cap series.
+    ///
+    /// Callers treat a failure as best-effort telemetry loss (the daemon
+    /// ignores it so a metrics problem never fails a request).
+    pub fn record_metric(
+        &self,
+        scope_id: &str,
+        name: &str,
+        value: f64,
+    ) -> Result<(), StoreError> {
+        self.write(|tx| {
+            tx.execute(
+                "INSERT INTO mq_metric_events (scope_id, name, value, recorded_at)
+                 VALUES (?1, ?2, ?3, strftime('%Y-%m-%dT%H:%M:%fZ','now'))",
+                params![scope_id, name, value],
+            )?;
+            // Trim only when the append crossed the cap: the common path stays
+            // one INSERT, and the over-cap transaction leaves the series at
+            // exactly the documented bound (a reader never sees over-cap rows).
+            let retained: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM mq_metric_events WHERE scope_id = ?1 AND name = ?2",
+                params![scope_id, name],
+                |row| row.get(0),
+            )?;
+            if retained > METRIC_RETENTION_PER_SERIES {
+                // Keep the newest N of this series; `id` breaks ties inside one
+                // millisecond so the survivor set is deterministic.
+                tx.execute(
+                    "DELETE FROM mq_metric_events
+                     WHERE scope_id = ?1 AND name = ?2
+                       AND id NOT IN (
+                           SELECT id FROM mq_metric_events
+                           WHERE scope_id = ?1 AND name = ?2
+                           ORDER BY recorded_at DESC, id DESC
+                           LIMIT ?3
+                       )",
+                    params![scope_id, name, METRIC_RETENTION_PER_SERIES],
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Aggregates of one metric series inside a `since` window.
+    ///
+    /// Rows are fetched (bounded by [`METRIC_RETENTION_PER_SERIES`]) and the
+    /// statistics are computed in Rust: no SQL percentile extension, and the
+    /// same rule regardless of the SQLite build. An empty window is a summary
+    /// with `count = 0` and zeroed statistics.
+    pub fn metric_summary(
+        &self,
+        scope_id: &str,
+        name: &str,
+        since_rfc3339: &str,
+    ) -> Result<MetricSummary, StoreError> {
+        // Bounded fetch: the retention cap is also the read bound, so a runaway
+        // series can never turn this into an unbounded scan/allocation. Newest
+        // first mirrors the retention rule; `from_values` sorts for the stats.
+        let values: Vec<f64> = self.read(|conn| {
+            let mut statement = conn.prepare(
+                "SELECT value FROM mq_metric_events
+                 WHERE scope_id = ?1 AND name = ?2 AND recorded_at >= ?3
+                 ORDER BY recorded_at DESC, id DESC
+                 LIMIT ?4",
+            )?;
+            let rows = statement.query_map(
+                params![scope_id, name, since_rfc3339, METRIC_RETENTION_PER_SERIES],
+                |row| row.get::<_, f64>(0),
+            )?;
+            rows.collect()
+        })?;
+        Ok(MetricSummary::from_values(values))
+    }
+
+    /// Series names of one scope observed at or after `since`, most active
+    /// first (event count desc, then name), capped at `limit`.
+    ///
+    /// This is the bounded discovery step of `GET /metrics`: the endpoint never
+    /// scans an unbounded name space, it asks for at most the operation cap.
+    pub fn metric_names(
+        &self,
+        scope_id: &str,
+        since_rfc3339: &str,
+        limit: usize,
+    ) -> Result<Vec<String>, StoreError> {
+        self.read(|conn| {
+            let mut statement = conn.prepare(
+                "SELECT name FROM mq_metric_events
+                 WHERE scope_id = ?1 AND recorded_at >= ?2
+                 GROUP BY name
+                 ORDER BY COUNT(*) DESC, name
+                 LIMIT ?3",
+            )?;
+            let rows = statement.query_map(
+                params![scope_id, since_rfc3339, limit as i64],
+                |row| row.get::<_, String>(0),
+            )?;
+            rows.collect()
+        })
     }
 
     /// Latest migration version applied to this database (0 when none).
@@ -426,6 +558,76 @@ fn restrict_db_permissions(db_path: &Path) -> Result<(), StoreError> {
 #[cfg(not(unix))]
 fn restrict_db_permissions(_db_path: &Path) -> Result<(), StoreError> {
     Ok(())
+}
+
+/// Aggregate of one metric series over a `since` window.
+///
+/// Numeric fields are `f64` because the stored column is `REAL` (durations,
+/// counts and 0/1 error flags all share one table). Percentiles are
+/// nearest-rank on the ascending sorted values: index
+/// `ceil(p * n) - 1`, which for `n = 1` is the single value.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MetricSummary {
+    /// Observations inside the window.
+    pub count: i64,
+    /// Arithmetic sum of the observations.
+    pub sum: f64,
+    /// `sum / count` (0.0 when the window is empty).
+    pub avg: f64,
+    /// Smallest observation (0.0 when the window is empty).
+    pub min: f64,
+    /// Largest observation (0.0 when the window is empty).
+    pub max: f64,
+    /// Median (nearest-rank).
+    pub p50: f64,
+    /// 95th percentile (nearest-rank).
+    pub p95: f64,
+}
+
+impl MetricSummary {
+    /// The empty window: `count = 0`, every statistic `0.0`.
+    pub fn empty() -> MetricSummary {
+        MetricSummary {
+            count: 0,
+            sum: 0.0,
+            avg: 0.0,
+            min: 0.0,
+            max: 0.0,
+            p50: 0.0,
+            p95: 0.0,
+        }
+    }
+
+    /// Aggregate already-fetched observations. Order does not matter: the
+    /// values are sorted here, so the caller keeps the storage order.
+    fn from_values(mut values: Vec<f64>) -> MetricSummary {
+        if values.is_empty() {
+            return MetricSummary::empty();
+        }
+        // NaN/ordering edge cases are not meaningful for our own telemetry;
+        // they sort as equal rather than panicking on a comparison.
+        values.sort_by(|left, right| {
+            left.partial_cmp(right).unwrap_or(std::cmp::Ordering::Equal)
+        });
+        let count = values.len() as i64;
+        let sum: f64 = values.iter().sum();
+        MetricSummary {
+            count,
+            sum,
+            avg: sum / count as f64,
+            min: values[0],
+            max: values[values.len() - 1],
+            p50: nearest_rank(&values, 0.50),
+            p95: nearest_rank(&values, 0.95),
+        }
+    }
+}
+
+/// Nearest-rank percentile on an ascending slice (index `ceil(p * n) - 1`).
+fn nearest_rank(sorted: &[f64], percentile: f64) -> f64 {
+    debug_assert!(!sorted.is_empty(), "percentiles need at least one value");
+    let rank = (percentile * sorted.len() as f64).ceil().max(1.0) as usize;
+    sorted[rank.saturating_sub(1).min(sorted.len() - 1)]
 }
 
 /// Owner line persisted in the startup lock: `"<pid> <unix_millis>\n"`.

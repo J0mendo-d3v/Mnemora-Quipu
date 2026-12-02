@@ -11,15 +11,15 @@ use common::{Daemon, expect_ok};
 use serde_json::Value;
 
 /// (1) `/health` answers 200 with the contract shape and the applied schema
-/// version (migration 008 = 8).
+/// version (migration 009 = 9).
 #[test]
-fn health_reports_ok_and_schema_version_8() {
+fn health_reports_ok_and_schema_version_9() {
     let temp = tempfile::tempdir().expect("temp dir");
     let daemon = Daemon::spawn(temp.path());
 
     let health = expect_ok(daemon.get("/health"));
     assert_eq!(health["ok"], Value::Bool(true));
-    assert_eq!(health["schema_version"], Value::from(8));
+    assert_eq!(health["schema_version"], Value::from(9));
     assert!(
         health["version"].as_str().is_some_and(|version| !version.is_empty()),
         "version literal: {health}"
@@ -187,4 +187,147 @@ fn pre_existing_runtime_dir_keeps_its_mode() {
     let pid = runtime.join("mnemora.pid");
     let pid_mode = fs::metadata(&pid).expect("pidfile metadata").permissions().mode() & 0o777;
     assert_eq!(pid_mode, 0o600, "the pidfile written inside it is still owner-only");
+}
+
+/// (17) `mnemora doctor` builds the same payload as `GET /doctor` locally:
+/// exit 0 on a healthy store, one readable line per check, `--json` raw.
+#[test]
+fn doctor_cli_reports_ok_and_exits_zero() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let data_dir = temp.path().join("data");
+
+    let output = std::process::Command::new(common::BIN)
+        .arg("doctor")
+        .arg("--data-dir")
+        .arg(&data_dir)
+        .output()
+        .expect("run mnemora doctor");
+    assert!(
+        output.status.success(),
+        "healthy doctor exits 0: status={} stdout={} stderr={}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.starts_with("doctor: ok"), "summary header: {stdout}");
+    for check in [
+        "db_integrity",
+        "migrations",
+        "stale_lock",
+        "orphan_refs",
+        "stuck_jobs",
+        "engram",
+        "context7",
+        "disk",
+    ] {
+        assert!(stdout.contains(check), "check {check} listed: {stdout}");
+    }
+
+    let json = std::process::Command::new(common::BIN)
+        .arg("doctor")
+        .arg("--data-dir")
+        .arg(&data_dir)
+        .arg("--json")
+        .output()
+        .expect("run mnemora doctor --json");
+    assert!(json.status.success(), "healthy --json exits 0: {json:?}");
+    let payload: Value =
+        serde_json::from_slice(&json.stdout).expect("`--json` prints the raw payload");
+    assert_eq!(payload["ok"], Value::Bool(true), "{payload}");
+    assert_eq!(
+        payload["checks"].as_array().map(Vec::len),
+        Some(8),
+        "{payload}"
+    );
+}
+
+/// (18) A `fail` check (a schema newer than this binary) makes `mnemora doctor`
+/// exit non-zero, with the same verdict in the readable and the `--json` path.
+#[test]
+fn doctor_cli_exits_nonzero_when_a_check_fails() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let data_dir = temp.path().join("data");
+    let db_path = data_dir.join("mnemora.db");
+
+    // A migrated store, then a version this binary does not know: the exact
+    // "binary downgraded below its database" failure the migrations check is
+    // for (`Store::open` takes the fast path and leaves the row alone).
+    let store = engine::store::Store::open(&db_path).expect("open the fixture store");
+    store
+        .with_connection(|conn| {
+            conn.execute(
+                "INSERT INTO mq_schema_migrations (version, name) VALUES (999, '999_future')",
+                [],
+            )
+        })
+        .expect("record a newer schema version");
+    store.close().expect("close the fixture store");
+
+    let output = std::process::Command::new(common::BIN)
+        .arg("doctor")
+        .arg("--data-dir")
+        .arg(&data_dir)
+        .output()
+        .expect("run mnemora doctor");
+    assert!(
+        !output.status.success(),
+        "a failing check must exit non-zero: {output:?}"
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("FAILED"), "summary verdict: {stdout}");
+    assert!(
+        stdout.contains("fail  migrations"),
+        "the failing check is named: {stdout}"
+    );
+    assert!(
+        stdout.contains("db_integrity"),
+        "every other check still runs: {stdout}"
+    );
+
+    let json = std::process::Command::new(common::BIN)
+        .arg("doctor")
+        .arg("--data-dir")
+        .arg(&data_dir)
+        .arg("--json")
+        .output()
+        .expect("run mnemora doctor --json");
+    assert!(!json.status.success(), "the JSON path exits non-zero too: {json:?}");
+    let payload: Value = serde_json::from_slice(&json.stdout).expect("payload JSON");
+    assert_eq!(payload["ok"], Value::Bool(false), "{payload}");
+    let migrations = payload["checks"]
+        .as_array()
+        .expect("checks")
+        .iter()
+        .find(|check| check["name"] == "migrations")
+        .expect("migrations check")
+        .clone();
+    assert_eq!(migrations["status"], "fail", "{migrations}");
+}
+
+/// (19) The level knob is real: an unknown `MNEMORA_LOG_LEVEL` fails before any
+/// state file is created instead of being silently ignored.
+#[test]
+fn invalid_log_level_environment_fails_fast() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let data_dir = temp.path().join("data");
+    let output = std::process::Command::new(common::BIN)
+        .envs([("MNEMORA_LOG_LEVEL", "chatty")])
+        .arg("run")
+        .arg("--port")
+        .arg("0")
+        .arg("--data-dir")
+        .arg(&data_dir)
+        .output()
+        .expect("run mnemora with a bad log level");
+    assert!(!output.status.success(), "a bad level is fatal: {output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("MNEMORA_LOG_LEVEL") && stderr.contains("error|warn|info|debug"),
+        "diagnostic names the knob and the vocabulary: {stderr}"
+    );
+    assert!(
+        !temp.path().join("mnemora.pid").exists(),
+        "nothing was started or locked"
+    );
 }

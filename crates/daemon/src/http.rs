@@ -118,7 +118,9 @@ pub fn serve(
                 thread::spawn(move || {
                     let _guard = guard;
                     if let Err(error) = handle_connection(stream, &state) {
-                        state.logger.log(&format!("connection error: {error}"));
+                        state
+                            .logger
+                            .log_at(crate::Level::Warn, "", &format!("connection error: {error}"));
                     }
                 });
             }
@@ -128,7 +130,7 @@ pub fn serve(
             Err(error) => {
                 state
                     .logger
-                    .log(&format!("accept error (retrying): {error}"));
+                    .log_at(crate::Level::Warn, "", &format!("accept error (retrying): {error}"));
                 thread::sleep(ACCEPT_POLL);
             }
         }

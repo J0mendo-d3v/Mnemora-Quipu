@@ -8,7 +8,7 @@ mod common;
 use std::collections::BTreeSet;
 use std::thread;
 
-use common::{Daemon, expect_ok, request, urlencode};
+use common::{Daemon, MiniRepo, expect_ok, request, urlencode};
 use serde_json::{Value, json};
 
 fn capture_fact(daemon: &Daemon, payload: Value) -> Value {
@@ -390,4 +390,177 @@ fn unicode_search_and_utf8_safe_preview_truncation() {
     assert!(preview.starts_with("café ✅"), "no byte slicing: {preview:?}");
     assert!(preview.is_char_boundary(preview.len()), "valid UTF-8 boundary");
     assert_eq!(row["truncated"], true, "{row}");
+}
+
+/// (15) `/metrics` answers aggregates — never raw rows — for the series a
+/// `/sync` produced, honours `since`, caps the operation list and records the
+/// per-request structured log line.
+#[test]
+fn metrics_reports_aggregates_after_a_sync_and_respects_since() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let repo = MiniRepo::new(temp.path());
+    let daemon = Daemon::spawn(temp.path());
+
+    let sync = expect_ok(daemon.post(
+        "/sync",
+        json!({"root": repo.root.to_string_lossy()}),
+    ));
+    assert_eq!(sync["files_persisted"], 2, "{sync}");
+
+    let report = expect_ok(daemon.get("/metrics"));
+    let scope = report["scope"].as_str().expect("scope string");
+    assert!(scope.contains('@'), "canonical <project>@<digest>: {scope}");
+    let since = report["since"].as_str().expect("since echoed");
+    assert!(since.ends_with('Z'), "RFC3339 UTC window start: {since}");
+    let operations = report["operations"].as_array().expect("operations");
+    assert!(
+        operations.len() <= 40,
+        "the operation list is bounded: {}",
+        operations.len()
+    );
+    let find = |name: &str| operations.iter().find(|operation| operation["name"] == name).cloned();
+
+    // Aggregates only: the documented keys, never a raw value list.
+    let duration = find("sync.duration_ms").expect("sync.duration_ms was recorded");
+    let keys: BTreeSet<&str> = duration
+        .as_object()
+        .expect("operation object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        keys,
+        ["name", "count", "avg", "p50", "p95", "max"].into_iter().collect(),
+        "operation shape: {duration}"
+    );
+    assert!(
+        duration["count"].as_i64().is_some_and(|count| count >= 1),
+        "{duration}"
+    );
+    assert!(
+        duration["avg"].as_f64().is_some_and(|avg| avg >= 0.0),
+        "{duration}"
+    );
+    assert!(duration["p50"].as_f64().is_some_and(|p50| p50 >= 0.0), "{duration}");
+    assert!(duration["p95"].as_f64().is_some_and(|p95| p95 >= 0.0), "{duration}");
+    let files = find("sync.files").expect("sync.files was recorded");
+    assert_eq!(files["max"].as_f64(), Some(2.0), "{files}");
+
+    // Per-endpoint request timing (path normalised, no ids).
+    assert!(
+        find("request./sync.duration_ms").is_some(),
+        "request duration per endpoint: {report}"
+    );
+
+    // `since` is honoured: a window that starts after every event is empty...
+    let future = expect_ok(daemon.get(&format!(
+        "/metrics?since={}",
+        urlencode("2999-01-01T00:00:00Z")
+    )));
+    assert_eq!(
+        future["operations"].as_array().map(Vec::len),
+        Some(0),
+        "fresh events fall outside a future window: {future}"
+    );
+    // ...and an unparseable `since` is a client error, not a silently empty list.
+    let (status, error) = daemon.get("/metrics?since=yesterday");
+    assert_eq!(status, 400, "{error}");
+    assert!(
+        error["error"].as_str().is_some_and(|text| text.contains("since")),
+        "{error}"
+    );
+
+    // One structured log line per request, with method, normalised path,
+    // status and duration_ms.
+    let log = std::fs::read_to_string(temp.path().join("mnemora.log")).expect("read the daemon log");
+    assert!(
+        log.contains("POST /sync status=200 duration_ms="),
+        "request log line: {log}"
+    );
+    assert!(
+        log.contains("GET /metrics status=200 duration_ms="),
+        "request log line: {log}"
+    );
+}
+
+/// (16) `/doctor` answers the documented payload on a healthy database; a
+/// deliberately stale migrate.lock downgrades `stale_lock` to `warn` without
+/// failing the whole payload.
+#[test]
+fn doctor_reports_every_check_and_warns_on_a_stale_lock() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let daemon = Daemon::spawn(temp.path());
+
+    let report = expect_ok(daemon.get("/doctor"));
+    assert_eq!(report["ok"], true, "{report}");
+    assert!(
+        report["scope"].as_str().is_some_and(|scope| scope.contains('@')),
+        "{report}"
+    );
+    let checks = report["checks"].as_array().expect("checks");
+    let names: Vec<&str> = checks
+        .iter()
+        .filter_map(|check| check["name"].as_str())
+        .collect();
+    assert_eq!(
+        names,
+        vec![
+            "db_integrity",
+            "migrations",
+            "stale_lock",
+            "orphan_refs",
+            "stuck_jobs",
+            "engram",
+            "context7",
+            "disk",
+        ],
+        "every documented check is present: {report}"
+    );
+    for check in checks {
+        assert!(
+            matches!(check["status"].as_str(), Some("ok" | "warn" | "fail")),
+            "{check}"
+        );
+        assert!(
+            check["detail"].as_str().is_some_and(|detail| !detail.is_empty()),
+            "every check explains itself: {check}"
+        );
+    }
+    let by_name = |name: &str| {
+        checks
+            .iter()
+            .find(|check| check["name"] == name)
+            .unwrap_or_else(|| panic!("check {name} present"))
+            .clone()
+    };
+    assert_eq!(by_name("db_integrity")["status"], "ok", "{report}");
+    assert_eq!(
+        by_name("migrations")["status"],
+        "ok",
+        "the daemon opened the latest schema: {report}"
+    );
+    // Optional dependencies warn at most, whatever this machine runs.
+    assert_ne!(by_name("engram")["status"], "fail", "{report}");
+    assert_ne!(by_name("context7")["status"], "fail", "{report}");
+
+    // A lock file whose recorded owner is long dead: the next open would break
+    // it, so the check reports the risk instead of failing the payload.
+    let lock = engine::store::migrate_lock_path(&temp.path().join("data").join("mnemora.db"));
+    std::fs::write(&lock, "1 0\n").expect("seed a stale migrate.lock");
+    let after = expect_ok(daemon.get("/doctor"));
+    assert_eq!(after["ok"], true, "a stale lock is only a warning: {after}");
+    let lock_check = after["checks"]
+        .as_array()
+        .expect("checks")
+        .iter()
+        .find(|check| check["name"] == "stale_lock")
+        .expect("stale_lock check")
+        .clone();
+    assert_eq!(lock_check["status"], "warn", "{lock_check}");
+    assert!(
+        lock_check["detail"]
+            .as_str()
+            .is_some_and(|detail| detail.contains("migrate.lock")),
+        "{lock_check}"
+    );
 }

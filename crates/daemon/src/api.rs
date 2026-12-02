@@ -27,14 +27,30 @@
 //!   startup). A request may pass that same scope or omit it; any other scope
 //!   is a `400` (multi-scope serving is outside v1 — fail closed, D10/D15).
 //!
+//! Observability surfaces (T12 hardening):
+//!
+//! - `GET /metrics?since=<rfc3339>` reports persisted behaviour aggregates
+//!   (D28: aggregates only, never raw rows), defaulting to the last 24 h and
+//!   capped at 40 operations;
+//! - `GET /doctor` runs the self-diagnosis checks and is the exact payload
+//!   `mnemora doctor` prints;
+//! - instrumentation: every routed request appends
+//!   `request.<endpoint>.duration_ms` (endpoint normalised, ids removed) and an
+//!   error response appends `error.<endpoint> = 1`; `/sync`, `/search` and
+//!   `/jobs/run` add their own series. Every append is best-effort — a metrics
+//!   failure never changes the answer the caller already earned.
+//!
 //! Concurrency: all handlers share one [`engine::Store`], whose single
 //! `BEGIN IMMEDIATE` writer connection serializes every write (D18
 //! single-writer). `/search` in particular runs inside `Store::write` because
 //! the ACT-R access bookkeeping is a write.
 
-use std::path::PathBuf;
+use std::io::{Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use engine::engram_reader::ReaderConfig;
 use engine::knowledge::{
@@ -49,6 +65,7 @@ use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
 
 use crate::Logger;
+use crate::Level;
 use crate::http::{Request, Response};
 use crate::pipeline;
 
@@ -67,6 +84,18 @@ pub struct DaemonState {
     pub root: PathBuf,
     pub engram: ReaderConfig,
     pub logger: Logger,
+}
+
+impl DaemonState {
+    /// Append one metric observation for the served scope, best-effort.
+    ///
+    /// Telemetry never becomes a failure mode: an unwritable metric (a busy
+    /// writer, a store error, a re-entrant call site) is dropped silently,
+    /// exactly like a log line that cannot be written.
+    pub(crate) fn record_metric(&self, name: &str, value: f64) {
+        let scope = self.scope.to_string();
+        let _ = self.store.record_metric(&scope, name, value);
+    }
 }
 
 /// One endpoint failure, rendered as the `{"error": "..."}` envelope.
@@ -135,6 +164,8 @@ fn knowledge_error(error: engine::knowledge::KnowledgeError) -> ApiError {
 }
 
 pub fn route(request: &Request, state: &DaemonState) -> Response {
+    let started = Instant::now();
+    let endpoint = endpoint_key(&request.path);
     let result = match request.path.as_str() {
         "/health" => method(request, "GET").and_then(|()| health(state)),
         "/summary" => method(request, "GET").and_then(|()| summary(state)),
@@ -146,14 +177,82 @@ pub fn route(request: &Request, state: &DaemonState) -> Response {
         "/review" => method(request, "POST").and_then(|()| review(request, state)),
         "/status" => method(request, "GET").and_then(|()| status(state)),
         "/jobs/run" => method(request, "POST").and_then(|()| jobs_run(request, state)),
+        "/metrics" => method(request, "GET").and_then(|()| metrics(request, state)),
+        "/doctor" => method(request, "GET").and_then(|()| doctor(state)),
         path if path.starts_with("/trace/") => method(request, "GET")
             .and_then(|()| trace_fact(state, path.trim_start_matches("/trace/"))),
         other => Err(ApiError::NotFound(format!("unknown endpoint {other}"))),
     };
+
+    // Observability, both best-effort: a metrics append or a log write never
+    // changes the answer the caller already earned. `/metrics` therefore
+    // reports its own duration only for LATER requests (it is recorded after
+    // the payload is built).
+    let duration_ms = started.elapsed().as_millis();
+    state.record_metric(&format!("request.{endpoint}.duration_ms"), duration_ms as f64);
+    let request_id = next_request_id();
     match result {
-        Ok(value) => Response::ok(value),
-        Err(error) => error.into_response(),
+        Ok(value) => {
+            state.logger.log_at(
+                Level::Info,
+                &request_id,
+                &format!(
+                    "{} {endpoint} status=200 duration_ms={duration_ms}",
+                    request.method
+                ),
+            );
+            Response::ok(value)
+        }
+        Err(error) => {
+            let status = error.status();
+            state.record_metric(&format!("error.{endpoint}"), 1.0);
+            let level = if status >= 500 { Level::Error } else { Level::Warn };
+            let message = format!(
+                "{} {endpoint} status={status} duration_ms={duration_ms} error={}",
+                request.method,
+                error.message()
+            );
+            state.logger.log_at(level, &request_id, &message);
+            error.into_response()
+        }
     }
+}
+
+/// Endpoints that own a metric/log identity. `/trace/{id}` collapses to
+/// `/trace`, and any path outside this map to `unknown`, so caller-supplied
+/// paths cannot inflate the metric series (no ids, bounded cardinality).
+const ENDPOINT_KEYS: &[&str] = &[
+    "/health",
+    "/summary",
+    "/capture",
+    "/link",
+    "/search",
+    "/graph/query",
+    "/sync",
+    "/review",
+    "/status",
+    "/jobs/run",
+    "/metrics",
+    "/doctor",
+];
+
+fn endpoint_key(path: &str) -> &'static str {
+    if path.starts_with("/trace/") {
+        return "/trace";
+    }
+    ENDPOINT_KEYS
+        .iter()
+        .copied()
+        .find(|key| *key == path)
+        .unwrap_or("unknown")
+}
+
+/// Process-wide request counter: the `request_id` column of the structured
+/// log line, so the lines of one request can be told apart.
+static REQUEST_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn next_request_id() -> String {
+    format!("r{}", REQUEST_SEQ.fetch_add(1, Ordering::Relaxed))
 }
 
 fn method(request: &Request, expected: &str) -> Result<(), ApiError> {
@@ -395,6 +494,400 @@ fn status(state: &DaemonState) -> Result<Value, ApiError> {
         "migrations_applied": schema_version,
         "jobs": {"queued": queued, "running": running, "failed": failed},
         "engram": {"last_run_at": last_run_at},
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// GET /metrics — persisted aggregates (D28: aggregates only, never raw rows)
+// ---------------------------------------------------------------------------
+
+/// Operations returned at most by one `/metrics` answer (D28 reading budget:
+/// the busiest series win, then the series name breaks ties).
+const METRICS_MAX_OPERATIONS: usize = 40;
+/// Default `/metrics` window when `since` is omitted (documented: the last 24 h).
+const METRICS_DEFAULT_WINDOW: &str = "-24 hours";
+
+fn metrics(request: &Request, state: &DaemonState) -> Result<Value, ApiError> {
+    let scope = scope_for(request, None, state)?;
+    let canonical = scope.to_string();
+    let since = metrics_since(request, state)?;
+    let names = state
+        .store
+        .metric_names(&canonical, &since, METRICS_MAX_OPERATIONS)?;
+    let mut operations = Vec::new();
+    for name in names {
+        let summary = state.store.metric_summary(&canonical, &name, &since)?;
+        // A series enumerated by `metric_names` always has rows, but keeping the
+        // guard makes the payload honest if a row disappears mid-read.
+        if summary.count == 0 {
+            continue;
+        }
+        operations.push(json!({
+            "name": name,
+            "count": summary.count,
+            "avg": summary.avg,
+            "p50": summary.p50,
+            "p95": summary.p95,
+            "max": summary.max,
+        }));
+    }
+    Ok(json!({
+        "scope": canonical,
+        "since": since,
+        "operations": operations,
+    }))
+}
+
+/// `since` normalised to the store's RFC3339 UTC millisecond shape.
+///
+/// Normalising through SQLite (rather than trusting the string) keeps
+/// `recorded_at >= since` a valid range comparison for every accepted input
+/// form, and turns an unparseable value into a `400` instead of a quietly
+/// empty answer.
+fn metrics_since(request: &Request, state: &DaemonState) -> Result<String, ApiError> {
+    match request.query("since") {
+        Some(raw) => {
+            let normalised = state.store.read(|conn| {
+                conn.query_row(
+                    "SELECT strftime('%Y-%m-%dT%H:%M:%fZ', ?1)",
+                    params![raw],
+                    |row| row.get::<_, Option<String>>(0),
+                )
+            })?;
+            normalised.ok_or_else(|| {
+                ApiError::BadRequest(format!(
+                    "since must be an RFC3339 timestamp (e.g. 2026-12-01T00:00:00Z), got {raw:?}"
+                ))
+            })
+        }
+        None => Ok(state.store.read(|conn| {
+            conn.query_row(
+                "SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now', ?1)",
+                params![METRICS_DEFAULT_WINDOW],
+                |row| row.get(0),
+            )
+        })?),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// GET /doctor — self-diagnosis (same payload as `mnemora doctor`)
+// ---------------------------------------------------------------------------
+
+/// Free space below which `/doctor` warns on the data-dir volume (100 MiB).
+const DISK_WARN_BYTES: u64 = 100 * 1024 * 1024;
+/// A `running` sync job older than this is reported as stuck.
+const STUCK_JOB_WINDOW: &str = "-10 minutes";
+/// Optional-dependency probe budget: a diagnostic never waits on a peer.
+const OPTIONAL_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
+/// Environment override of the context7 base the doctor probe targets.
+const CONTEXT7_URL_ENV: &str = "MNEMORA_CONTEXT7_URL";
+
+/// Everything the diagnostic payload reads, so the HTTP endpoint and the CLI
+/// build the SAME payload from one implementation.
+pub struct DoctorContext<'a> {
+    pub store: &'a Store,
+    pub db_path: &'a Path,
+    pub scope: &'a ScopeId,
+    pub engram_base_url: &'a str,
+    pub context7_base_url: &'a str,
+}
+
+/// One check of the `/doctor` payload.
+#[derive(Debug)]
+struct Check {
+    name: &'static str,
+    status: &'static str,
+    detail: String,
+}
+
+impl Check {
+    fn ok(name: &'static str, detail: impl Into<String>) -> Check {
+        Check { name, status: "ok", detail: detail.into() }
+    }
+
+    fn warn(name: &'static str, detail: impl Into<String>) -> Check {
+        Check { name, status: "warn", detail: detail.into() }
+    }
+
+    fn fail(name: &'static str, detail: impl Into<String>) -> Check {
+        Check { name, status: "fail", detail: detail.into() }
+    }
+}
+
+/// Base URL the `/doctor` context7 probe targets: the documented production
+/// base unless an operator points `MNEMORA_CONTEXT7_URL` at a local mirror.
+///
+/// context7 has no daemon-wide base in v1 (`/jobs/run` takes `base_url` per
+/// request), so this is the only configured value to probe.
+pub fn context7_probe_url() -> String {
+    std::env::var(CONTEXT7_URL_ENV)
+        .map(|value| value.trim().to_owned())
+        .ok()
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| context7::DOCUMENTED_PRODUCTION_URL.to_owned())
+}
+
+/// Build the `/doctor` payload: one check per rule, `ok` false only when a
+/// check is `fail` (an optional dependency can warn, never fail).
+///
+/// Never returns an error: each check reports its own failure as a status, so a
+/// diagnostic never fails to run because the thing it diagnoses is broken.
+pub fn doctor_report(context: &DoctorContext<'_>) -> Value {
+    let canonical = context.scope.to_string();
+    let data_dir = context.db_path.parent().unwrap_or(context.db_path);
+    let checks = vec![
+        db_integrity_check(context.store),
+        migrations_check(context.store),
+        stale_lock_check(context.db_path),
+        orphan_refs_check(context.store, &canonical),
+        stuck_jobs_check(context.store, &canonical),
+        dependency_check("engram", context.engram_base_url),
+        dependency_check("context7", context.context7_base_url),
+        disk_check(data_dir),
+    ];
+    let ok = !checks.iter().any(|check| check.status == "fail");
+    let checks: Vec<Value> = checks
+        .iter()
+        .map(|check| {
+            json!({
+                "name": check.name,
+                "status": check.status,
+                "detail": check.detail,
+            })
+        })
+        .collect();
+    json!({"ok": ok, "scope": canonical, "checks": checks})
+}
+
+/// `mnemora doctor` summary of that payload (`--json` prints it raw).
+pub fn format_doctor(payload: &Value) -> String {
+    let ok = payload.get("ok").and_then(Value::as_bool).unwrap_or(false);
+    let scope = payload
+        .get("scope")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    let verdict = if ok { "ok" } else { "FAILED" };
+    let mut out = format!("doctor: {verdict} (scope {scope})\n");
+    for check in payload
+        .get("checks")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+    {
+        out.push_str(&format!(
+            "  {:<5} {:<13} {}\n",
+            check.get("status").and_then(Value::as_str).unwrap_or("?"),
+            check.get("name").and_then(Value::as_str).unwrap_or("?"),
+            check.get("detail").and_then(Value::as_str).unwrap_or("")
+        ));
+    }
+    out
+}
+
+/// `PRAGMA integrity_check`: `fail` on anything but `ok` (a corrupt store is the
+/// one thing this payload must never soften).
+fn db_integrity_check(store: &Store) -> Check {
+    match store.read(|conn| conn.query_row("PRAGMA integrity_check", [], |row| row.get::<_, String>(0))) {
+        Ok(result) if result == "ok" => Check::ok("db_integrity", "PRAGMA integrity_check returned ok"),
+        Ok(result) => Check::fail("db_integrity", format!("PRAGMA integrity_check reported: {result}")),
+        Err(error) => Check::fail("db_integrity", format!("PRAGMA integrity_check failed: {error}")),
+    }
+}
+
+/// Applied schema version against the compiled latest: `fail` in both
+/// directions (behind = pending migration, ahead = binary downgrade).
+fn migrations_check(store: &Store) -> Check {
+    let latest = store.latest_schema_version();
+    match store.schema_version() {
+        Ok(applied) if applied == latest => {
+            Check::ok("migrations", format!("applied schema {applied} is the latest"))
+        }
+        Ok(applied) if applied < latest => Check::fail(
+            "migrations",
+            format!("applied schema {applied} is behind the compiled latest {latest}; the next open migrates"),
+        ),
+        Ok(applied) => Check::fail(
+            "migrations",
+            format!("applied schema {applied} is newer than this binary's latest {latest}; upgrade mnemora"),
+        ),
+        Err(error) => Check::fail("migrations", format!("cannot read the applied schema version: {error}")),
+    }
+}
+
+/// A leftover startup lock whose owner is dead or older than the staleness cap
+/// is a `warn`: the next open breaks it, but it means a migrator died.
+fn stale_lock_check(db_path: &Path) -> Check {
+    let path = engine::store::migrate_lock_path(db_path);
+    if !path.exists() {
+        return Check::ok("stale_lock", "no migrate.lock at startup");
+    }
+    if engine::store::migrate_lock_is_stale(&path) {
+        return Check::warn(
+            "stale_lock",
+            format!(
+                "{} looks abandoned (owner dead or older than the staleness cap); the next open breaks it",
+                path.display()
+            ),
+        );
+    }
+    Check::ok("stale_lock", format!("{} is held by a live migrator", path.display()))
+}
+
+/// Episode refs no surviving fact cites (the observable form of "its facts are
+/// all gone": the citation is the `mq_fact_evidence` row).
+fn orphan_refs_check(store: &Store, canonical: &str) -> Check {
+    let counted = store.read(|conn| {
+        conn.query_row(
+            "SELECT COUNT(*) FROM mq_episode_refs r
+             WHERE r.scope_id = ?1
+               AND NOT EXISTS (
+                   SELECT 1
+                   FROM mq_fact_evidence e
+                   JOIN mq_facts f ON f.id = e.fact_id
+                   JOIN mq_scopes s ON s.id = f.scope_id
+                   WHERE e.episode_ref_id = CAST(r.id AS TEXT) AND s.scope_id = ?1
+               )",
+            params![canonical],
+            |row| row.get::<_, i64>(0),
+        )
+    });
+    match counted {
+        Ok(0) => Check::ok("orphan_refs", "every episode ref is cited by a live fact"),
+        Ok(count) => Check::warn(
+            "orphan_refs",
+            format!("{count} episode ref(s) are not cited by any live fact"),
+        ),
+        Err(error) => Check::warn("orphan_refs", format!("cannot count orphan refs: {error}")),
+    }
+}
+
+/// `running` jobs older than the documented window (`warn`); a stuck job holds
+/// the queue head, it never corrupts the store.
+fn stuck_jobs_check(store: &Store, canonical: &str) -> Check {
+    let counted = store.read(|conn| {
+        conn.query_row(
+            "SELECT COUNT(*) FROM mq_sync_jobs
+             WHERE scope_id = ?1 AND status = 'running'
+               AND COALESCE(started_at, created_at) < strftime('%Y-%m-%dT%H:%M:%fZ','now', ?2)",
+            params![canonical, STUCK_JOB_WINDOW],
+            |row| row.get::<_, i64>(0),
+        )
+    });
+    match counted {
+        Ok(0) => Check::ok("stuck_jobs", "no sync job has been running past the window"),
+        Ok(count) => Check::warn(
+            "stuck_jobs",
+            format!("{count} sync job(s) have been 'running' for more than 10 minutes"),
+        ),
+        Err(error) => Check::warn("stuck_jobs", format!("cannot count stuck jobs: {error}")),
+    }
+}
+
+/// Optional dependency: reachable → `ok`, anything else → `warn` (never
+/// `fail`; Engram and context7 are optional, the brain works without them).
+fn dependency_check(name: &'static str, base_url: &str) -> Check {
+    if base_url.starts_with("https://") {
+        // The probe is hand-rolled over std, which has no TLS: an https base is
+        // reported unprobed rather than guessed (and never opens a DNS lookup a
+        // diagnostic would have to wait on).
+        return Check::ok(
+            name,
+            format!("{base_url} is https; the std-only probe cannot speak TLS (not probed)"),
+        );
+    }
+    match probe_http(base_url) {
+        Ok(detail) => Check::ok(name, format!("{base_url}: {detail}")),
+        Err(detail) => Check::warn(name, format!("{base_url} unreachable: {detail}")),
+    }
+}
+
+/// Short, bounded `GET /health` probe over std: TCP reachability is the answer,
+/// the HTTP status line is extra detail. `Err` carries a readable reason.
+fn probe_http(base_url: &str) -> Result<String, String> {
+    let rest = base_url
+        .strip_prefix("http://")
+        .ok_or_else(|| format!("unsupported scheme in {base_url:?} (http:// only)"))?;
+    let host_port = rest.split('/').next().unwrap_or(rest);
+    if host_port.is_empty() {
+        return Err(format!("no host in {base_url:?}"));
+    }
+    let address = host_port
+        .to_socket_addrs()
+        .map_err(|error| format!("cannot resolve {host_port}: {error}"))?
+        .next()
+        .ok_or_else(|| format!("{host_port} resolved to no address"))?;
+    let mut stream = TcpStream::connect_timeout(&address, OPTIONAL_PROBE_TIMEOUT)
+        .map_err(|error| format!("connect {host_port}: {error}"))?;
+    let _ = stream.set_read_timeout(Some(OPTIONAL_PROBE_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(OPTIONAL_PROBE_TIMEOUT));
+    let request = format!("GET /health HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\n\r\n");
+    stream
+        .write_all(request.as_bytes())
+        .map_err(|error| format!("send to {host_port}: {error}"))?;
+    let mut buffer = [0u8; 256];
+    let read = stream.read(&mut buffer).unwrap_or(0);
+    let first_line = String::from_utf8_lossy(&buffer[..read])
+        .lines()
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_owned();
+    if first_line.is_empty() {
+        return Ok(format!("connected to {host_port} (no HTTP status within {OPTIONAL_PROBE_TIMEOUT:?})"));
+    }
+    Ok(first_line)
+}
+
+/// Free space on the data-dir volume (`warn` below 100 MiB).
+#[cfg(unix)]
+fn disk_check(data_dir: &Path) -> Check {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let Ok(path) = CString::new(data_dir.as_os_str().as_bytes()) else {
+        return Check::warn("disk", format!("data dir path {:?} is not a valid C string", data_dir));
+    };
+    // SAFETY: `statvfs` only writes into the zeroed struct we own, and `path` is
+    // a valid NUL-terminated C string for the whole call.
+    let mut stats: libc::statvfs = unsafe { std::mem::zeroed() };
+    let status = unsafe { libc::statvfs(path.as_ptr(), &mut stats) };
+    if status != 0 {
+        return Check::warn(
+            "disk",
+            format!("statvfs {}: {}", data_dir.display(), std::io::Error::last_os_error()),
+        );
+    }
+    let block_size = if stats.f_frsize > 0 { stats.f_frsize } else { stats.f_bsize } as u64;
+    let free = (stats.f_bavail as u64).saturating_mul(block_size);
+    let free_mib = free / (1024 * 1024);
+    if free < DISK_WARN_BYTES {
+        return Check::warn(
+            "disk",
+            format!("{free_mib} MiB free on {}, below the 100 MiB floor", data_dir.display()),
+        );
+    }
+    Check::ok("disk", format!("{free_mib} MiB free on {}", data_dir.display()))
+}
+
+/// Non-Unix: no `statvfs` here, so the check reports itself as unsupported
+/// instead of inventing a number (and never fails).
+#[cfg(not(unix))]
+fn disk_check(data_dir: &Path) -> Check {
+    Check::ok(
+        "disk",
+        format!("free-space probe is not implemented on this platform ({})", data_dir.display()),
+    )
+}
+
+fn doctor(state: &DaemonState) -> Result<Value, ApiError> {
+    let context7_base_url = context7_probe_url();
+    Ok(doctor_report(&DoctorContext {
+        store: &state.store,
+        db_path: &state.db_path,
+        scope: &state.scope,
+        engram_base_url: &state.engram.base_url,
+        context7_base_url: &context7_base_url,
     }))
 }
 
@@ -894,6 +1387,7 @@ fn requested_kinds(request: &Request) -> Result<Option<Vec<&'static str>>, ApiEr
 }
 
 fn search(request: &Request, state: &DaemonState) -> Result<Value, ApiError> {
+    let started = Instant::now();
     let scope = scope_for(request, None, state)?;
     let term = request
         .query("q")
@@ -947,6 +1441,11 @@ fn search(request: &Request, state: &DaemonState) -> Result<Value, ApiError> {
             .map(|encoded| encoded.len())
             .unwrap_or(usize::MAX);
         if bytes <= max_bytes || rows.is_empty() {
+            let row_count = rows.len();
+            // Recorded after every store access finished: `record_metric` takes
+            // the same writer mutex, so it must not run inside one.
+            state.record_metric("search.duration_ms", started.elapsed().as_millis() as f64);
+            state.record_metric("search.rows", row_count as f64);
             return Ok(json!({
                 "rows": rows,
                 "truncated": truncated,
@@ -1359,5 +1858,122 @@ fn lifecycle(
             Err(ApiError::NotFound(format!("fact {fact_id} not found in this scope")))
         }
         Err(error) => Err(error.into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture_store() -> (tempfile::TempDir, Store, ScopeId, PathBuf) {
+        let dir = tempfile::tempdir().expect("system temp dir");
+        let path = dir.path().join("mnemora.db");
+        let store = Store::open(&path).expect("open the fixture store");
+        let scope = ScopeId::from_identity("doctor-fixture", "/tmp/doctor-fixture");
+        store
+            .write(|tx| engine::store::scope_bindings::ensure_scope(tx, &scope))
+            .expect("ensure the scope row");
+        (dir, store, scope, path)
+    }
+
+    /// `/doctor` rule: a healthy store reports `ok` on the store and host
+    /// checks, and the two data-shaped warnings only fire when the data they
+    /// describe is actually there (orphan refs, stuck jobs).
+    #[test]
+    fn doctor_checks_warn_only_on_the_data_they_describe() {
+        let (_dir, store, scope, db_path) = fixture_store();
+        let canonical = scope.to_string();
+
+        assert_eq!(db_integrity_check(&store).status, "ok");
+        assert_eq!(migrations_check(&store).status, "ok");
+        assert_eq!(stale_lock_check(&db_path).status, "ok");
+        assert_eq!(orphan_refs_check(&store, &canonical).status, "ok");
+        assert_eq!(stuck_jobs_check(&store, &canonical).status, "ok");
+
+        // An episode ref no surviving fact cites: the observable orphan shape.
+        store
+            .write(|tx| {
+                tx.execute(
+                    "INSERT INTO mq_episode_refs
+                         (scope_id, engram_observation_id, engram_sync_id, engram_project)
+                     VALUES (?1, 1, 'sync-1', 'fixture')",
+                    params![canonical],
+                )
+            })
+            .expect("seed an uncited episode ref");
+        let orphans = orphan_refs_check(&store, &canonical);
+        assert_eq!(orphans.status, "warn", "{orphans:?}");
+        assert!(orphans.detail.contains('1'), "{}", orphans.detail);
+
+        // A job stuck in `running` past the window.
+        store
+            .write(|tx| {
+                tx.execute(
+                    "INSERT INTO mq_sync_jobs
+                         (scope_id, job_kind, payload_json, status, started_at)
+                     VALUES (?1, 'evidence_fetch', '{}', 'running',
+                             strftime('%Y-%m-%dT%H:%M:%fZ','now','-20 minutes'))",
+                    params![canonical],
+                )
+            })
+            .expect("seed a stuck job");
+        let stuck = stuck_jobs_check(&store, &canonical);
+        assert_eq!(stuck.status, "warn", "{stuck:?}");
+        assert!(stuck.detail.contains('1'), "{}", stuck.detail);
+
+        // Close that job, then a fresh `running` one is not stuck yet.
+        store
+            .write(|tx| tx.execute("UPDATE mq_sync_jobs SET status = 'failed'", []))
+            .expect("close the stuck job");
+        store
+            .write(|tx| {
+                tx.execute(
+                    "INSERT INTO mq_sync_jobs
+                         (scope_id, job_kind, payload_json, status, started_at)
+                     VALUES (?1, 'evidence_fetch', '{}', 'running',
+                             strftime('%Y-%m-%dT%H:%M:%fZ','now'))",
+                    params![canonical],
+                )
+            })
+            .expect("seed a fresh running job");
+        assert_eq!(stuck_jobs_check(&store, &canonical).status, "ok");
+
+        // The whole payload stays `ok: true`: warnings never fail the report.
+        let payload = doctor_report(&DoctorContext {
+            store: &store,
+            db_path: &db_path,
+            scope: &scope,
+            engram_base_url: "http://127.0.0.1:1",
+            context7_base_url: "https://context7.com/api",
+        });
+        assert_eq!(payload["ok"], Value::Bool(true), "{payload}");
+        let checks = payload["checks"].as_array().expect("checks");
+        assert_eq!(checks.len(), 8, "{payload}");
+        let summary = format_doctor(&payload);
+        assert!(summary.starts_with("doctor: ok"), "{summary}");
+        assert!(summary.contains("warn  orphan_refs"), "{summary}");
+        assert!(summary.contains("ok    stuck_jobs"), "{summary}");
+        // An unreachable optional dependency is a warning, never a failure.
+        let engram = checks
+            .iter()
+            .find(|check| check["name"] == "engram")
+            .expect("engram check")
+            .clone();
+        assert_ne!(engram["status"], "fail", "{engram}");
+    }
+
+    /// The store lives at `<data>/mnemora.db` in this fixture; `/doctor` reads
+    /// the migrate lock next to it.
+    #[test]
+    fn stale_lock_warns_and_a_live_looking_lock_does_not() {
+        let dir = tempfile::tempdir().expect("system temp dir");
+        let db_path = dir.path().join("mnemora.db");
+        let lock = engine::store::migrate_lock_path(&db_path);
+
+        assert_eq!(stale_lock_check(&db_path).status, "ok");
+        std::fs::write(&lock, "1 0\n").expect("seed a stale lock");
+        let stale = stale_lock_check(&db_path);
+        assert_eq!(stale.status, "warn", "{stale:?}");
+        assert!(stale.detail.contains("migrate.lock"), "{}", stale.detail);
     }
 }
