@@ -4,6 +4,7 @@
   "description": "Mnemora-Quipu — graph second brain for pi-agent: native pi extension + MCP stdio client over the local daemon (D19/D21/D23).",
   "license": "MIT",
   "type": "module",
+  "packageManager": "pnpm@12.25.1",
   "pi": {
     "extensions": [
       "./src/main.ts"
@@ -16,6 +17,7 @@
     "node": ">=20"
   },
   "scripts": {
+    "preinstall": "node -e \"const ua=process.env.npm_config_user_agent||'';if(ua&&!ua.startsWith('pnpm/')){console.error('mnemora-quipu: this package installs with pnpm — use pnpm install, not '+ua.split('/')[0]+' install.');process.exit(1)}\"",
     "test": "node --test tests/*.test.mjs"
   },
   "files": [
