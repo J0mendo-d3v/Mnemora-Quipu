@@ -10,6 +10,14 @@
 
 const DEFAULT_BASE_URL = "http://127.0.0.1:7461";
 
+/** Client-side health states (T9): unknown → ok | degraded | offline. */
+export const HEALTH = Object.freeze({
+  unknown: "unknown",
+  ok: "ok",
+  degraded: "degraded",
+  offline: "offline",
+});
+
 /** The frozen endpoint map (D1). `{id}` is substituted by the client. */
 export const ENDPOINTS = Object.freeze({
   summary: "/summary",
@@ -21,6 +29,7 @@ export const ENDPOINTS = Object.freeze({
   sync: "/sync",
   review: "/review",
   status: "/status",
+  doctor: "/doctor",
 });
 
 function queryString(query) {
@@ -42,6 +51,56 @@ export function createDaemonClient(options = {}) {
   const timeoutMs = options.timeoutMs ?? 2000;
   const fetchImpl = options.fetchImpl ?? ((...args) => globalThis.fetch(...args));
 
+  // Health is derived from what the daemon answered, never from a cache: the
+  // last `/status` verdict, the last `/doctor` checks, and the transport state.
+  // `/status` is cheap enough for every refresh; `/doctor` is not (main.js
+  // fetches it on demand and after a write only while degraded).
+  let healthState = HEALTH.unknown;
+  let statusHealthy = null;
+  let checks = null;
+  let transportDown = false;
+  let transportMessage = "";
+  /** The failure that broke the state, kept until the daemon is clean again. */
+  let lastError = null;
+
+  const problemChecks = () =>
+    Array.isArray(checks)
+      ? checks.filter((check) => check && (check.status === "fail" || check.status === "warn"))
+      : [];
+
+  const degradedReasons = () =>
+    problemChecks()
+      .map((check) => check.name)
+      .filter((name) => typeof name === "string");
+
+  function deriveState() {
+    if (transportDown) return HEALTH.offline;
+    if (statusHealthy === false || problemChecks().length > 0) return HEALTH.degraded;
+    if (statusHealthy === true || Array.isArray(checks)) return HEALTH.ok;
+    return HEALTH.unknown;
+  }
+
+  /** Recompute the state; a break time is recorded once per transition. */
+  function remember() {
+    const next = deriveState();
+    const previous = healthState;
+    healthState = next;
+    if (next === HEALTH.ok) {
+      lastError = null;
+      return;
+    }
+    if (next === HEALTH.unknown || previous === next) return;
+    if (next === HEALTH.offline) {
+      lastError = { kind: "offline", message: transportMessage || "daemon unreachable", at: Date.now() };
+      return;
+    }
+    const reasons = degradedReasons();
+    lastError =
+      reasons.length > 0
+        ? { kind: "doctor", message: reasons.join(", "), at: Date.now() }
+        : { kind: "status", message: "healthy=false", at: Date.now() };
+  }
+
   async function request(method, path, { query, body } = {}) {
     const url = `${baseUrl}${path}${queryString(query)}`;
     try {
@@ -52,6 +111,10 @@ export function createDaemonClient(options = {}) {
         signal: AbortSignal.timeout(timeoutMs),
       });
       const text = await response.text();
+      // Anything that answered proves the transport is up; the payload decides
+      // whether the daemon is clean.
+      transportDown = false;
+      remember();
       let data = null;
       if (text.length > 0) {
         try {
@@ -66,13 +129,46 @@ export function createDaemonClient(options = {}) {
       return { ok: true, data };
     } catch (error) {
       // fetch-level rejection: nothing listening, DNS failure, timeout abort.
-      return { ok: false, offline: true, error: error?.message ?? "daemon unreachable" };
+      transportDown = true;
+      transportMessage = error?.message ?? "daemon unreachable";
+      remember();
+      return { ok: false, offline: true, error: transportMessage };
     }
+  }
+
+  async function status(query) {
+    const result = await request("GET", ENDPOINTS.status, { query });
+    if (result.ok) {
+      const healthy = result.data?.healthy;
+      if (typeof healthy === "boolean") statusHealthy = healthy;
+      remember();
+    }
+    return result;
+  }
+
+  async function doctor(query) {
+    const result = await request("GET", ENDPOINTS.doctor, { query });
+    if (result.ok && Array.isArray(result.data?.checks)) {
+      checks = result.data.checks;
+      remember();
+    }
+    return result;
   }
 
   return {
     baseUrl,
     request,
+    /**
+     * Snapshot of the tracked health, for the footer/widget (never throws).
+     * @returns {{ state: "unknown"|"ok"|"degraded"|"offline", reasons: string[], lastError: { kind: string, message: string, at: number } | null }}
+     */
+    health() {
+      return {
+        state: healthState,
+        reasons: degradedReasons(),
+        lastError: lastError === null ? null : { ...lastError },
+      };
+    },
     /** GET /summary — widget/brief snapshot (totals only, H1). */
     summary: (query) => request("GET", ENDPOINTS.summary, { query }),
     /** POST /capture — curated capture (What/Why/Where, D9). */
@@ -89,7 +185,9 @@ export function createDaemonClient(options = {}) {
     sync: (body) => request("POST", ENDPOINTS.sync, { body }),
     /** POST /review — typed review candidates and lifecycle transitions (D11/D27-PA7). */
     review: (body) => request("POST", ENDPOINTS.review, { body }),
-    /** GET /status — daemon health/scope/model info. */
-    status: (query) => request("GET", ENDPOINTS.status, { query }),
+    /** GET /status — daemon health/scope/model info; also the routine health probe. */
+    status,
+    /** GET /doctor — the heavy self-diagnosis; fetched on demand only. */
+    doctor,
   };
 }

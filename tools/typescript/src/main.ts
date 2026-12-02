@@ -12,8 +12,11 @@
  *     quipu_graph_query · quipu_trace · quipu_review · quipu_code_map ·
  *     quipu_sync · quipu_status · quipu_lifecycle.
  *   • TUI: per-call chrome on tool rows (🧠 / ↳), a totals-only sidebar widget
- *     plus footer status (setWidget/setStatus, D21), and the `/quipu` panel
- *     (also `ctrl+q`) with keys ↑↓ / ↵ / e / s / q (D23).
+ *     plus a health-aware footer chip (`quipu · online`, `quipu · degraded:
+ *     <check>`, `quipu · offline`, setWidget/setStatus, D21), and the `/quipu`
+ *     panel (also `ctrl+q`) with keys ↑↓ / ↵ / e / s / q (D23).
+ *     `/quipu doctor` renders the daemon's eight `/doctor` checks on demand
+ *     (↑↓ / q); it is never polled on a routine refresh.
  *   • MCP for external agents: `mnemora-quipu-mcp` (dist/mcp.js) speaks stdio
  *     JSON-RPC against the same daemon.
  *

@@ -4,7 +4,15 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import { createDaemonClient, ENDPOINTS } from "../src/daemon.js";
-import { SUMMARY_FIXTURE, jsonResponse, installFetch, offlineFetch } from "./host.mjs";
+import {
+  SUMMARY_FIXTURE,
+  STATUS_FIXTURE,
+  UNHEALTHY_STATUS_FIXTURE,
+  jsonResponse,
+  installFetch,
+  offlineFetch,
+  doctorFixture,
+} from "./host.mjs";
 
 function client(t, handler) {
   const calls = installFetch(t, handler);
@@ -28,6 +36,7 @@ test("summary returns the parsed payload with the documented endpoint map", asyn
     sync: "/sync",
     review: "/review",
     status: "/status",
+    doctor: "/doctor",
   });
 });
 
@@ -79,4 +88,76 @@ test("write tools post JSON bodies", async (t) => {
   assert.equal(calls[0].method, "POST");
   assert.equal(calls[0].url, "http://127.0.0.1:7461/capture");
   assert.deepEqual(JSON.parse(calls[0].body), { text: "hello", why: "test" });
+});
+
+test("client health starts unknown and a clean /status answers ok", async (t) => {
+  const { daemon } = client(t, (url) =>
+    url.endsWith("/status") ? jsonResponse(STATUS_FIXTURE) : jsonResponse({}),
+  );
+
+  assert.deepEqual(daemon.health(), { state: "unknown", reasons: [], lastError: null });
+
+  await daemon.status();
+  assert.deepEqual(daemon.health(), { state: "ok", reasons: [], lastError: null });
+});
+
+test("an unhealthy /status is degraded and invents no reason", async (t) => {
+  const { daemon } = client(t, () => jsonResponse(UNHEALTHY_STATUS_FIXTURE));
+
+  await daemon.status();
+  const health = daemon.health();
+  assert.equal(health.state, "degraded");
+  assert.deepEqual(health.reasons, []);
+  assert.equal(health.lastError.kind, "status");
+  assert.equal(typeof health.lastError.at, "number");
+});
+
+test("a failing doctor check names itself; a warn-only doctor degrades; a clean doctor clears it", async (t) => {
+  let doctor = doctorFixture({ migrations: "fail", context7: "warn" });
+  const { daemon } = client(t, (url) =>
+    url.endsWith("/doctor") ? jsonResponse(doctor) : jsonResponse(STATUS_FIXTURE),
+  );
+
+  await daemon.status();
+  assert.equal(daemon.health().state, "ok", "status alone is clean");
+
+  await daemon.doctor();
+  assert.equal(daemon.health().state, "degraded");
+  assert.deepEqual(daemon.health().reasons, ["migrations", "context7"]);
+  assert.equal(daemon.health().lastError.kind, "doctor");
+
+  doctor = doctorFixture({ context7: "warn" });
+  await daemon.doctor();
+  assert.equal(daemon.health().state, "degraded", "a warn degrades when the doctor was asked");
+  assert.deepEqual(daemon.health().reasons, ["context7"]);
+
+  doctor = doctorFixture();
+  await daemon.doctor();
+  assert.deepEqual(daemon.health(), { state: "ok", reasons: [], lastError: null });
+});
+
+test("a transport failure is offline and remembers when it broke until the daemon answers again", async (t) => {
+  let down = true;
+  const { daemon } = client(t, (url) => {
+    if (down) throw new TypeError("fetch failed");
+    return jsonResponse(url.endsWith("/status") ? STATUS_FIXTURE : SUMMARY_FIXTURE);
+  });
+
+  const failed = await daemon.summary();
+  assert.equal(failed.ok, false);
+  assert.equal(failed.offline, true);
+
+  const offline = daemon.health();
+  assert.equal(offline.state, "offline");
+  assert.equal(offline.lastError.kind, "offline");
+  assert.match(offline.lastError.message, /fetch failed/);
+  const at = offline.lastError.at;
+
+  await daemon.summary();
+  assert.equal(daemon.health().lastError.at, at, "the break time survives repeated failures");
+
+  down = false;
+  await daemon.status();
+  await daemon.summary();
+  assert.deepEqual(daemon.health(), { state: "ok", reasons: [], lastError: null });
 });

@@ -4,6 +4,12 @@
 // never carries per-call data (that is chrome) and never a "last capture" line.
 // Refreshes are coalesced into one window (D24) and rendered only when the
 // snapshot hash actually changed, so an idle session costs no TUI work.
+//
+// Health (T9): the widget and the footer chip tell three different situations
+// apart — the graph is empty, the daemon is offline, or it answered degraded
+// (unhealthy `/status`, or a failing/warning `/doctor` check).
+
+import { HEALTH } from "./daemon.js";
 
 /** @typedef {import("./types.d.ts").SummaryPayload} SummaryPayload */
 
@@ -12,6 +18,8 @@ export const STATUS_ID = "mnemora-quipu";
 export const DEBOUNCE_MS = 250;
 export const ONLINE_STATUS = "quipu · online";
 export const OFFLINE_STATUS = "quipu · offline";
+/** Explicit emptiness: a reachable daemon with nothing captured yet. */
+export const EMPTY_LINE = "sin datos todavía";
 
 /** Compact age for the last-sync line: 12s / 2m / 3h / 2d, `never` when absent. */
 export function formatAge(seconds) {
@@ -24,30 +32,87 @@ export function formatAge(seconds) {
 
 /**
  * Widget lines for one `/summary` payload — totals only, stable order.
+ * A reachable daemon with an empty graph states it instead of showing zeros.
  * @param {SummaryPayload} summary
  * @returns {string[]}
  */
 export function formatWidget(summary) {
   const totals = summary?.totals ?? {};
-  const lines = [
-    `Quipu · ${summary?.scope ?? "unscoped"}`,
-    `facts ${totals.facts ?? 0} · nodes ${totals.nodes ?? 0} · edges ${totals.edges ?? 0}`,
-  ];
-  if (typeof totals.pending_reviews === "number") {
-    lines.push(`review ${totals.pending_reviews} pending`);
+  const facts = totals.facts ?? 0;
+  const nodes = totals.nodes ?? 0;
+  const edges = totals.edges ?? 0;
+  const lines = [`Quipu · ${summary?.scope ?? "unscoped"}`];
+  if (facts === 0 && nodes === 0 && edges === 0) {
+    lines.push(EMPTY_LINE);
+  } else {
+    lines.push(`facts ${facts} · nodes ${nodes} · edges ${edges}`);
+    if (typeof totals.pending_reviews === "number") {
+      lines.push(`review ${totals.pending_reviews} pending`);
+    }
   }
   lines.push(`sync ${formatAge(summary?.last_sync?.age_seconds)}`);
+  return lines;
+}
+
+/** Compact age of the failure that broke the state, `null` when none is known. */
+function errorAge(lastError) {
+  if (!lastError || typeof lastError.at !== "number") return null;
+  return formatAge((Date.now() - lastError.at) / 1000);
+}
+
+/**
+ * Footer chip for a tracked health snapshot. `ok`/`offline` keep their wording;
+ * `degraded` carries the check names when the daemon named them.
+ * @param {{ state: string, reasons?: string[] }} health
+ */
+export function formatStatus(health) {
+  if (health?.state === HEALTH.degraded) {
+    const reasons = Array.isArray(health.reasons) ? health.reasons : [];
+    return reasons.length > 0 ? `quipu · degraded: ${reasons.join(", ")}` : "quipu · degraded";
+  }
+  return health?.state === HEALTH.offline ? OFFLINE_STATUS : ONLINE_STATUS;
+}
+
+/** Offline widget: the H1 surface without totals, saying since when. */
+function formatOfflineWidget(health) {
+  const age = errorAge(health?.lastError);
+  return ["Quipu", age ? `offline since ${age}` : "offline"];
+}
+
+/**
+ * Widget lines for one refresh: the totals block plus the health distinction.
+ * A failed `/summary` still proves nothing about totals, so it renders offline
+ * unless the daemon already told us it is merely degraded.
+ * @param {SummaryPayload} summary
+ * @param {{ state: string, reasons?: string[], lastError?: object | null }} health
+ * @param {boolean} [summaryOk]
+ * @returns {string[]}
+ */
+export function formatHealthWidget(summary, health, summaryOk = true) {
+  const state = health?.state ?? HEALTH.unknown;
+  if (state === HEALTH.offline || (!summaryOk && state !== HEALTH.degraded)) {
+    return formatOfflineWidget(health);
+  }
+  const lines = summaryOk ? formatWidget(summary) : ["Quipu"];
+  if (state === HEALTH.degraded) {
+    const reasons = Array.isArray(health.reasons) ? health.reasons : [];
+    const parts = ["degraded", ...(reasons.length > 0 ? [reasons.join(", ")] : [])];
+    const age = errorAge(health.lastError);
+    if (age) parts.push(`error ${age}`);
+    lines.push(parts.join(" · "));
+  }
   return lines;
 }
 
 /**
  * Coalescing widget/status surface.
  *
- * `refresh()` schedules at most one `/summary` fetch per `debounceMs` window;
- * the fetch re-renders the widget only when the snapshot text changed. Failures
- * flip the status to offline and drop a stale widget; they never throw.
+ * `refresh()` schedules at most one refresh per `debounceMs` window. Each
+ * refresh probes `/status` (cheap) and `/summary`, then re-renders the widget
+ * only when the snapshot text changed. Failures render the offline form and
+ * flip the chip; they never throw. `/doctor` is never fetched here.
  *
- * @param {{ client: { summary: () => Promise<import("./types.d.ts").DaemonResult<SummaryPayload>> }, ui: import("./types.d.ts").UiApi, debounceMs?: number, widgetId?: string, statusId?: string }} options
+ * @param {{ client: { status: () => Promise<import("./types.d.ts").DaemonResult>, summary: () => Promise<import("./types.d.ts").DaemonResult<SummaryPayload>>, health: () => { state: string, reasons: string[], lastError: { at: number } | null } }, ui: import("./types.d.ts").UiApi, debounceMs?: number, widgetId?: string, statusId?: string }} options
  */
 export function createSummarySurface(options) {
   const { client, ui } = options;
@@ -58,28 +123,22 @@ export function createSummarySurface(options) {
   let timer = null;
   let disposed = false;
   let lastHash = null;
-  let rendered = false;
 
   async function render() {
+    // Routine health probe: `/status` only. `/doctor` is heavier and stays on
+    // demand (the panel, or a write while already degraded in main.js).
+    await client.status();
+    if (disposed) return;
     const response = await client.summary();
     if (disposed) return;
-    if (!response.ok) {
-      lastHash = null;
-      if (rendered) {
-        ui.setWidget(widgetId, undefined);
-        rendered = false;
-      }
-      ui.setStatus(statusId, OFFLINE_STATUS);
-      return;
-    }
-    const lines = formatWidget(response.data);
+    const health = client.health();
+    const lines = formatHealthWidget(response.data, health, response.ok);
     const hash = lines.join("\n");
     if (hash !== lastHash) {
       ui.setWidget(widgetId, lines);
       lastHash = hash;
-      rendered = true;
     }
-    ui.setStatus(statusId, ONLINE_STATUS);
+    ui.setStatus(statusId, formatStatus(health));
   }
 
   return {

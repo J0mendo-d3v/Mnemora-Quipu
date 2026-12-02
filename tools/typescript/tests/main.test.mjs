@@ -8,7 +8,12 @@ import activate from "../src/main.js";
 import { WIDGET_ID, STATUS_ID } from "../src/widget.js";
 import {
   SUMMARY_FIXTURE,
+  EMPTY_SUMMARY_FIXTURE,
   REVIEW_FIXTURE,
+  STATUS_FIXTURE,
+  UNHEALTHY_STATUS_FIXTURE,
+  DOCTOR_FIXTURE,
+  doctorFixture,
   jsonResponse,
   installFetch,
   offlineFetch,
@@ -40,8 +45,22 @@ const WAIT_MS = DEBOUNCE_MS + 150;
 
 function routes(url, init) {
   if (url.endsWith("/summary")) return jsonResponse(SUMMARY_FIXTURE);
+  if (url.endsWith("/status")) return jsonResponse(STATUS_FIXTURE);
+  if (url.endsWith("/doctor")) return jsonResponse(DOCTOR_FIXTURE);
   if (url.endsWith("/review")) return jsonResponse(REVIEW_FIXTURE);
   return jsonResponse({ ok: true, url, method: init?.method ?? "GET" });
+}
+
+/** Daemon state a test can flip between refreshes (`status`, `doctor`, `summary`). */
+function stateful(state) {
+  return (url, init) => {
+    if (url.endsWith("/summary")) return jsonResponse(state.summary ?? SUMMARY_FIXTURE);
+    if (url.endsWith("/status")) return jsonResponse(state.status ?? STATUS_FIXTURE);
+    if (url.endsWith("/doctor")) return jsonResponse(state.doctor ?? DOCTOR_FIXTURE);
+    if (url.endsWith("/review")) return jsonResponse(REVIEW_FIXTURE);
+    if (url.endsWith("/capture")) return jsonResponse({ fact_id: 11, created: true });
+    return jsonResponse({ ok: true, url, method: init?.method ?? "GET" });
+  };
 }
 
 function boot(t, handler = routes) {
@@ -213,7 +232,11 @@ test("(8) offline daemon: chrome banner, offline status and a tool call that nev
   await host.emit("session_start", { reason: "startup" });
   await sleep(WAIT_MS);
   assert.equal(host.status(STATUS_ID), "quipu · offline");
-  assert.equal(host.widgetLines(WIDGET_ID), undefined);
+  const offlineLines = host.widgetLines(WIDGET_ID);
+  assert.ok(Array.isArray(offlineLines) && offlineLines.length > 0, "offline widget rendered");
+  const offlineText = offlineLines.join("\n");
+  assert.match(offlineText, /offline since \d+s ago/);
+  assert.doesNotMatch(offlineText, /degraded/);
 });
 
 test("(9) /quipu opens the review panel through ui.custom and ctrl+q is registered", async (t) => {
@@ -246,4 +269,159 @@ test("(9) /quipu opens the review panel through ui.custom and ctrl+q is register
 
   component.handleInput("q");
   assert.equal(closed, null);
+});
+
+test("(10) a degraded daemon gets its own chip reason and widget line, distinct from empty", async (t) => {
+  const state = {
+    status: UNHEALTHY_STATUS_FIXTURE,
+    summary: SUMMARY_FIXTURE,
+    doctor: doctorFixture({ migrations: "fail" }),
+  };
+  const { host } = boot(t, stateful(state));
+  await host.emit("session_start", { reason: "startup" });
+  await sleep(WAIT_MS);
+
+  // /status alone knows the daemon is unwell but not why: never invent a reason.
+  assert.equal(host.status(STATUS_ID), "quipu · degraded");
+  let text = host.widgetLines(WIDGET_ID).join("\n");
+  assert.match(text, /degraded/);
+  assert.match(text, /error \d+s ago/);
+  assert.doesNotMatch(text, /sin datos todavía/);
+
+  // A write while degraded refreshes /doctor, so the reason reaches the chrome.
+  await host.tools.get("quipu_sync").execute("call-degraded", {}, undefined, undefined, host.ctx);
+  await sleep(WAIT_MS);
+
+  assert.equal(host.status(STATUS_ID), "quipu · degraded: migrations");
+  text = host.widgetLines(WIDGET_ID).join("\n");
+  assert.match(text, /degraded · migrations · error \d+s ago/);
+  assert.match(text, /facts 12/);
+});
+
+test("(11) a healthy but empty graph states emptiness instead of a wall of zeros", async (t) => {
+  const state = { status: STATUS_FIXTURE, summary: EMPTY_SUMMARY_FIXTURE };
+  const { host } = boot(t, stateful(state));
+  await host.emit("session_start", { reason: "startup" });
+  await sleep(WAIT_MS);
+
+  assert.equal(host.status(STATUS_ID), "quipu · online");
+  const text = host.widgetLines(WIDGET_ID).join("\n");
+  assert.match(text, /sin datos todavía/);
+  assert.doesNotMatch(text, /facts 0/);
+  assert.doesNotMatch(text, /nodes 0/);
+  assert.doesNotMatch(text, /edges 0/);
+  assert.doesNotMatch(text, /degraded|offline/);
+});
+
+test("(12) the lastError age survives a successful degraded refresh and recovery clears it", async (t) => {
+  const state = { status: UNHEALTHY_STATUS_FIXTURE, summary: SUMMARY_FIXTURE };
+  const { host } = boot(t, stateful(state));
+  await host.emit("session_start", { reason: "startup" });
+  await sleep(WAIT_MS);
+  assert.match(host.widgetLines(WIDGET_ID).join("\n"), /error \d+s ago/);
+
+  // A later refresh succeeds (HTTP 200) but the daemon is still unwell.
+  await host.tools.get("quipu_sync").execute("call-1", {}, undefined, undefined, host.ctx);
+  await sleep(WAIT_MS);
+  assert.equal(host.status(STATUS_ID), "quipu · degraded");
+  assert.match(host.widgetLines(WIDGET_ID).join("\n"), /degraded/);
+  assert.match(host.widgetLines(WIDGET_ID).join("\n"), /error \d+s ago/);
+
+  state.status = STATUS_FIXTURE;
+  await host.tools.get("quipu_sync").execute("call-2", {}, undefined, undefined, host.ctx);
+  await sleep(WAIT_MS);
+
+  assert.equal(host.status(STATUS_ID), "quipu · online");
+  const recovered = host.widgetLines(WIDGET_ID).join("\n");
+  assert.doesNotMatch(recovered, /degraded/);
+  assert.doesNotMatch(recovered, /error \d+s ago/);
+});
+
+test("(13) routine refreshes never fetch /doctor; a write after degradation does", async (t) => {
+  const state = { status: STATUS_FIXTURE, summary: SUMMARY_FIXTURE, doctor: DOCTOR_FIXTURE };
+  const { host, calls } = boot(t, stateful(state));
+  const doctorCalls = () => calls.filter((call) => call.url.endsWith("/doctor")).length;
+
+  await host.emit("session_start", { reason: "startup" });
+  await sleep(WAIT_MS);
+  await host.tools.get("quipu_sync").execute("call-1", {}, undefined, undefined, host.ctx);
+  await sleep(WAIT_MS);
+  assert.equal(doctorCalls(), 0, "routine refresh and a healthy write never poll /doctor");
+
+  state.status = UNHEALTHY_STATUS_FIXTURE;
+  await host.tools.get("quipu_sync").execute("call-2", {}, undefined, undefined, host.ctx);
+  await sleep(WAIT_MS);
+  assert.equal(doctorCalls(), 0, "that write happened while the client still looked healthy");
+  assert.equal(host.status(STATUS_ID), "quipu · degraded");
+
+  await host.tools.get("quipu_sync").execute("call-3", {}, undefined, undefined, host.ctx);
+  await sleep(WAIT_MS);
+  assert.equal(doctorCalls(), 1, "a write while degraded refreshes the doctor");
+});
+
+test("(14) /quipu doctor fetches the checks on demand and renders all eight in the panel", async (t) => {
+  const state = {
+    status: STATUS_FIXTURE,
+    summary: SUMMARY_FIXTURE,
+    doctor: doctorFixture({ migrations: "fail" }),
+  };
+  const { host, calls } = boot(t, stateful(state));
+  const doctorCalls = () => calls.filter((call) => call.url.endsWith("/doctor")).length;
+
+  await host.commands.get("quipu").handler("doctor", host.ctx);
+  assert.equal(host.ui.customCalls.length, 1);
+  assert.equal(doctorCalls(), 0, "nothing is fetched before the panel opens");
+
+  let closed = "unset";
+  const component = host.ui.customCalls[0](
+    createFakeTui(),
+    createFakeTheme(),
+    createFakeKeybindings(),
+    (value) => {
+      closed = value;
+    },
+  );
+  await sleep(10);
+  assert.equal(doctorCalls(), 1, "one on-demand fetch");
+
+  const lines = component.render(200);
+  assert.match(lines[0], /Quipu doctor/);
+  for (const name of [
+    "db_integrity",
+    "migrations",
+    "stale_lock",
+    "orphan_refs",
+    "stuck_jobs",
+    "engram",
+    "context7",
+    "disk",
+  ]) {
+    assert.ok(lines.some((line) => line.includes(name)), `${name} rendered`);
+  }
+  assert.ok(lines.some((line) => line.includes("PRAGMA integrity_check returned ok")), "full detail in the panel");
+
+  component.handleInput(key("tui.select.down"));
+  const selected = component.render(200).find((line) => line.startsWith("›"));
+  assert.ok(selected?.includes("fail migrations"), selected);
+
+  component.handleInput("q");
+  assert.equal(closed, null);
+});
+
+test("(15) the widget never renders per-call data, even right after a write", async (t) => {
+  const state = { status: STATUS_FIXTURE, summary: SUMMARY_FIXTURE };
+  const { host } = boot(t, stateful(state));
+
+  await host.emit("session_start", { reason: "startup" });
+  await sleep(WAIT_MS);
+  await host.tools
+    .get("quipu_capture")
+    .execute("call-h1", { text: "ZEBRA-UNIQUE-FACT" }, undefined, undefined, host.ctx);
+  await sleep(WAIT_MS);
+
+  const text = host.widgetLines(WIDGET_ID).join("\n");
+  assert.doesNotMatch(text, /ZEBRA/);
+  assert.doesNotMatch(text, /capture/i);
+  assert.doesNotMatch(text, /last[- ]capture/i);
+  assert.doesNotMatch(text, /saved #/);
 });

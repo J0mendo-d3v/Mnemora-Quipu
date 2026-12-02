@@ -1,13 +1,17 @@
 // Quipu panel (D23 interaction contract; visual pass deferred).
 //
-// Opened by /quipu or ctrl+q through `ctx.ui.custom`. Keys are the frozen
-// contract: ↑↓ move · ↵ accept · e detail · s sync · q close. The panel reads
-// the same daemon client as the tools; a stopped daemon degrades to an offline
-// banner instead of throwing.
+// Opened by /quipu (review view) or /quipu doctor (diagnostics view) and by
+// ctrl+q. Keys are the frozen contract: ↑↓ move · ↵ accept · e detail · s sync ·
+// q close for review; ↑↓ move · q close for diagnostics. The panel reads the
+// same daemon client as the tools; a stopped daemon degrades to an offline
+// banner instead of throwing. The doctor view is the on-demand `/doctor`
+// surface (routine refreshes never call it) and may show each check's full
+// detail.
 
 /** @typedef {import("./types.d.ts").PanelComponent} PanelComponent */
 
 const HINTS = "↑↓ move · ↵ accept · e detail · s sync · q close";
+const DOCTOR_HINTS = "↑↓ move · q close";
 
 function truncateLine(text, width) {
   if (!Number.isFinite(width) || width <= 0) return text;
@@ -23,15 +27,17 @@ function rowLabel(row) {
 }
 
 /**
- * Build the `ui.custom` factory for the review panel.
- * @param {{ client: import("./types.d.ts").DaemonClient }} options
+ * Build the `ui.custom` factory for the review or diagnostics panel.
+ * @param {{ client: import("./types.d.ts").DaemonClient, view?: "review" | "doctor" }} options
  */
 export function createPanel(options) {
   const { client } = options;
+  const view = options.view === "doctor" ? "doctor" : "review";
 
   return (tui, _theme, keybindings, done) => {
     const state = {
       rows: [],
+      checks: [],
       index: 0,
       detail: false,
       loaded: false,
@@ -47,6 +53,23 @@ export function createPanel(options) {
     };
 
     async function load() {
+      if (view === "doctor") {
+        const response = await client.doctor();
+        if (state.closed) return;
+        if (!response.ok) {
+          state.checks = [];
+          state.message = `offline: ${response.error}`;
+        } else {
+          const checks = response.data?.checks ?? [];
+          state.checks = Array.isArray(checks) ? checks : [];
+          state.message = null;
+        }
+        state.index = Math.min(state.index, Math.max(0, state.checks.length - 1));
+        state.loaded = true;
+        repaint();
+        return;
+      }
+
       const response = await client.review({ action: "list" });
       if (state.closed) return;
       if (!response.ok) {
@@ -84,6 +107,19 @@ export function createPanel(options) {
 
     const component = {
       render(width) {
+        if (view === "doctor") {
+          const lines = ["Quipu doctor" + (state.checks.length > 0 ? ` · ${state.checks.length} checks` : "")];
+          if (!state.loaded) lines.push("loading…");
+          if (state.message) lines.push(state.message);
+          state.checks.forEach((check, index) => {
+            const marker = index === state.index ? "›" : " ";
+            lines.push(`${marker} ${check?.status ?? "?"} ${check?.name ?? "?"} · ${check?.detail ?? ""}`);
+          });
+          if (state.loaded && state.checks.length === 0 && !state.message) lines.push("no checks reported");
+          lines.push(DOCTOR_HINTS);
+          return lines.map((line) => truncateLine(line, width));
+        }
+
         const lines = ["Quipu review" + (state.rows.length > 0 ? ` · ${state.rows.length} candidate(s)` : "")];
         if (!state.loaded) lines.push("loading…");
         if (state.message) lines.push(state.message);
@@ -100,13 +136,14 @@ export function createPanel(options) {
         if (matches(data, "tui.select.up", "\u001b[A")) {
           if (state.index > 0) state.index -= 1;
         } else if (matches(data, "tui.select.down", "\u001b[B")) {
-          if (state.index < state.rows.length - 1) state.index += 1;
-        } else if (matches(data, "tui.select.confirm", "\r")) {
+          const length = view === "doctor" ? state.checks.length : state.rows.length;
+          if (state.index < length - 1) state.index += 1;
+        } else if (view === "review" && matches(data, "tui.select.confirm", "\r")) {
           const selected = state.rows[state.index];
           if (selected) accept(selected).catch(() => {});
-        } else if (data === "e") {
+        } else if (view === "review" && data === "e") {
           state.detail = !state.detail;
-        } else if (data === "s") {
+        } else if (view === "review" && data === "s") {
           sync().catch(() => {});
         } else if (data === "q" || matches(data, "tui.select.cancel", "\u001b")) {
           state.closed = true;

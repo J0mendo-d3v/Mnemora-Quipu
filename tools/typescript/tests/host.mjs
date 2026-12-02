@@ -20,6 +20,55 @@ export const REVIEW_FIXTURE = Object.freeze({
   ],
 });
 
+/** `GET /status` — the frozen daemon health payload (crates/daemon/src/api.rs). */
+export const STATUS_FIXTURE = Object.freeze({
+  ok: true,
+  healthy: true,
+  daemon: "mnemora",
+  version: "0.1.0",
+  port: 7461,
+  scope: "mnemora-quipu",
+  db_path: "/home/test/.mnemora/mnemora.db",
+  uptime: 128,
+  migrations_applied: 12,
+  jobs: { queued: 0, running: 0, failed: 0 },
+  engram: { last_run_at: null },
+});
+
+/** The daemon answering, but reporting itself unhealthy. */
+export const UNHEALTHY_STATUS_FIXTURE = Object.freeze({ ...STATUS_FIXTURE, healthy: false });
+
+/** `GET /doctor` — eight checks, only db_integrity/migrations can fail. */
+export const DOCTOR_FIXTURE = Object.freeze({
+  ok: true,
+  scope: "mnemora-quipu",
+  checks: [
+    { name: "db_integrity", status: "ok", detail: "PRAGMA integrity_check returned ok" },
+    { name: "migrations", status: "ok", detail: "schema version 12 applied" },
+    { name: "stale_lock", status: "ok", detail: "no stale daemon lock" },
+    { name: "orphan_refs", status: "ok", detail: "0 orphan references" },
+    { name: "stuck_jobs", status: "ok", detail: "no sync job has been running past the window" },
+    { name: "engram", status: "ok", detail: "engram answered" },
+    { name: "context7", status: "ok", detail: "context7 answered" },
+    { name: "disk", status: "ok", detail: "12 GiB free" },
+  ],
+});
+
+/** Copy of {@link DOCTOR_FIXTURE} with named checks moved: `doctorFixture({ migrations: "fail" })`. */
+export function doctorFixture(overrides = {}) {
+  const checks = DOCTOR_FIXTURE.checks.map((check) =>
+    overrides[check.name] ? { ...check, status: overrides[check.name] } : { ...check },
+  );
+  return { ok: !checks.some((check) => check.status === "fail"), scope: DOCTOR_FIXTURE.scope, checks };
+}
+
+/** A reachable daemon whose graph is still empty (totals at zero, no sync yet). */
+export const EMPTY_SUMMARY_FIXTURE = Object.freeze({
+  scope: "mnemora-quipu",
+  totals: { facts: 0, nodes: 0, edges: 0, pending_reviews: 0 },
+  last_sync: null,
+});
+
 export function jsonResponse(data, status = 200) {
   return new Response(JSON.stringify(data), {
     status,
