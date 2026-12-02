@@ -37,13 +37,21 @@
 //! F4 (task T8 [S6→D15]) adds the read-only Engram reader — [`engram_reader`],
 //! compact search previews, D15 fail-closed promotion into `mq_episode_refs`,
 //! the evidence-orphan sweep (D25) and the migration-007 reader cursor (D28).
+//!
+//! F6 (task T10 [S16,S3]) adds the retrieval pipeline — [`query`], FTS5 lexical
+//! search, bounded graph expansion, reciprocal-rank fusion and the ACT-R
+//! salience term behind one `Budget` (D8, D12, D28-P4/P5) — and the
+//! `quipu_trace` core in [`trace`] that explains a fact's freshness verdict
+//! from its stored evidence and edges (D25).
 
 pub mod codegraph;
 pub mod engram_reader;
 pub mod gitmeta;
 pub mod knowledge;
+pub mod query;
 pub mod registry;
 pub mod scope;
 pub mod store;
+pub mod trace;
 
 pub use store::{Store, StoreError};

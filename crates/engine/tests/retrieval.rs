@@ -1,0 +1,1386 @@
+//! Integration tests for the F6 retrieval pipeline, `quipu_trace` and the
+//! D28-P5 budgets (task T10 [S16,S3]). Each test names the contract rule it
+//! covers:
+//!
+//! 1. migration 008 applies on top of 001-007 and backfills the FTS5 indexes
+//!    for rows captured before F6 (schema version 8);
+//! 2. the node index is kept by column-scoped triggers: insert, canonical-name
+//!    update, unrelated-column update, delete (trigram partial matching);
+//! 3. the fact and symbol indexes follow the same rules, including the NULL
+//!    `fact_text` guard and the two-column symbol identity;
+//! 4. lexical search is bm25-ordered, scope-isolated and row-budgeted;
+//! 5. graph expansion respects depth, the 1000-row cap and excludes closed
+//!    (invalidated / expired-window) edges;
+//! 6. `rrf_fuse` is standard k=60 reciprocal rank fusion with deterministic
+//!    ties;
+//! 7. `act_r_bonus` is the D12 formula with a compile-time alpha, monotone in
+//!    recency and total on no accesses;
+//! 8. `combined_rank` implements the documented weighted fusion: a lexical hit
+//!    beats a graph-only adjacency, agreement wins, salience is a tie-breaker;
+//! 9. `search` fuses node/fact/symbol hits inside one budget and records the
+//!    D27-PA5 access bookkeeping for returned facts;
+//! 10. the D28-P5 row/byte clamp: truncation marker, serialized payload under
+//!     the byte budget, and UTF-8-safe label previews;
+//! 11. `trace_fact` maps evidence rows to present / stale_source / orphan /
+//!     missing from current columns and renders the freshness verdict;
+//! 12. a fact with no evidence is honestly `needs_review` / `no_evidence`.
+//!
+//! Contracts: `docs/plan.md` §2 (D8, D12, D25, D28), §4; `odd/tasks/plan-v1.md`
+//! T10. Scratch state lives in the system temp dir, never inside the worktree.
+
+use std::path::PathBuf;
+
+use rusqlite::{Connection, OptionalExtension, params};
+use tempfile::{TempDir, tempdir};
+
+use engine::query::{self, Budget, HitKind, HitKey, LexicalHit};
+use engine::scope::ScopeId;
+use engine::store::Store;
+use engine::store::scope_bindings::ensure_scope;
+use engine::trace::{self, EvidenceState, Verdict};
+
+// ---------------------------------------------------------------------------
+// Fixtures
+// ---------------------------------------------------------------------------
+
+/// Fresh temp data dir + db path for one test (system temp dir, outside the
+/// worktree).
+fn temp_db() -> (TempDir, PathBuf) {
+    let dir = tempdir().expect("system temp dir");
+    let path = dir.path().join("mnemora.db");
+    (dir, path)
+}
+
+/// Open store on a fresh temp database; the `TempDir` guard keeps the scratch
+/// alive for the test body.
+fn open_store() -> (TempDir, Store) {
+    let (dir, path) = temp_db();
+    let store = Store::open(&path).expect("open");
+    (dir, store)
+}
+
+fn acme() -> ScopeId {
+    ScopeId::from_identity("acme", "/work/acme")
+}
+
+fn beta() -> ScopeId {
+    ScopeId::from_identity("beta", "/work/beta")
+}
+
+/// Integer `mq_scopes.id` channel every knowledge table uses.
+fn scope_row_id(store: &Store, scope: &ScopeId) -> i64 {
+    store.write(|tx| ensure_scope(tx, scope)).expect("scope row")
+}
+
+fn insert_node(store: &Store, scope_row: i64, name: &str) -> i64 {
+    store
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO mq_nodes (scope_id, node_type, canonical_name, normalized_name)
+                 VALUES (?1, 'technology', ?2, ?3)",
+                params![scope_row, name, name.to_lowercase()],
+            )?;
+            Ok(tx.last_insert_rowid())
+        })
+        .expect("insert node")
+}
+
+fn insert_fact(
+    store: &Store,
+    scope_row: i64,
+    subject: i64,
+    object: Option<i64>,
+    fact_text: Option<&str>,
+    freshness: &str,
+) -> i64 {
+    store
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO mq_facts
+                     (scope_id, subject_node_id, predicate, object_node_id, fact_text,
+                      confidence, derived_freshness)
+                 VALUES (?1, ?2, 'uses', ?3, ?4, 0.9, ?5)",
+                params![scope_row, subject, object, fact_text, freshness],
+            )?;
+            Ok(tx.last_insert_rowid())
+        })
+        .expect("insert fact")
+}
+
+fn insert_symbol(store: &Store, scope: &ScopeId, path: &str, name: &str, qualified: &str) -> i64 {
+    let canonical = scope.to_string();
+    store
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO mq_files (scope_id, path, content_hash, language, size)
+                 VALUES (?1, ?2, 'h', 'typescript', 1)",
+                params![canonical, path],
+            )?;
+            let file_id = tx.last_insert_rowid();
+            tx.execute(
+                "INSERT INTO mq_code_symbols
+                     (scope_id, file_id, kind, name, qualified_name, body_hash,
+                      start_line, end_line, start_col, end_col)
+                 VALUES (?1, ?2, 'function', ?3, ?4, 'bh', 1, 2, 0, 5)",
+                params![canonical, file_id, name, qualified],
+            )?;
+            Ok(tx.last_insert_rowid())
+        })
+        .expect("insert symbol")
+}
+
+fn insert_source(store: &Store, scope_row: i64, uri: &str, content_hash: &str) -> i64 {
+    store
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO mq_sources (scope_id, source_type, uri, content_hash)
+                 VALUES (?1, 'file', ?2, ?3)",
+                params![scope_row, uri, content_hash],
+            )?;
+            Ok(tx.last_insert_rowid())
+        })
+        .expect("insert source")
+}
+
+fn insert_source_version(store: &Store, source_id: i64, content_hash: &str) {
+    store
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO mq_source_versions (source_id, content_hash, version_label)
+                 VALUES (?1, ?2, 'v1')",
+                params![source_id, content_hash],
+            )
+        })
+        .expect("insert source version");
+}
+
+fn insert_evidence(
+    store: &Store,
+    fact_id: i64,
+    source: Option<i64>,
+    episode_ref: Option<i64>,
+    locator: Option<&str>,
+    role: &str,
+) {
+    store
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO mq_fact_evidence
+                     (fact_id, source_id, episode_ref_id, evidence_kind, source_locator, role)
+                 VALUES (?1, ?2, ?3, 'note', ?4, ?5)",
+                params![
+                    fact_id,
+                    source,
+                    episode_ref.map(|id| id.to_string()),
+                    locator,
+                    role
+                ],
+            )
+        })
+        .expect("insert evidence");
+}
+
+fn insert_edge(
+    store: &Store,
+    scope_row: i64,
+    source: i64,
+    target: i64,
+    relation: &str,
+    invalidated_at: Option<&str>,
+    valid_to: Option<&str>,
+) {
+    store
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO mq_edges
+                     (scope_id, source_node_id, target_node_id, relation_type, provenance,
+                      confidence, status, invalidated_at, valid_to)
+                 VALUES (?1, ?2, ?3, ?4, 'curated', 1.0, 'active', ?5, ?6)",
+                params![scope_row, source, target, relation, invalidated_at, valid_to],
+            )
+        })
+        .expect("insert edge");
+}
+
+/// Row count of one table. Test-only trusted literals.
+fn count(store: &Store, table: &'static str) -> i64 {
+    store
+        .with_connection(|conn| {
+            conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+        })
+        .expect("count rows")
+}
+
+/// Stored DDL of one trigger (`sqlite_master.sql`) — the schema-side proof that
+/// a trigger is column-scoped.
+fn trigger_sql(store: &Store, name: &str) -> String {
+    store
+        .with_connection(|conn| {
+            conn.query_row(
+                "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = ?1",
+                params![name],
+                |r| r.get(0),
+            )
+        })
+        .expect("trigger sql")
+}
+
+/// `mq_scope_bindings`-style row id lookup for the raw FTS assertions.
+fn fts_matches(store: &Store, table: &'static str, term: &str) -> Vec<i64> {
+    store
+        .with_connection(|conn| {
+            let mut stmt = conn.prepare(&format!(
+                "SELECT rowid FROM {table} WHERE {table} MATCH ?1 ORDER BY rowid"
+            ))?;
+            let rows = stmt
+                .query_map(params![format!("\"{term}\"")], |r| r.get::<_, i64>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        })
+        .expect("query fts table")
+}
+
+fn lexical(store: &Store, scope_row: i64, term: &str, budget: &Budget) -> Vec<LexicalHit> {
+    store
+        .with_connection(|conn| query::lexical(conn, scope_row, term, budget))
+        .expect("lexical search")
+}
+
+fn ids(hits: &[LexicalHit]) -> Vec<HitKey> {
+    hits.iter().map(|hit| hit.key).collect()
+}
+
+fn assert_close(actual: f64, expected: f64) {
+    assert!(
+        (actual - expected).abs() < 1e-12,
+        "expected {expected} (got {actual})"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Migration 008 (F6 indexes)
+// ---------------------------------------------------------------------------
+
+/// The three FTS5 indexes are created by migration 008 on top of a 001-007
+/// database, and — because a fresh FTS table starts empty — every row captured
+/// before F6 is backfilled into it. Without the backfill a search would
+/// silently miss all pre-F6 knowledge.
+#[test]
+fn migration_008_lands_on_top_of_007_and_backfills_prior_rows() {
+    const PRIOR_MIGRATIONS: &[(i64, &str, &str)] = &[
+        (
+            1,
+            "001_initial_tables",
+            include_str!("../src/store/migrations/001_initial_tables.sql"),
+        ),
+        (
+            2,
+            "002_scope_bindings",
+            include_str!("../src/store/migrations/002_scope_bindings.sql"),
+        ),
+        (
+            3,
+            "003_freshness_lifecycle",
+            include_str!("../src/store/migrations/003_freshness_lifecycle.sql"),
+        ),
+        (
+            4,
+            "004_knowledge_identity",
+            include_str!("../src/store/migrations/004_knowledge_identity.sql"),
+        ),
+        (
+            5,
+            "005_code_graph",
+            include_str!("../src/store/migrations/005_code_graph.sql"),
+        ),
+        (
+            6,
+            "006_registry",
+            include_str!("../src/store/migrations/006_registry.sql"),
+        ),
+        (
+            7,
+            "007_engram_reader",
+            include_str!("../src/store/migrations/007_engram_reader.sql"),
+        ),
+    ];
+
+    let (_dir, path) = temp_db();
+    let canonical = acme().to_string();
+
+    // Pre-existing 007 database: every prior migration applied by hand plus
+    // the rows a running F1-F4 install would already hold.
+    let conn = Connection::open(&path).expect("open raw db");
+    for (version, name, sql) in PRIOR_MIGRATIONS {
+        conn.execute_batch(sql).expect("apply prior migration");
+        conn.execute(
+            "INSERT INTO mq_schema_migrations (version, name) VALUES (?1, ?2)",
+            params![version, name],
+        )
+        .expect("record prior migration");
+    }
+    conn.execute(
+        "INSERT INTO mq_scopes (owner_user_id, visibility_policy, sync_policy, scope_id)
+         VALUES ('user-a', 'private', 'local', ?1)",
+        params![canonical],
+    )
+    .expect("seed scope");
+    conn.execute(
+        "INSERT INTO mq_nodes (scope_id, node_type, canonical_name, normalized_name)
+         VALUES (1, 'technology', 'PreExistingNode', 'preexistingnode')",
+        [],
+    )
+    .expect("seed node");
+    conn.execute(
+        "INSERT INTO mq_facts (scope_id, subject_node_id, predicate, fact_text, confidence)
+         VALUES (1, 1, 'uses', 'pre-existing fact about auth', 0.9)",
+        [],
+    )
+    .expect("seed fact");
+    conn.execute(
+        "INSERT INTO mq_files (scope_id, path, content_hash, language, size)
+         VALUES (?1, 'src/legacy.ts', 'h', 'typescript', 1)",
+        params![canonical],
+    )
+    .expect("seed file");
+    conn.execute(
+        "INSERT INTO mq_code_symbols
+             (scope_id, file_id, kind, name, qualified_name, body_hash,
+              start_line, end_line, start_col, end_col)
+         VALUES (?1, 1, 'function', 'legacyGuard', 'src/legacy.ts#legacyGuard', 'bh', 1, 2, 0, 5)",
+        params![canonical],
+    )
+    .expect("seed symbol");
+    drop(conn);
+
+    let store = Store::open(&path).expect("open upgrades the database");
+    assert_eq!(store.schema_version().expect("schema version"), 8);
+    let (migrations, recorded, indexes, triggers) = store
+        .with_connection(|conn| {
+            let migrations: i64 =
+                conn.query_row("SELECT COUNT(*) FROM mq_schema_migrations", [], |r| r.get(0))?;
+            let recorded: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM mq_schema_migrations WHERE version = 8 AND name = '008_retrieval'",
+                [],
+                |r| r.get(0),
+            )?;
+            let indexes: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM sqlite_master
+                 WHERE type = 'table'
+                   AND name IN ('mq_nodes_fts','mq_facts_fts','mq_code_symbols_fts')",
+                [],
+                |r| r.get(0),
+            )?;
+            let triggers: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM sqlite_master
+                 WHERE type = 'trigger'
+                   AND name IN ('mq_nodes_fts_ai','mq_nodes_fts_au','mq_nodes_fts_ad',
+                                'mq_facts_fts_ai','mq_facts_fts_au','mq_facts_fts_ad',
+                                'mq_code_symbols_fts_ai','mq_code_symbols_fts_au',
+                                'mq_code_symbols_fts_ad')",
+                [],
+                |r| r.get(0),
+            )?;
+            Ok((migrations, recorded, indexes, triggers))
+        })
+        .expect("inspect retrieval schema");
+    assert_eq!(migrations, 8, "001 through 008 are each recorded once");
+    assert_eq!(recorded, 1, "migration 008 is recorded under its own name");
+    assert_eq!(indexes, 3, "the three FTS5 virtual tables exist");
+    assert_eq!(triggers, 9, "each index has insert/update/delete triggers");
+
+    // Backfill rule: rows captured before F6 are searchable immediately.
+    assert_eq!(
+        ids(&lexical(&store, 1, "ExistingNod", &Budget::default())),
+        vec![HitKey {
+            kind: HitKind::Node,
+            id: 1
+        }],
+        "a pre-F6 node is backfilled into the node index"
+    );
+    assert_eq!(
+        ids(&lexical(&store, 1, "pre-existing fact", &Budget::default())),
+        vec![HitKey {
+            kind: HitKind::Fact,
+            id: 1
+        }],
+        "a pre-F6 fact is backfilled into the fact index"
+    );
+    assert_eq!(
+        ids(&lexical(&store, 1, "legacyGuard", &Budget::default())),
+        vec![HitKey {
+            kind: HitKind::Symbol,
+            id: 1
+        }],
+        "a pre-F6 symbol is backfilled into the symbol index"
+    );
+    store.close().expect("close");
+}
+
+// ---------------------------------------------------------------------------
+// FTS5 triggers (column-scoped; trigram partial matching)
+// ---------------------------------------------------------------------------
+
+/// The node index follows `mq_nodes` through its triggers: a new node is
+/// searchable by a partial trigram, renaming updates exactly that index row
+/// (old term gone, new term present), an unrelated-column update leaves the
+/// index untouched, and deleting the node evicts the term.
+#[test]
+fn node_fts_triggers_are_column_scoped() {
+    let (_dir, store) = open_store();
+    let scope_row = scope_row_id(&store, &acme());
+    let node = insert_node(&store, scope_row, "PostgresAdapter");
+
+    assert_eq!(
+        fts_matches(&store, "mq_nodes_fts", "gres"),
+        vec![node],
+        "trigram tokenizer matches a substring inside the name"
+    );
+
+    // The cited claude-mem lesson is a DDL property: the update trigger names
+    // the indexed column, so unrelated updates cannot churn (or lose) the row.
+    let update_trigger = trigger_sql(&store, "mq_nodes_fts_au");
+    assert!(
+        update_trigger.contains("UPDATE OF canonical_name"),
+        "update trigger must be column-scoped, got: {update_trigger}"
+    );
+
+    store
+        .write(|tx| {
+            tx.execute(
+                "UPDATE mq_nodes SET canonical_name = 'RenamedThing' WHERE id = ?1",
+                params![node],
+            )
+        })
+        .expect("rename node");
+    assert!(
+        fts_matches(&store, "mq_nodes_fts", "gres").is_empty(),
+        "the old name must leave the index on rename"
+    );
+    assert_eq!(
+        fts_matches(&store, "mq_nodes_fts", "amedT"),
+        vec![node],
+        "the new name is indexed under the same rowid"
+    );
+
+    store
+        .write(|tx| {
+            tx.execute(
+                "UPDATE mq_nodes SET summary = 'unrelated edit' WHERE id = ?1",
+                params![node],
+            )
+        })
+        .expect("edit unrelated column");
+    assert_eq!(
+        fts_matches(&store, "mq_nodes_fts", "amedT"),
+        vec![node],
+        "a non-indexed column update must not disturb the index entry"
+    );
+
+    store
+        .write(|tx| tx.execute("DELETE FROM mq_nodes WHERE id = ?1", params![node]))
+        .expect("delete node");
+    assert!(
+        fts_matches(&store, "mq_nodes_fts", "amedT").is_empty(),
+        "the delete trigger evicts the term"
+    );
+    assert_eq!(count(&store, "mq_nodes_fts"), 0, "no orphaned index row remains");
+    store.close().expect("close");
+}
+
+/// The fact and symbol indexes follow the same column-scoped discipline, with
+/// the two extra rules the base tables demand: a NULL `fact_text` is never
+/// indexed (and a NULL transition evicts the old text), and the symbol index
+/// covers both halves of the D13 identity (`name` + `qualified_name`).
+#[test]
+fn fact_and_symbol_fts_index_and_match() {
+    let (_dir, store) = open_store();
+    let scope = acme();
+    let scope_row = scope_row_id(&store, &scope);
+    let subject = insert_node(&store, scope_row, "SQLite");
+
+    let indexed_fact = insert_fact(
+        &store,
+        scope_row,
+        subject,
+        None,
+        Some("SQLite persists facts"),
+        "active",
+    );
+    let textless_fact = insert_fact(&store, scope_row, subject, None, None, "active");
+    assert_eq!(
+        count(&store, "mq_facts_fts"),
+        1,
+        "a NULL fact_text occupies no index row"
+    );
+    assert_eq!(
+        fts_matches(&store, "mq_facts_fts", "persis"),
+        vec![indexed_fact],
+        "the rendered fact sentence is searchable"
+    );
+    assert!(
+        trigger_sql(&store, "mq_facts_fts_au").contains("UPDATE OF fact_text"),
+        "fact update trigger is column-scoped"
+    );
+
+    // text -> NULL evicts, NULL -> text indexes: the same rowid comes and goes.
+    store
+        .write(|tx| {
+            tx.execute(
+                "UPDATE mq_facts SET fact_text = NULL WHERE id = ?1",
+                params![indexed_fact],
+            )
+        })
+        .expect("clear fact text");
+    assert_eq!(count(&store, "mq_facts_fts"), 0, "cleared text leaves the index");
+    store
+        .write(|tx| {
+            tx.execute(
+                "UPDATE mq_facts SET fact_text = 'DuckDB persists facts' WHERE id = ?1",
+                params![indexed_fact],
+            )
+        })
+        .expect("restore fact text");
+    assert_eq!(
+        fts_matches(&store, "mq_facts_fts", "persis"),
+        vec![indexed_fact],
+        "a new fact_text is indexed again"
+    );
+    assert_eq!(
+        count(&store, "mq_facts_fts"),
+        1,
+        "the textless fact still holds no index row"
+    );
+    let _ = textless_fact;
+
+    // Symbols: both identity halves are indexed and separately maintained.
+    let symbol = insert_symbol(&store, &scope, "src/auth.ts", "authGuard", "src/auth.ts#authGuard");
+    assert_eq!(
+        fts_matches(&store, "mq_code_symbols_fts", "authG"),
+        vec![symbol],
+        "the short symbol name is searchable"
+    );
+    assert_eq!(
+        fts_matches(&store, "mq_code_symbols_fts", "auth.ts#"),
+        vec![symbol],
+        "the qualified name is searchable"
+    );
+    assert!(
+        trigger_sql(&store, "mq_code_symbols_fts_au").contains("UPDATE OF name, qualified_name"),
+        "symbol update trigger covers both indexed columns"
+    );
+
+    store
+        .write(|tx| {
+            tx.execute(
+                "UPDATE mq_code_symbols SET qualified_name = 'src/session.ts#authGuard' WHERE id = ?1",
+                params![symbol],
+            )
+        })
+        .expect("rename symbol file");
+    assert!(
+        fts_matches(&store, "mq_code_symbols_fts", "auth.ts#").is_empty(),
+        "the previous qualified name leaves the index"
+    );
+    assert_eq!(
+        fts_matches(&store, "mq_code_symbols_fts", "session.ts"),
+        vec![symbol],
+        "the new qualified name is indexed"
+    );
+    assert_eq!(
+        fts_matches(&store, "mq_code_symbols_fts", "authG"),
+        vec![symbol],
+        "the short name half is unchanged by the qualified-name edit"
+    );
+
+    store
+        .write(|tx| tx.execute("DELETE FROM mq_code_symbols WHERE id = ?1", params![symbol]))
+        .expect("delete symbol");
+    assert_eq!(
+        count(&store, "mq_code_symbols_fts"),
+        0,
+        "the symbol delete trigger evicts both columns"
+    );
+    store.close().expect("close");
+}
+
+// ---------------------------------------------------------------------------
+// lexical search
+// ---------------------------------------------------------------------------
+
+/// Lexical search returns bm25 ranks (best first) inside the row budget, only
+/// from the requested scope, and honestly returns nothing for terms the
+/// trigram index cannot represent (fewer than 3 characters).
+#[test]
+fn lexical_returns_ranked_rows_within_budget() {
+    let (_dir, store) = open_store();
+    let scope = acme();
+    let scope_row = scope_row_id(&store, &scope);
+
+    // bm25 rewards the shorter document among equally frequent matches, so
+    // the long name is inserted first (id order must not decide the ranking).
+    let long = insert_node(&store, scope_row, "auth-service-endpoint-handler");
+    for filler in ["unrelated-one", "unrelated-two", "third-other", "fourth-other"] {
+        insert_node(&store, scope_row, filler);
+    }
+    let short = insert_node(&store, scope_row, "auth");
+
+    let hits = lexical(&store, scope_row, "auth", &Budget::default());
+    assert_eq!(
+        ids(&hits),
+        vec![
+            HitKey {
+                kind: HitKind::Node,
+                id: short
+            },
+            HitKey {
+                kind: HitKind::Node,
+                id: long
+            }
+        ],
+        "bm25 ranks the shorter matching name first"
+    );
+    assert!(
+        hits[0].bm25 <= hits[1].bm25,
+        "FTS5 bm25 is ascending when more relevant: {:?}",
+        hits.iter().map(|h| h.bm25).collect::<Vec<_>>()
+    );
+    assert_eq!(hits[0].label, "auth", "the label is the stored canonical name");
+
+    // Row budget: one row is the whole page, best first.
+    let tight = Budget {
+        max_rows: 1,
+        ..Budget::default()
+    };
+    assert_eq!(ids(&lexical(&store, scope_row, "auth", &tight)), vec![hits[0].key]);
+
+    // Scope discipline (T2): another scope's name never leaks into the page.
+    let beta_row = scope_row_id(&store, &beta());
+    insert_node(&store, beta_row, "auth");
+    assert_eq!(
+        lexical(&store, scope_row, "auth", &Budget::default()).len(),
+        2,
+        "the other scope's node stays out of this page"
+    );
+
+    // Case-insensitive by tokenizer, and a <3-character term has no trigrams.
+    assert_eq!(lexical(&store, scope_row, "AUTH", &Budget::default()).len(), 2);
+    assert!(
+        lexical(&store, scope_row, "au", &Budget::default()).is_empty(),
+        "the trigram tokenizer cannot represent a 2-character term"
+    );
+    // FTS5 operators in user text are data, never syntax: stripping the quotes
+    // keeps the term a plain phrase instead of a syntax error or a wider query.
+    assert_eq!(
+        lexical(&store, scope_row, "au\"th\"", &Budget::default()).len(),
+        2,
+        "quotes in the term cannot escape the phrase wrapper"
+    );
+    store.close().expect("close");
+}
+
+// ---------------------------------------------------------------------------
+// graph expansion
+// ---------------------------------------------------------------------------
+
+/// Graph expansion walks `mq_edges` breadth-first from one node: it stops at
+/// the requested depth, reports the shortest depth per node, never crosses an
+/// invalidated edge or a closed validity window, and is capped at 1000 rows.
+#[test]
+fn graph_neighbors_respects_depth_cap_and_closed_edges() {
+    let (_dir, store) = open_store();
+    let scope_row = scope_row_id(&store, &acme());
+
+    let a = insert_node(&store, scope_row, "node-a");
+    let b = insert_node(&store, scope_row, "node-b");
+    let c = insert_node(&store, scope_row, "node-c");
+    let d = insert_node(&store, scope_row, "node-d");
+    let invalidated = insert_node(&store, scope_row, "node-invalidated");
+    let closed = insert_node(&store, scope_row, "node-closed");
+
+    insert_edge(&store, scope_row, a, b, "relates_to", None, None);
+    insert_edge(&store, scope_row, b, c, "relates_to", None, None);
+    insert_edge(&store, scope_row, c, d, "relates_to", None, None);
+    insert_edge(
+        &store,
+        scope_row,
+        a,
+        invalidated,
+        "relates_to",
+        Some("2026-01-01T00:00:00.000Z"),
+        None,
+    );
+    insert_edge(
+        &store,
+        scope_row,
+        a,
+        closed,
+        "relates_to",
+        None,
+        Some("2020-01-01T00:00:00.000Z"),
+    );
+
+    let walk = |depth: usize| {
+        store
+            .with_connection(|conn| query::graph_neighbors(conn, scope_row, a, depth))
+            .expect("graph neighbors")
+    };
+
+    let one = walk(1);
+    assert_eq!(
+        one.iter().map(|h| (h.node_id, h.depth)).collect::<Vec<_>>(),
+        vec![(b, 1)]
+    );
+    let two = walk(2);
+    assert_eq!(
+        two.iter().map(|h| (h.node_id, h.depth)).collect::<Vec<_>>(),
+        vec![(b, 1), (c, 2)],
+        "depth 2 reaches the grandchild, nearest first"
+    );
+    let three = walk(3);
+    assert_eq!(
+        three.iter().map(|h| (h.node_id, h.depth)).collect::<Vec<_>>(),
+        vec![(b, 1), (c, 2), (d, 3)]
+    );
+    assert_eq!(three[2].label, "node-d", "the neighbor label comes from mq_nodes");
+    assert!(
+        three.iter().all(|h| h.node_id != invalidated && h.node_id != closed),
+        "invalidated edges and closed validity windows are not traversed"
+    );
+    assert!(walk(0).is_empty(), "depth 0 reaches nothing");
+
+    // Row cap (D13 traversal cap): a hub with more neighbors than the cap
+    // returns exactly 1000 regardless of depth.
+    let hub = insert_node(&store, scope_row, "cap-hub");
+    store
+        .write(|tx| {
+            for index in 0..1040 {
+                tx.execute(
+                    "INSERT INTO mq_nodes (scope_id, node_type, canonical_name, normalized_name)
+                     VALUES (?1, 'technology', ?2, ?3)",
+                    params![
+                        scope_row,
+                        format!("cap-target-{index:04}"),
+                        format!("cap-target-{index:04}")
+                    ],
+                )?;
+                let target = tx.last_insert_rowid();
+                tx.execute(
+                    "INSERT INTO mq_edges
+                         (scope_id, source_node_id, target_node_id, relation_type,
+                          provenance, confidence, status)
+                     VALUES (?1, ?2, ?3, 'relates_to', 'curated', 1.0, 'active')",
+                    params![scope_row, hub, target],
+                )?;
+            }
+            Ok(())
+        })
+        .expect("seed cap fixture");
+    let capped = store
+        .with_connection(|conn| query::graph_neighbors(conn, scope_row, hub, 2))
+        .expect("capped neighbors");
+    assert_eq!(
+        capped.len(),
+        query::consts::GRAPH_ROW_CAP,
+        "the traversal is capped at 1000 rows"
+    );
+    assert!(capped.iter().all(|h| h.depth == 1), "all neighbors are direct");
+    store.close().expect("close");
+}
+
+// ---------------------------------------------------------------------------
+// pure ranking functions
+// ---------------------------------------------------------------------------
+
+/// `rrf_fuse` is standard reciprocal rank fusion at k=60: each list
+/// contributes `1/(k + rank)` (rank starts at 1), a repeated id inside one
+/// list counts once, and equal scores break by id ascending.
+#[test]
+fn rrf_fuse_is_standard_k60_with_deterministic_ties() {
+    assert_eq!(query::consts::RRF_K, 60.0, "k is the compile-time constant");
+
+    let fused = query::rrf_fuse(&[1i64, 2, 3], &[2i64, 3, 4]);
+    let order: Vec<i64> = fused.iter().map(|(id, _)| *id).collect();
+    assert_eq!(order, vec![2, 3, 1, 4], "fused order is by descending score");
+    assert_close(fused[0].1, 1.0 / 62.0 + 1.0 / 61.0);
+    assert_close(fused[1].1, 1.0 / 63.0 + 1.0 / 62.0);
+    assert_close(fused[2].1, 1.0 / 61.0);
+    assert_close(fused[3].1, 1.0 / 63.0);
+
+    // Deterministic tie: both ids appear once, in different lists, at rank 1.
+    let tie = query::rrf_fuse(&[7i64], &[3i64]);
+    assert_eq!(
+        tie.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+        vec![3, 7],
+        "equal scores are ordered by id ascending"
+    );
+    assert_close(tie[0].1, 1.0 / 61.0);
+    assert_close(tie[1].1, 1.0 / 61.0);
+
+    // A repeated id inside one list is not counted twice.
+    let repeated = query::rrf_fuse(&[5i64, 5, 5], &[]);
+    assert_eq!(repeated.len(), 1);
+    assert_close(repeated[0].1, 1.0 / 61.0);
+    assert!(query::rrf_fuse::<i64>(&[], &[]).is_empty());
+}
+
+/// `act_r_bonus` is the D12 formula
+/// `ln(1 + age^-0.5 + ALPHA * Σ age_k^-0.5)` with ages in days from the
+/// recorded access timestamps, a fixed compile-time alpha, recency monotonicity
+/// and a hard zero when nothing was ever accessed.
+#[test]
+fn act_r_bonus_is_the_d12_formula_with_fixed_alpha() {
+    let now = "2026-12-01T00:00:00.000Z";
+    let alpha = query::consts::ACT_R_ALPHA;
+    assert_eq!(alpha, 0.5, "alpha is the fixed compile-time constant");
+
+    assert_eq!(
+        query::act_r_bonus(&[], now),
+        0.0,
+        "no recorded access means no salience"
+    );
+
+    let week = vec!["2026-11-24T00:00:00.000Z".to_owned()];
+    let expected = (1.0 + 7f64.powf(-0.5) + alpha * 7f64.powf(-0.5)).ln();
+    assert_close(query::act_r_bonus(&week, now), expected);
+    assert_close(
+        query::act_r_bonus(&week.clone(), now),
+        query::act_r_bonus(&week, now),
+    );
+
+    // Two accesses: the newest age is the scalar term, both ages are summed.
+    let two = vec![
+        "2026-11-24T00:00:00.000Z".to_owned(),
+        "2026-11-01T00:00:00.000Z".to_owned(),
+    ];
+    let expected_two =
+        (1.0 + 7f64.powf(-0.5) + alpha * (7f64.powf(-0.5) + 30f64.powf(-0.5))).ln();
+    assert_close(query::act_r_bonus(&two, now), expected_two);
+
+    // Older record -> lower salience.
+    let month = vec!["2026-11-01T00:00:00.000Z".to_owned()];
+    assert!(
+        query::act_r_bonus(&month, now) < query::act_r_bonus(&week, now),
+        "an older access set must score lower"
+    );
+
+    // Clock skew: an access stamped after `now` clamps to zero age (1 ms
+    // floor) instead of producing a NaN/infinite score.
+    let future = vec!["2027-01-01T00:00:00.000Z".to_owned()];
+    let skew = query::act_r_bonus(&future, now);
+    assert!(skew.is_finite() && skew > 0.0, "skewed age stays finite: {skew}");
+
+    // Unparseable timestamps are ignored, never guessed.
+    assert_eq!(query::act_r_bonus(&["not-a-timestamp".to_owned()], now), 0.0);
+    assert_eq!(query::act_r_bonus(&[], "also-not-a-time"), 0.0);
+    // Offsets and malformed fractions are not the storage shape: a timestamp
+    // that is not exactly RFC3339 UTC-millis contributes no age, and a
+    // multi-byte string must not panic the parser.
+    for rejected in [
+        "2026-12-01T00:00:00.000+01:00",
+        "2026-12-01T00:00:00.Z",
+        "2ü26-12-01T00:00:00.000Z",
+    ] {
+        assert_eq!(
+            query::act_r_bonus(&[rejected.to_owned()], now),
+            0.0,
+            "unparseable timestamp {rejected:?} contributes no age"
+        );
+    }
+}
+
+/// `combined_rank` is the documented product fusion:
+/// `LEXICAL/(k+rank_lex) + GRAPH/(k+rank_graph) + SALIENCE * normalized_bonus`.
+/// A lexical hit outranks a graph-only adjacency at the same rank, agreement
+/// beats either signal alone, and the salience term is small enough to be a
+/// tie-breaker (it can never invert two adjacent ranks).
+#[test]
+fn combined_rank_weights_lexical_above_graph_and_keeps_salience_small() {
+    assert_eq!(query::consts::LEXICAL_WEIGHT, 1.0);
+    assert_eq!(query::consts::GRAPH_WEIGHT, 0.5);
+
+    let ranked = query::combined_rank(&[1i64, 2], &[3i64, 4], &[]);
+    assert_eq!(
+        ranked.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+        vec![1, 2, 3, 4],
+        "a lexical hit beats a graph-only adjacency at the same rank"
+    );
+    assert_close(ranked[0].1, 1.0 / 61.0);
+    assert_close(ranked[1].1, 1.0 / 62.0);
+    assert_close(ranked[2].1, 0.5 / 61.0);
+    assert_close(ranked[3].1, 0.5 / 62.0);
+
+    // Agreement: a hit found by both signals outranks any single-signal hit.
+    let agreement = query::combined_rank(&[1i64, 2], &[2i64], &[]);
+    assert_eq!(agreement[0].0, 2, "lexical+graph agreement wins");
+    assert_close(agreement[0].1, 1.0 / 62.0 + 0.5 / 61.0);
+
+    // Salience is normalized to 0..1 and weighted by a constant below the
+    // smallest adjacent-rank gap (1/61 - 1/62), so it only breaks near-ties.
+    let with_bonus = query::combined_rank(&[1i64, 2], &[], &[(2, 1000.0)]);
+    assert_eq!(
+        with_bonus.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+        vec![1, 2],
+        "a saturated salience bonus cannot invert adjacent lexical ranks"
+    );
+    let delta = with_bonus[1].1 - 1.0 / 62.0;
+    assert!(delta > 0.0, "the bonus is actually added");
+    assert!(
+        delta <= query::consts::SALIENCE_WEIGHT + 1e-12,
+        "normalized bonus contributes at most SALIENCE_WEIGHT: {delta}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// search (fusion + bookkeeping + budgets)
+// ---------------------------------------------------------------------------
+
+/// End-to-end search: one scope with a node, a fact and a symbol all matching
+/// the term returns all three within the default budget, serializes to the
+/// budgeted payload, and records the D27-PA5 access bookkeeping for returned
+/// facts (never for nodes or symbols).
+#[test]
+fn search_fuses_knowledge_and_code_hits_and_records_access() {
+    let (_dir, store) = open_store();
+    let scope = acme();
+    let scope_row = scope_row_id(&store, &scope);
+
+    let node = insert_node(&store, scope_row, "AuthService");
+    let fact = insert_fact(
+        &store,
+        scope_row,
+        node,
+        None,
+        Some("auth service signs tokens"),
+        "active",
+    );
+    let symbol = insert_symbol(
+        &store,
+        &scope,
+        "src/auth.ts",
+        "authGuard",
+        "src/auth.ts#authGuard",
+    );
+
+    let report = store
+        .write(|tx| query::search(tx, scope_row, &Budget::default(), "auth"))
+        .expect("search");
+    let keys: Vec<HitKey> = report.rows.iter().map(|row| row.key).collect();
+    assert!(
+        keys.contains(&HitKey {
+            kind: HitKind::Node,
+            id: node
+        }),
+        "the node is returned: {keys:?}"
+    );
+    assert!(
+        keys.contains(&HitKey {
+            kind: HitKind::Fact,
+            id: fact
+        }),
+        "the fact is returned: {keys:?}"
+    );
+    assert!(
+        keys.contains(&HitKey {
+            kind: HitKind::Symbol,
+            id: symbol
+        }),
+        "the symbol is returned: {keys:?}"
+    );
+    assert!(!report.truncated, "everything fits the default budget");
+    assert!(
+        report.rows.len() <= Budget::default().max_rows,
+        "row budget respected"
+    );
+    let payload = report.to_json();
+    assert_eq!(payload.len(), report.bytes, "reported bytes are the payload size");
+    assert!(
+        payload.len() <= Budget::default().max_bytes,
+        "byte budget respected: {} bytes",
+        payload.len()
+    );
+    let fact_row = report
+        .rows
+        .iter()
+        .find(|row| row.key == HitKey {
+            kind: HitKind::Fact,
+            id: fact,
+        })
+        .expect("fact row");
+    assert_eq!(
+        fact_row.label, "auth service signs tokens",
+        "the fact row carries the stored sentence as its preview"
+    );
+
+    // D27-PA5: a returned fact gained exactly one access timestamp; the node
+    // and symbol (no access log in the schema) gained nothing.
+    assert_eq!(count(&store, "mq_access_log"), 1);
+    let accessed: i64 = store
+        .with_connection(|conn| {
+            conn.query_row(
+                "SELECT COUNT(*) FROM mq_access_log WHERE fact_id = ?1",
+                params![fact],
+                |r| r.get(0),
+            )
+        })
+        .expect("count access rows");
+    assert_eq!(accessed, 1, "only the returned fact is bookkept");
+
+    // A second call sees the recorded access without duplicating the row set.
+    let again = store
+        .write(|tx| query::search(tx, scope_row, &Budget::default(), "auth"))
+        .expect("second search");
+    assert_eq!(again.rows.len(), report.rows.len());
+    assert_eq!(count(&store, "mq_access_log"), 2, "each read appends one access");
+
+    // A term that matches nothing is an empty page, not an error.
+    let empty = store
+        .write(|tx| query::search(tx, scope_row, &Budget::default(), "zzzznotfound"))
+        .expect("empty search");
+    assert!(empty.rows.is_empty());
+    assert!(!empty.truncated);
+    assert_eq!(empty.to_json(), "[]");
+
+    // Freshness gate (D25): an expired fact is not retrievable, the node stays.
+    store
+        .write(|tx| {
+            tx.execute(
+                "UPDATE mq_facts SET derived_freshness = 'expired' WHERE id = ?1",
+                params![fact],
+            )
+        })
+        .expect("expire fact");
+    let after = store
+        .write(|tx| query::search(tx, scope_row, &Budget::default(), "auth"))
+        .expect("search after expiry");
+    assert!(
+        after.rows.iter().all(|row| row.key != HitKey {
+            kind: HitKind::Fact,
+            id: fact
+        }),
+        "expired facts leave lexical retrieval (no auto-delete, S9)"
+    );
+    assert_eq!(count(&store, "mq_facts"), 1, "expiry never deletes the fact");
+    store.close().expect("close");
+}
+
+/// D28-P5 budget enforcement: with 1000 matching facts a default call returns
+/// exactly `max_rows` rows with a truncation marker and a serialized payload
+/// under `max_bytes`; a tight byte budget returns fewer rows and stays under
+/// it; a zero row budget returns nothing; and long multi-byte labels are
+/// previewed on a character boundary (UTF-8 safe).
+#[test]
+fn search_honors_row_and_byte_budgets_with_truncation_marker() {
+    let (_dir, store) = open_store();
+    let scope_row = scope_row_id(&store, &acme());
+
+    let hub = insert_node(&store, scope_row, "auth-hub");
+    store
+        .write(|tx| {
+            for index in 0..1000 {
+                tx.execute(
+                    "INSERT INTO mq_facts
+                         (scope_id, subject_node_id, predicate, fact_text, confidence)
+                     VALUES (?1, ?2, 'mentions', ?3, 0.9)",
+                    params![scope_row, hub, format!("auth fact number {index:04}")],
+                )?;
+            }
+            Ok(())
+        })
+        .expect("seed 1000 facts");
+
+    let default_budget = Budget::default();
+    let report = store
+        .write(|tx| query::search(tx, scope_row, &default_budget, "auth"))
+        .expect("default search");
+    assert_eq!(
+        report.rows.len(),
+        default_budget.max_rows,
+        "the row budget is exactly what a page holds"
+    );
+    assert!(report.truncated, "more matches existed than the page could hold");
+    let payload = report.to_json();
+    assert_eq!(payload.len(), report.bytes);
+    assert!(
+        payload.len() <= default_budget.max_bytes,
+        "serialized payload stays under the byte budget: {} bytes",
+        payload.len()
+    );
+
+    let tight = Budget {
+        max_bytes: 400,
+        max_rows: 25,
+    };
+    let report = store
+        .write(|tx| query::search(tx, scope_row, &tight, "auth"))
+        .expect("tight search");
+    assert!(
+        report.rows.len() < tight.max_rows,
+        "the byte budget binds before the row budget: {} rows",
+        report.rows.len()
+    );
+    assert!(report.truncated);
+    assert!(
+        report.to_json().len() <= tight.max_bytes,
+        "tight payload: {} bytes",
+        report.to_json().len()
+    );
+
+    let zero = Budget {
+        max_bytes: 8192,
+        max_rows: 0,
+    };
+    let report = store
+        .write(|tx| query::search(tx, scope_row, &zero, "auth"))
+        .expect("zero-row search");
+    assert!(report.rows.is_empty());
+    assert!(report.truncated, "an empty page from a matching query is truncated");
+    assert_eq!(report.bytes, 2, "the empty JSON array is two bytes");
+
+    // UTF-8-safe preview (D28-P5): the label stops at a char boundary, never
+    // at a byte offset that would split a multi-byte sequence.
+    let long_label = format!("multibyte-marker {}", "á".repeat(400));
+    insert_fact(
+        &store,
+        scope_row,
+        hub,
+        None,
+        Some(&long_label),
+        "active",
+    );
+    let report = store
+        .write(|tx| query::search(tx, scope_row, &Budget::default(), "multibyte-marker"))
+        .expect("preview search");
+    assert_eq!(report.rows.len(), 1, "only the unique marker fact matches");
+    let label = &report.rows[0].label;
+    assert_eq!(
+        label.chars().count(),
+        query::consts::PREVIEW_CHARS,
+        "the label is cut to the preview budget"
+    );
+    assert!(
+        long_label.starts_with(label),
+        "the preview is a real prefix of the stored sentence"
+    );
+    assert_eq!(
+        label.chars().last(),
+        Some('á'),
+        "the cut landed on a whole character"
+    );
+    store.close().expect("close");
+}
+
+// ---------------------------------------------------------------------------
+// quipu_trace (D25)
+// ---------------------------------------------------------------------------
+
+/// `trace_fact` explains a fact from current columns only: each evidence line
+/// is classified present / stale_source / orphan / missing, the fact's edges
+/// are reported, and the verdict follows the stored freshness/lifecycle with a
+/// stable reason literal.
+#[test]
+fn trace_fact_maps_evidence_states_and_freshness_verdicts() {
+    let (_dir, store) = open_store();
+    let scope_row = scope_row_id(&store, &acme());
+
+    let subject = insert_node(&store, scope_row, "SQLite");
+    let object = insert_node(&store, scope_row, "DuckDB");
+    let fact = insert_fact(
+        &store,
+        scope_row,
+        subject,
+        Some(object),
+        Some("SQLite persists facts"),
+        "active",
+    );
+
+    // present: live source whose recorded version still matches its hash.
+    let live = insert_source(&store, scope_row, "src/a.ts", "hash-live");
+    insert_source_version(&store, live, "hash-live");
+    // stale_source: the source was also observed in another content state.
+    let drifting = insert_source(&store, scope_row, "src/b.ts", "hash-now");
+    insert_source_version(&store, drifting, "hash-old");
+
+    insert_evidence(&store, fact, Some(live), None, Some("src/a.ts:1"), "created_by");
+    insert_evidence(&store, fact, Some(drifting), None, Some("src/b.ts:9"), "corroborative");
+    insert_evidence(&store, fact, None, Some(999), None, "direct");
+    insert_evidence(&store, fact, None, None, None, "derived");
+
+    insert_edge(&store, scope_row, subject, object, "uses", None, None);
+    insert_edge(
+        &store,
+        scope_row,
+        object,
+        subject,
+        "derived_from",
+        Some("2026-01-01T00:00:00.000Z"),
+        None,
+    );
+
+    let report = store
+        .with_connection(|conn| trace::trace_fact(conn, fact))
+        .expect("trace");
+    assert_eq!(report.fact_id, fact);
+    assert_eq!(report.predicate, "uses");
+    assert_eq!(report.fact_text.as_deref(), Some("SQLite persists facts"));
+    assert_eq!(report.lifecycle_state, "candidate");
+    assert_eq!(report.derived_freshness, "active");
+    assert_eq!(report.verdict, Verdict::Active);
+    assert_eq!(report.reason, "active");
+    assert_eq!(
+        report.evidences.iter().map(|e| e.state).collect::<Vec<_>>(),
+        vec![
+            EvidenceState::Present,
+            EvidenceState::StaleSource,
+            EvidenceState::Orphan,
+            EvidenceState::Missing
+        ],
+        "evidence states are derived from the current joins"
+    );
+    assert_eq!(
+        report.evidences.iter().map(|e| e.role.as_str()).collect::<Vec<_>>(),
+        vec!["created_by", "corroborative", "direct", "derived"]
+    );
+    assert_eq!(report.evidences[0].locator.as_deref(), Some("src/a.ts:1"));
+    assert_eq!(report.evidences[0].source_type, "file");
+    assert_eq!(
+        report.evidences[3].source_type, "note",
+        "an unanchored evidence row falls back to its evidence kind"
+    );
+    assert_eq!(
+        report.bridge.len(),
+        2,
+        "both edges the fact's subject/object participate in are reported"
+    );
+    assert_eq!(
+        report.bridge.iter().map(|e| e.kind.as_str()).collect::<Vec<_>>(),
+        vec!["uses", "derived_from"]
+    );
+    assert!(!report.bridge[0].invalidated);
+    assert!(report.bridge[1].invalidated, "an invalidated edge is flagged, not hidden");
+
+    // Freshness verdicts: review states keep the fact visible but honest.
+    for (freshness, verdict, reason) in [
+        ("needs_review", Verdict::NeedsReview, "needs_review"),
+        ("expired", Verdict::NeedsReview, "expired"),
+        ("orphaned", Verdict::Orphaned, "orphaned"),
+    ] {
+        store
+            .write(|tx| {
+                tx.execute(
+                    "UPDATE mq_facts SET derived_freshness = ?2 WHERE id = ?1",
+                    params![fact, freshness],
+                )
+            })
+            .expect("set freshness");
+        let report = store
+            .with_connection(|conn| trace::trace_fact(conn, fact))
+            .expect("trace freshness");
+        assert_eq!(report.verdict, verdict, "freshness {freshness}");
+        assert_eq!(report.reason, reason);
+    }
+    let orphaned = store
+        .with_connection(|conn| trace::trace_fact(conn, fact))
+        .expect("trace orphaned");
+    assert!(
+        orphaned.evidences.iter().all(|e| e.state == EvidenceState::Orphan),
+        "an orphaned fact marks every evidence line orphaned"
+    );
+
+    // Superseded lifecycle outranks a residual orphaned freshness.
+    store
+        .write(|tx| {
+            tx.execute(
+                "UPDATE mq_facts SET lifecycle_state = 'superseded' WHERE id = ?1",
+                params![fact],
+            )
+        })
+        .expect("supersede");
+    let superseded = store
+        .with_connection(|conn| trace::trace_fact(conn, fact))
+        .expect("trace superseded");
+    assert_eq!(superseded.verdict, Verdict::Superseded);
+    assert_eq!(superseded.reason, "superseded");
+    assert_eq!(superseded.lifecycle_state, "superseded");
+
+    // Missing fact id is an error, never an invented report.
+    let missing = store
+        .with_connection(|conn| trace::trace_fact(conn, 999_999))
+        .expect_err("missing fact");
+    assert!(
+        matches!(
+            missing,
+            engine::store::StoreError::Sqlite(rusqlite::Error::QueryReturnedNoRows)
+        ),
+        "unexpected error: {missing:?}"
+    );
+    store.close().expect("close");
+}
+
+/// Honesty rule (D25 + S9, PA4/H1): a fact with no evidence at all is
+/// `needs_review` / `no_evidence` even while its freshness column still says
+/// `active` — "stored" is never reported as "verified", and tracing it mutates
+/// nothing (no auto-delete, no silent lifecycle change).
+#[test]
+fn trace_fact_without_evidence_is_needs_review_no_evidence() {
+    let (_dir, store) = open_store();
+    let scope_row = scope_row_id(&store, &acme());
+    let subject = insert_node(&store, scope_row, "SQLite");
+    let neighbor = insert_node(&store, scope_row, "DuckDB");
+    let fact = insert_fact(
+        &store,
+        scope_row,
+        subject,
+        None,
+        Some("an unverified claim"),
+        "active",
+    );
+    // A scalar-object fact participates through its subject alone: the bridge
+    // lookup folds the absent object onto the subject instead of failing.
+    insert_edge(&store, scope_row, subject, neighbor, "mentions", None, None);
+
+    let report = store
+        .with_connection(|conn| trace::trace_fact(conn, fact))
+        .expect("trace");
+    assert!(report.evidences.is_empty(), "the fixture really has no evidence");
+    assert_eq!(report.derived_freshness, "active");
+    assert_eq!(report.bridge.len(), 1, "the subject-only edge is reported");
+    assert_eq!(report.bridge[0].target_node_id, neighbor);
+    assert_eq!(report.bridge[0].kind, "mentions");
+    assert_eq!(
+        report.verdict,
+        Verdict::NeedsReview,
+        "a fact nobody can trace is never reported as active"
+    );
+    assert_eq!(report.reason, "no_evidence");
+    assert_eq!(report.verdict.as_str(), "needs_review", "wire literal");
+
+    // No state was rewritten by the read: the trace is honest, not corrective.
+    let (lifecycle, freshness) = store
+        .with_connection(|conn| {
+            conn.query_row(
+                "SELECT lifecycle_state, derived_freshness FROM mq_facts WHERE id = ?1",
+                params![fact],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            )
+        })
+        .expect("read fact state");
+    assert_eq!(lifecycle, "candidate");
+    assert_eq!(freshness, "active");
+    assert_eq!(count(&store, "mq_facts"), 1);
+    assert_eq!(count(&store, "mq_fact_evidence"), 0);
+
+    // Absent fact stays absent (the Optional lookup side of the same rule).
+    let lookup: Option<i64> = store
+        .with_connection(|conn| {
+            conn.query_row(
+                "SELECT id FROM mq_facts WHERE id = ?1",
+                params![fact],
+                |r| r.get(0),
+            )
+            .optional()
+        })
+        .expect("lookup");
+    assert_eq!(lookup, Some(fact));
+    store.close().expect("close");
+}
