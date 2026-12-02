@@ -7,7 +7,9 @@
 //
 // Health (T9): the widget and the footer chip tell three different situations
 // apart — the graph is empty, the daemon is offline, or it answered degraded
-// (unhealthy `/status`, or a failing/warning `/doctor` check).
+// (unhealthy `/status`, or a failing/warning `/doctor` check). The widget only
+// exists to report a problem: while the daemon is healthy the screen keeps the
+// footer chip alone and the widget is cleared.
 
 import { HEALTH } from "./daemon.js";
 
@@ -16,8 +18,10 @@ import { HEALTH } from "./daemon.js";
 export const WIDGET_ID = "mnemora-quipu";
 export const STATUS_ID = "mnemora-quipu";
 export const DEBOUNCE_MS = 250;
-export const ONLINE_STATUS = "quipu · online";
-export const OFFLINE_STATUS = "quipu · offline";
+export const ONLINE_STATUS = "mnemora quipu · online";
+export const OFFLINE_STATUS = "mnemora quipu · offline";
+/** Hash of the hidden widget, so hiding is itself a change the surface tracks. */
+const HIDDEN_HASH = "\u0000hidden";
 /** Explicit emptiness: a reachable daemon with nothing captured yet. */
 export const EMPTY_LINE = "sin datos todavía";
 
@@ -61,7 +65,7 @@ export function formatWidget(summary) {
   const facts = totals.facts ?? 0;
   const nodes = totals.nodes ?? 0;
   const edges = totals.edges ?? 0;
-  const lines = [`Quipu · ${summary?.scope ?? "unscoped"}`];
+  const lines = [`Mnemora Quipu · ${summary?.scope ?? "unscoped"}`];
   if (facts === 0 && nodes === 0 && edges === 0) {
     lines.push(EMPTY_LINE);
   } else {
@@ -88,7 +92,7 @@ function errorClock(lastError) {
 export function formatStatus(health) {
   if (health?.state === HEALTH.degraded) {
     const reasons = Array.isArray(health.reasons) ? health.reasons : [];
-    return reasons.length > 0 ? `quipu · degraded: ${reasons.join(", ")}` : "quipu · degraded";
+    return reasons.length > 0 ? `mnemora quipu · degraded: ${reasons.join(", ")}` : "mnemora quipu · degraded";
   }
   return health?.state === HEALTH.offline ? OFFLINE_STATUS : ONLINE_STATUS;
 }
@@ -96,7 +100,7 @@ export function formatStatus(health) {
 /** Offline widget: the H1 surface without totals, saying since when. */
 function formatOfflineWidget(health) {
   const at = errorClock(health?.lastError);
-  return ["Quipu", at ? `offline since ${at}` : "offline"];
+  return ["Mnemora Quipu", at ? `offline since ${at}` : "offline"];
 }
 
 /**
@@ -113,7 +117,7 @@ export function formatHealthWidget(summary, health, summaryOk = true) {
   if (state === HEALTH.offline || (!summaryOk && state !== HEALTH.degraded)) {
     return formatOfflineWidget(health);
   }
-  const lines = summaryOk ? formatWidget(summary) : ["Quipu"];
+  const lines = summaryOk ? formatWidget(summary) : ["Mnemora Quipu"];
   if (state === HEALTH.degraded) {
     const reasons = Array.isArray(health.reasons) ? health.reasons : [];
     const parts = ["degraded", ...(reasons.length > 0 ? [reasons.join(", ")] : [])];
@@ -129,8 +133,10 @@ export function formatHealthWidget(summary, health, summaryOk = true) {
  *
  * `refresh()` schedules at most one refresh per `debounceMs` window. Each
  * refresh probes `/status` (cheap) and `/summary`, then re-renders the widget
- * only when the snapshot text changed. Failures render the offline form and
- * flip the chip; they never throw. `/doctor` is never fetched here.
+ * only when the snapshot text changed — including the change into and out of
+ * the hidden state. While the daemon is healthy the widget is hidden and only
+ * the footer chip reports it. Failures render the offline form and flip the
+ * chip; they never throw. `/doctor` is never fetched here.
  *
  * @param {{ client: { status: () => Promise<import("./types.d.ts").DaemonResult>, summary: () => Promise<import("./types.d.ts").DaemonResult<SummaryPayload>>, health: () => { state: string, reasons: string[], lastError: { at: number } | null } }, ui: import("./types.d.ts").UiApi, debounceMs?: number, widgetId?: string, statusId?: string }} options
  */
@@ -152,10 +158,15 @@ export function createSummarySurface(options) {
     const response = await client.summary();
     if (disposed) return;
     const health = client.health();
-    const lines = formatHealthWidget(response.data, health, response.ok);
-    const hash = lines.join("\n");
+    // The widget only reports a problem: offline or degraded. A healthy daemon
+    // clears it, and the unchanged hidden state never repeats the call.
+    const lines =
+      health.state === HEALTH.offline || health.state === HEALTH.degraded
+        ? formatHealthWidget(response.data, health, response.ok)
+        : null;
+    const hash = lines === null ? HIDDEN_HASH : lines.join("\n");
     if (hash !== lastHash) {
-      ui.setWidget(widgetId, lines);
+      ui.setWidget(widgetId, lines ?? undefined);
       lastHash = hash;
     }
     ui.setStatus(statusId, formatStatus(health));

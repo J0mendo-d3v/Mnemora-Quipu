@@ -6,7 +6,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import { HEALTH } from "../src/daemon.js";
-import { formatClock, formatHealthWidget } from "../src/widget.js";
+import { formatClock, formatHealthWidget, formatStatus } from "../src/widget.js";
 
 const SUMMARY = Object.freeze({
   scope: "mnemora-quipu",
@@ -46,11 +46,11 @@ test("the offline widget names the failure time, or says offline when unknown", 
   freezeNow(t, new Date(2026, 11, 1, 18, 0, 0).getTime());
 
   assert.deepEqual(formatHealthWidget(undefined, { state: HEALTH.offline, lastError: { at } }, false), [
-    "Quipu",
+    "Mnemora Quipu",
     "offline since 14:32",
   ]);
   assert.deepEqual(formatHealthWidget(undefined, { state: HEALTH.offline, lastError: null }, false), [
-    "Quipu",
+    "Mnemora Quipu",
     "offline",
   ]);
 });
@@ -74,7 +74,7 @@ test("the degraded line carries the failure time and keeps the totals block", (t
   freezeNow(t, new Date(2026, 11, 1, 15, 0, 0).getTime());
 
   assert.deepEqual(formatHealthWidget(SUMMARY, { state: HEALTH.degraded, reasons: ["migrations"], lastError: { at } }), [
-    "Quipu · mnemora-quipu",
+    "Mnemora Quipu · mnemora-quipu",
     "facts 12 · nodes 34 · edges 56",
     "review 2 pending",
     "sync 2m ago",
@@ -88,9 +88,16 @@ test("the degraded line carries the failure time and keeps the totals block", (t
 
 test("a healthy snapshot keeps the totals block and the relative sync age", () => {
   assert.deepEqual(formatHealthWidget(SUMMARY, { state: HEALTH.ok, lastError: null }), [
-    "Quipu · mnemora-quipu",
+    "Mnemora Quipu · mnemora-quipu",
     "facts 12 · nodes 34 · edges 56",
     "review 2 pending",
     "sync 2m ago",
   ]);
+});
+
+test("the footer chip names the product as Mnemora Quipu in all three states", () => {
+  assert.equal(formatStatus({ state: HEALTH.ok }), "mnemora quipu · online");
+  assert.equal(formatStatus({ state: HEALTH.offline }), "mnemora quipu · offline");
+  assert.equal(formatStatus({ state: HEALTH.degraded, reasons: ["migrations", "disk"] }), "mnemora quipu · degraded: migrations, disk");
+  assert.equal(formatStatus({ state: HEALTH.degraded, reasons: [] }), "mnemora quipu · degraded");
 });

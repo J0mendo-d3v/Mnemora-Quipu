@@ -52,7 +52,7 @@ determinism rationale, and a `preinstall` guard rejects npm/yarn. Runtime depend
 ```bash
 cd tools/typescript
 pnpm install
-pnpm test        # 32 tests
+pnpm test        # 48 tests
 ```
 
 Install it into pi — the local path is what works today:
@@ -88,12 +88,16 @@ Run the daemon in the repo to index, then let the agent drive the tools (`quipu_
 
 ## 5. Reading the three extension states
 
-- **ok** — chip `quipu · online`; widget `Quipu · <scope>`, then `facts N · nodes N · edges N`,
-  `review N pending`, `sync <age>` (`sin datos todavía` while the graph is still empty).
-- **degraded** — chip `quipu · degraded: <check names>`; the widget adds a `degraded · …` line ending in
-  `error since 14:32`, the local clock time the failure started. `/status` always reports `healthy:true` today, so
-  degradation comes from `/doctor` checks (`warn` or `fail`), fetched on demand.
-- **offline** — chip `quipu · offline`; widget `Quipu` + `offline since 14:32` (with the date,
+The footer chip always names the state; the widget only appears when something is wrong, so a healthy session
+leaves your screen untouched.
+
+- **ok** — chip `mnemora quipu · online`; no widget at all (it is hidden while the daemon is healthy).
+- **degraded** — chip `mnemora quipu · degraded: <check names>`; the widget `Mnemora Quipu · <scope>`, then
+  `facts N · nodes N · edges N`, `review N pending`, `sync <age>` (`sin datos todavía` while the graph is still
+  empty), plus a `degraded · …` line ending in `error since 14:32`, the local clock time the failure started.
+  `/status` always reports `healthy:true` today, so degradation comes from `/doctor` checks (`warn` or `fail`),
+  fetched on demand.
+- **offline** — chip `mnemora quipu · offline`; widget `Mnemora Quipu` + `offline since 14:32` (with the date,
   `offline since 2026-12-01 14:32`, when it started on an earlier local day). The times are absolute because the
   widget only repaints when its text changes, so a relative age would sit frozen on screen.
 - **busy (a timeout, not a state)** — each request has its own budget: 2 s for the cheap probes (`/status`,
@@ -133,9 +137,10 @@ untouched: the reader in `crates/engine/src/engram_reader.rs` only issues HTTP G
   reported `ok` with that note instead of a guess. Point `MNEMORA_CONTEXT7_URL` at an `http://` mirror for a probe.
 - **`timeout after …ms — daemon may still be working`** — the client gave up waiting, the daemon did not fail. A
   full `/sync` runs for seconds on a big root; check the result with `quipu_brief` or `/quipu doctor` instead of
-  retrying blind. The chip and widget keep their previous state, so `quipu · online` after a timeout is accurate.
+  retrying blind. The chip and widget keep their previous state, so `mnemora quipu · online` after a timeout is
+  accurate.
 - **`offline: …`** — the opposite case: nothing answered at the socket level (daemon stopped, wrong port in
-  `MNEMORA_QUIPU_URL`). This is the only complaint that flips the chip to `quipu · offline`.
+  `MNEMORA_QUIPU_URL`). This is the only complaint that flips the chip to `mnemora quipu · offline`.
 - **Log** — `~/.mnemora/mnemora.log` (state files live in the data dir's parent), lines of
   `<rfc3339> <LEVEL> <request_id> <message>`, rotated to `mnemora.log.1` past 8 MiB; `mnemora logs -f` follows it,
   `--log-level`/`MNEMORA_LOG_LEVEL` widen it.
@@ -156,14 +161,15 @@ First use, in order:
 
 1. Open pi inside this repo → grant **project trust** when asked (it is your own code).
 2. Start the daemon: `./target/debug/mnemora run` (or `mnemora run` once installed).
-3. Verify: the footer chip shows `quipu · online` and the widget appears above the editor.
+3. Verify: the footer chip shows `mnemora quipu · online` and no widget appears — the widget only shows while the
+   daemon is offline or degraded.
 4. Work normally — `quipu_capture`, `quipu_search`, `quipu_trace` — and check `/quipu doctor`.
 
 Notes:
 
 - The daemon does **not** need to be running in other projects: without it the chip shows
-  `quipu · offline` and the widget says `offline since 14:32` (a clock time, so it stays accurate); nothing breaks,
-  nothing injects.
+  `mnemora quipu · offline` and the widget says `Mnemora Quipu` + `offline since 14:32` (a clock time, so it stays
+  accurate); nothing breaks, nothing injects.
 - Data lives in `~/.mnemora/data` regardless of project; **who** uses the brain is scoped,
   **where the brain lives** is not.
 - To go global later: move the package entry from `.pi/settings.json` to

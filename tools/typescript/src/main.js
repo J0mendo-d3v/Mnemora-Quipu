@@ -3,9 +3,10 @@
 // What this file registers (all through the public `ExtensionAPI`, never by
 // patching the harness — D9/D21):
 //   • 11 quipu_* tools (tools.js) against one daemon HTTP client (daemon.js)
-//   • session_start  → fetch /summary, inject the totals-only widget +
-//                      footer status (setWidget/setStatus); the chip and widget
-//                      distinguish ok / degraded / offline (T9)
+//   • session_start  → fetch /summary, set the footer status and show the
+//                      totals-only widget only while the daemon is degraded or
+//                      offline (setWidget/setStatus, T9); a healthy daemon keeps
+//                      the chip alone and the widget hidden
 //   • session_shutdown → clear widget, status offline (D27-PA11)
 //   • /quipu command (review panel) and /quipu doctor (on-demand diagnostics)
 //     + ctrl+q shortcut → review panel (`ctx.ui.custom`, D23)
