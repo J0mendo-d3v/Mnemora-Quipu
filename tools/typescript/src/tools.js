@@ -144,8 +144,17 @@ export const TOOL_SPECS = [
     name: "quipu_trace",
     label: "Quipu Trace",
     description: "Full provenance chain and freshness verdict for one fact id.",
-    parameters: params({ fact_id: int("Fact id to trace."), max_bytes: BUDGET }, ["fact_id"]),
-    run: (client, args) => client.trace(args.fact_id, { max_bytes: args.max_bytes }),
+    parameters: params(
+      {
+        fact_id: int("Fact id to trace."),
+        scope: str("Scope id; defaults to the daemon's canonical scope."),
+        max_bytes: BUDGET,
+      },
+      ["fact_id"],
+    ),
+    // `scope` rides the query (the daemon's `scope_for` reads `scope` on a GET);
+    // the client drops an undefined key, so an unscoped call keeps today's URL.
+    run: (client, args) => client.trace(args.fact_id, { max_bytes: args.max_bytes, scope: args.scope }),
   },
   {
     name: "quipu_review",

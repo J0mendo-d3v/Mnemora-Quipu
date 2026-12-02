@@ -804,3 +804,40 @@ test("(24) quipu_link keeps the id-form body and invents no end", async (t) => {
   assert.match(incomplete.details.data.error, /link needs to_node or target_id or target_symbol/);
   assert.match(incomplete.content[0].text, /HTTP 400 \/link/);
 });
+
+test("(25) quipu_trace forwards a named scope and keeps today's query shape without one", async (t) => {
+  const { host, calls } = boot(t);
+  const trace = host.tools.get("quipu_trace");
+
+  // The param is advertised, or the harness never offers it to a caller.
+  assert.ok(
+    trace.parameters.properties.scope,
+    "quipu_trace declares the scope argument it forwards",
+  );
+
+  // A named scope travels as `scope=` in the query, the one key the daemon's
+  // `scope_for` reads on a GET (crates/daemon/src/api.rs `named_scope`).
+  const scoped = await trace.execute(
+    "call-trace-scope",
+    { fact_id: 11, scope: "other-project@1a2b3c4d", max_bytes: 4096 },
+    undefined,
+    undefined,
+    host.ctx,
+  );
+  const sent = new URL(calls.at(-1).url);
+  assert.equal(sent.pathname, "/trace/11");
+  assert.equal(sent.searchParams.get("scope"), "other-project@1a2b3c4d");
+  assert.equal(sent.searchParams.get("max_bytes"), "4096");
+  assert.equal(scoped.details.ok, true);
+
+  // Without a scope the query string is byte-identical to today's: no
+  // `scope=` key, not even an empty or `undefined` one.
+  await trace.execute("call-trace-plain", { fact_id: 12, max_bytes: 2048 }, undefined, undefined, host.ctx);
+  const bare = new URL(calls.at(-1).url);
+  assert.equal(`${bare.pathname}${bare.search}`, "/trace/12?max_bytes=2048");
+  assert.equal(bare.searchParams.get("scope"), null, "no scope key is sent when none is named");
+
+  await trace.execute("call-trace-bare", { fact_id: 13 }, undefined, undefined, host.ctx);
+  const minimal = new URL(calls.at(-1).url);
+  assert.equal(`${minimal.pathname}${minimal.search}`, "/trace/13");
+});
