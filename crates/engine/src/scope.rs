@@ -51,6 +51,7 @@ use std::ffi::OsStr;
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 
 /// Canonical, stable scope identity (D10): `<project>@<sha256-8hex>`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -84,6 +85,53 @@ impl ScopeId {
     /// Eight lowercase hex digits of the identity's SHA-256.
     pub fn digest(&self) -> &str {
         &self.digest
+    }
+}
+
+/// Strict inverse of [`fmt::Display`]: `<normalized project>@<8 lowercase hex>`
+/// (F2).
+///
+/// Nothing is normalized and nothing is guessed (D10): a value that is not
+/// already a canonical id is a typed error, so a caller fails closed instead of
+/// inventing a scope no resolver would produce. The project half must be exactly
+/// what [`normalize_project_name`] yields (lowercase alphanumerics with single
+/// interior `-`), and the digest exactly eight lowercase hex digits — the shape
+/// [`ScopeId::from_identity`] emits.
+impl FromStr for ScopeId {
+    type Err = ScopeParseError;
+
+    fn from_str(raw: &str) -> Result<ScopeId, ScopeParseError> {
+        let (project, digest) = raw
+            .split_once('@')
+            .ok_or_else(|| ScopeParseError::new(raw))?;
+        let canonical_project = !project.is_empty() && normalize_project_name(project) == project;
+        let canonical_digest = digest.len() == 8
+            && digest
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'));
+        if !canonical_project || !canonical_digest {
+            return Err(ScopeParseError::new(raw));
+        }
+        Ok(ScopeId {
+            project: project.to_owned(),
+            digest: digest.to_owned(),
+        })
+    }
+}
+
+/// Fail-closed parse failure of a canonical scope id (F2): the input travels with
+/// the error, so a refusal can name the value it rejected.
+#[derive(Debug, thiserror::Error)]
+#[error("malformed scope id {input:?}: expected <project>@<8 lowercase hex>")]
+pub struct ScopeParseError {
+    input: String,
+}
+
+impl ScopeParseError {
+    fn new(input: &str) -> ScopeParseError {
+        ScopeParseError {
+            input: input.to_owned(),
+        }
     }
 }
 

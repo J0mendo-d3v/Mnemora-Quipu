@@ -11,7 +11,7 @@ mod common;
 use std::path::Path;
 use std::time::Duration;
 
-use common::{Daemon, MiniRepo, expect_ok};
+use common::{Daemon, MiniRepo, expect_ok, urlencode};
 use rusqlite::Connection;
 use serde_json::{Value, json};
 
@@ -29,8 +29,15 @@ fn count(daemon: &Daemon, table: &str) -> i64 {
         .unwrap_or_else(|error| panic!("count {table}: {error}"))
 }
 
+/// `/sync` for one root with the daemon's own scope named explicitly: every pin
+/// below describes an explicitly same-scope sync, so it is unaffected by F3
+/// (a root with no scope named syncs into the root's resolved scope, which has
+/// its own test).
 fn sync(daemon: &Daemon, root: &Path) {
-    let report = expect_ok(daemon.post("/sync", json!({"root": root.to_string_lossy()})));
+    let report = expect_ok(daemon.post(
+        "/sync",
+        json!({"root": root.to_string_lossy(), "scope": daemon_scope(daemon)}),
+    ));
     assert!(
         report["symbols"].as_u64().is_some_and(|symbols| symbols > 0),
         "the fixture indexes symbols: {report}"
@@ -82,7 +89,7 @@ fn add_crates_slice(repo: &MiniRepo) {
 /// POST `/sync` for one root with `paths` supplied (`Some`) or omitted
 /// (`None`): the two body shapes `quipu_sync` can send.
 fn sync_with_paths(daemon: &Daemon, root: &Path, paths: Option<Value>) -> Value {
-    let mut body = json!({"root": root.to_string_lossy()});
+    let mut body = json!({"root": root.to_string_lossy(), "scope": daemon_scope(daemon)});
     if let Some(paths) = paths {
         body["paths"] = paths;
     }
@@ -957,4 +964,721 @@ fn paths_union_prefixes_and_a_prefix_that_matches_nothing() {
         has_note(&report, &paths_note(2, 4)),
         "the unknown-entry prefix is not an error and adds no file: {report}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Multi-scope serving (unit G1: F1-F6, S1-S5)
+// ---------------------------------------------------------------------------
+
+/// A well-formed canonical scope id (`<project>@<8 hex>`) that no resolver
+/// produces for a path a test uses, so naming it always names a scope the
+/// daemon was not started for.
+fn named_scope(project: &str) -> String {
+    format!("{project}@0a1b2c3d")
+}
+
+/// The daemon's own canonical scope, as `/summary` reports it: the scope a
+/// request that names none is served (F1).
+fn daemon_scope(daemon: &Daemon) -> String {
+    expect_ok(daemon.get("/summary"))["scope"]
+        .as_str()
+        .expect("summary carries the canonical scope")
+        .to_owned()
+}
+
+/// Knowledge rows of one table stored under `scope`: those tables key the scope
+/// by its integer row, so the join reads the canonical TEXT id.
+fn count_in_scope(daemon: &Daemon, table: &str, scope: &str) -> i64 {
+    store(daemon)
+        .query_row(
+            &format!(
+                "SELECT COUNT(*) FROM {table} t
+                   JOIN mq_scopes s ON s.id = t.scope_id
+                  WHERE s.scope_id = ?1"
+            ),
+            [scope],
+            |row| row.get(0),
+        )
+        .unwrap_or_else(|error| panic!("count {table} in {scope}: {error}"))
+}
+
+/// Code-graph rows of one table stored under `scope` (those tables key the
+/// scope by the canonical TEXT id directly).
+fn count_text_scope(daemon: &Daemon, table: &str, scope: &str) -> i64 {
+    store(daemon)
+        .query_row(
+            &format!("SELECT COUNT(*) FROM {table} WHERE scope_id = ?1"),
+            [scope],
+            |row| row.get(0),
+        )
+        .unwrap_or_else(|error| panic!("count {table} in {scope}: {error}"))
+}
+
+/// Whether `scope` already has its `mq_scopes` row (write endpoints create it
+/// on demand, F4).
+fn scope_row_exists(daemon: &Daemon, scope: &str) -> bool {
+    store(daemon)
+        .query_row(
+            "SELECT COUNT(*) FROM mq_scopes WHERE scope_id = ?1",
+            [scope],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap_or_else(|error| panic!("read mq_scopes for {scope}: {error}"))
+        == 1
+}
+
+/// Capture one fact, optionally naming its scope in the body (`None` = the
+/// request names no scope). The marker lands in the node name and the fact
+/// text, so `/search` can find both rows.
+fn capture_in(daemon: &Daemon, scope: Option<&str>, marker: &str) -> Value {
+    let mut body = json!({
+        "text": format!("{marker} marker fact"),
+        "node": format!("{marker} Marker"),
+        "predicate": "marks",
+        "object": "a named scope",
+        "evidence": [{"source_type": "file", "uri": "src/scope.rs", "locator": "L1"}],
+    });
+    if let Some(scope) = scope {
+        body["scope"] = json!(scope);
+    }
+    expect_ok(daemon.post("/capture", body))
+}
+
+/// Row labels of one `/search` answer, optionally for a named scope.
+fn search_labels(daemon: &Daemon, term: &str, scope: Option<&str>) -> Vec<String> {
+    let mut path = format!("/search?q={}", urlencode(term));
+    if let Some(scope) = scope {
+        path.push_str(&format!("&scope={}", urlencode(scope)));
+    }
+    let page = expect_ok(daemon.get(&path));
+    page["rows"]
+        .as_array()
+        .expect("rows array")
+        .iter()
+        .map(|row| row["label"].as_str().unwrap_or_default().to_owned())
+        .collect()
+}
+
+/// `GET /graph/query?kind=code&path=src` for one named scope.
+fn code_listing(daemon: &Daemon, scope: &str) -> Value {
+    expect_ok(daemon.get(&format!(
+        "/graph/query?kind=code&path=src&scope={}",
+        urlencode(scope)
+    )))
+}
+
+/// The symbol names of one scope's `src/` listing.
+fn code_symbol_names(daemon: &Daemon, scope: &str) -> Vec<String> {
+    code_listing(daemon, scope)["symbols"]
+        .as_array()
+        .expect("symbols array")
+        .iter()
+        .map(|row| row["name"].as_str().unwrap_or_default().to_owned())
+        .collect()
+}
+
+/// S1 + F4 + F6 (writes): `/capture` and `/link` accept a named scope in both the
+/// body and the query form and write ONLY under it — the scope row is created
+/// on demand, and the daemon's own scope keeps none of it.
+#[test]
+fn capture_and_link_into_a_named_scope_write_only_there() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let daemon = Daemon::spawn(temp.path());
+    let own = daemon_scope(&daemon);
+    let zone_a = named_scope("zone-a");
+    let zone_b = named_scope("zone-b");
+    assert!(!scope_row_exists(&daemon, &zone_a), "the scope does not exist yet");
+
+    // Body form (F2).
+    let captured = capture_in(&daemon, Some(&zone_a), "Alpha");
+    let fact_a = captured["fact_id"].as_i64().expect("fact id");
+    // Query form: the same name, carried by the existing query parameter.
+    let linked = expect_ok(daemon.post(
+        &format!("/link?scope={}", urlencode(&zone_a)),
+        json!({"from_node": "Alpha Marker", "to_node": "Alpha Target", "kind": "affects"}),
+    ));
+    let edge_a = linked["edge_id"].as_i64().expect("edge id");
+    let captured_b = capture_in(&daemon, Some(&zone_b), "Beta");
+    assert!(
+        captured_b["fact_id"].as_i64().is_some_and(|id| id > 0),
+        "{captured_b}"
+    );
+
+    // The write created both scope rows on demand (F4).
+    assert!(scope_row_exists(&daemon, &zone_a), "the capture created the scope row");
+    assert!(scope_row_exists(&daemon, &zone_b));
+
+    // Facts: one in each scope, none anywhere else.
+    assert_eq!(count_in_scope(&daemon, "mq_facts", &zone_a), 1);
+    assert_eq!(count_in_scope(&daemon, "mq_facts", &zone_b), 1);
+    assert_eq!(count(&daemon, "mq_facts"), 2, "two facts total, one per scope");
+    // Nodes: A holds the captured subject plus the link's target (the link
+    // source reuses the captured node); B holds its own subject.
+    assert_eq!(count_in_scope(&daemon, "mq_nodes", &zone_a), 2, "subject + target");
+    assert_eq!(count_in_scope(&daemon, "mq_nodes", &zone_b), 1);
+    // Edges: only A's bridge.
+    assert_eq!(count_in_scope(&daemon, "mq_edges", &zone_a), 1);
+    assert_eq!(count_in_scope(&daemon, "mq_edges", &zone_b), 0);
+    assert_ne!(edge_a, 0);
+    // The daemon's own scope keeps nothing from either write.
+    assert_eq!(count_in_scope(&daemon, "mq_facts", &own), 0, "the own scope stays empty");
+    assert_eq!(count_in_scope(&daemon, "mq_nodes", &own), 0);
+    assert_eq!(count_in_scope(&daemon, "mq_edges", &own), 0);
+
+    // F4 (trace): the fact is readable in its own scope, and another scope does
+    // not see it.
+    let trace = expect_ok(daemon.get(&format!("/trace/{fact_a}?scope={}", urlencode(&zone_a))));
+    assert_eq!(trace["fact_id"], json!(fact_a), "{trace}");
+    let (status, error) = daemon.get(&format!("/trace/{fact_a}?scope={}", urlencode(&zone_b)));
+    assert_eq!(status, 404, "{error}");
+    assert!(
+        error["error"].as_str().is_some_and(|text| text.contains("not found")),
+        "{error}"
+    );
+}
+
+/// S2 + F4 + F6 (reads): every read endpoint answers the named scope only — two
+/// scopes holding different halves of one repo answer disjoint `search`,
+/// `kind=code` and node-lookup rows — and a well-formed scope nothing was
+/// written to answers empty instead of an error.
+#[test]
+fn reads_of_named_scopes_stay_inside_their_scope() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let repo = MiniRepo::new(temp.path());
+    let daemon = Daemon::spawn(temp.path());
+    let zone_a = named_scope("zone-a");
+    let zone_b = named_scope("zone-b");
+    let unknown = named_scope("zone-c");
+
+    // One half of the fixture per scope: `src/a.ts` declares `alpha`, `src/b.ts`
+    // declares `Beta` and its method `run`.
+    expect_ok(daemon.post(
+        "/sync",
+        json!({"root": repo.root.to_string_lossy(), "scope": zone_a, "paths": ["src/a.ts"]}),
+    ));
+    expect_ok(daemon.post(
+        "/sync",
+        json!({"root": repo.root.to_string_lossy(), "scope": zone_b, "paths": ["src/b.ts"]}),
+    ));
+    capture_in(&daemon, Some(&zone_a), "Alpha");
+    capture_in(&daemon, Some(&zone_b), "Beta");
+
+    // FTS search: the shared term matches each scope's own rows only.
+    let a = search_labels(&daemon, "marker", Some(&zone_a));
+    assert!(!a.is_empty(), "scope A holds its own marker rows");
+    assert!(a.iter().all(|label| label.contains("Alpha")), "A's rows only: {a:?}");
+    let b = search_labels(&daemon, "marker", Some(&zone_b));
+    assert!(!b.is_empty(), "scope B holds its own marker rows");
+    assert!(b.iter().all(|label| label.contains("Beta")), "B's rows only: {b:?}");
+    assert!(
+        search_labels(&daemon, "marker", Some(&unknown)).is_empty(),
+        "an unwritten scope answers empty, not another scope's rows"
+    );
+
+    // The code graph answers per scope: the symbols each sync persisted.
+    let mut names_a = code_symbol_names(&daemon, &zone_a);
+    names_a.sort();
+    assert_eq!(names_a, vec!["alpha".to_owned()]);
+    let mut names_b = code_symbol_names(&daemon, &zone_b);
+    names_b.sort();
+    assert_eq!(names_b, vec!["Beta".to_owned(), "run".to_owned()]);
+    assert_eq!(count_text_scope(&daemon, "mq_code_symbols", &zone_a), 1);
+    assert_eq!(count_text_scope(&daemon, "mq_code_symbols", &zone_b), 2);
+    let empty = code_listing(&daemon, &unknown);
+    assert_eq!(empty["count"], json!(0), "{empty}");
+    assert_eq!(empty["symbols"], json!([]));
+    assert_eq!(empty["truncated"], json!(false));
+
+    // Node lookup: B's subject is not resolvable in A, and is in B.
+    let (status, error) = daemon.get(&format!(
+        "/graph/query?query={}&scope={}",
+        urlencode("Beta Marker"),
+        urlencode(&zone_a)
+    ));
+    assert_eq!(status, 404, "{error}");
+    let found = expect_ok(daemon.get(&format!(
+        "/graph/query?query={}&scope={}",
+        urlencode("Beta Marker"),
+        urlencode(&zone_b)
+    )));
+    assert!(
+        found["node_id"].as_i64().is_some_and(|id| id > 0),
+        "B's own node resolves in B: {found}"
+    );
+
+    // The review queue is per scope too.
+    for scope in [&zone_a, &unknown] {
+        let queue = expect_ok(daemon.post("/review", json!({"scope": scope})));
+        assert_eq!(queue["candidates"], json!([]), "{queue}");
+    }
+}
+
+/// S3 + F3: `/sync` with a root and no explicit scope syncs into that root's
+/// canonical scope (resolved with the engine resolver), and an explicit `scope`
+/// wins over the resolved one.
+#[test]
+fn sync_resolves_the_root_scope_and_an_explicit_scope_wins() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let repo = MiniRepo::new(temp.path());
+    // A `.git` directory is the whole git anchor the resolver reads, so this
+    // fixture repo has a canonical scope of its own without a git binary.
+    std::fs::create_dir_all(repo.root.join(".git")).expect("mark the fixture repo");
+    let daemon = Daemon::spawn(temp.path());
+    let own = daemon_scope(&daemon);
+    let resolved = engine::scope::resolve(&repo.root, &engine::scope::ConfigBindings::load(), None)
+        .expect("the fixture repo resolves to one scope")
+        .to_string();
+    assert_ne!(resolved, own, "the fixture repo is not the daemon's own scope");
+    assert_eq!(count_text_scope(&daemon, "mq_files", &resolved), 0);
+
+    // No scope named: the root decides.
+    let report = expect_ok(daemon.post("/sync", json!({"root": repo.root.to_string_lossy()})));
+    assert!(
+        report["symbols"].as_u64().is_some_and(|symbols| symbols > 0),
+        "the fixture indexes symbols: {report}"
+    );
+    assert_eq!(
+        count_text_scope(&daemon, "mq_files", &resolved),
+        2,
+        "the fixture's two sources landed in the resolved scope"
+    );
+    assert!(count_text_scope(&daemon, "mq_code_symbols", &resolved) > 0);
+    assert_eq!(
+        count_text_scope(&daemon, "mq_files", &own),
+        0,
+        "the daemon's own scope stays untouched"
+    );
+
+    // Both named: the explicit scope wins, the root is only the source tree.
+    let zone = named_scope("explicit-zone");
+    expect_ok(daemon.post(
+        "/sync",
+        json!({"root": repo.root.to_string_lossy(), "scope": zone}),
+    ));
+    assert_eq!(count_text_scope(&daemon, "mq_files", &zone), 2);
+    assert_eq!(
+        count_text_scope(&daemon, "mq_files", &resolved),
+        2,
+        "the second sync moved nothing out of the resolved scope"
+    );
+    assert_eq!(
+        count_text_scope(&daemon, "mq_code_symbols", &zone),
+        count_text_scope(&daemon, "mq_code_symbols", &resolved),
+        "the explicit scope owns its own symbol rows"
+    );
+    assert_eq!(count_text_scope(&daemon, "mq_files", &own), 0);
+}
+
+/// S4: a malformed scope id is a `400` that names the value, in the query form
+/// and in the body form, and a rejected request writes nothing.
+#[test]
+fn malformed_scope_ids_are_rejected_by_name() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let daemon = Daemon::spawn(temp.path());
+    let malformed = [
+        "no-at-sign",      // no canonical separator
+        "zone@xyz12345",   // the digest is not hex
+        "zone@0123456",    // the digest is seven digits
+        "zone@012345678",  // the digest is nine digits
+        "@01234567",       // no project half
+        "Zone A@01234567", // the project half is not normalized
+    ];
+
+    for raw in malformed {
+        let (status, error) = daemon.get(&format!("/search?q=marker&scope={}", urlencode(raw)));
+        assert_eq!(status, 400, "query form {raw:?}: {error}");
+        assert!(
+            error["error"].as_str().is_some_and(|text| text.contains(raw)),
+            "the message names {raw:?}: {error}"
+        );
+
+        let (status, error) =
+            daemon.post("/capture", json!({"text": "rejected scope", "scope": raw}));
+        assert_eq!(status, 400, "body form {raw:?}: {error}");
+        assert!(
+            error["error"].as_str().is_some_and(|text| text.contains(raw)),
+            "the message names {raw:?}: {error}"
+        );
+    }
+
+    // F2 (fail closed): a rejected request stores nothing, creates no scope row,
+    // and a well-formed id in either form is still accepted.
+    assert_eq!(count(&daemon, "mq_facts"), 0, "a rejected write stores no fact");
+    assert_eq!(count(&daemon, "mq_scopes"), 0, "a rejected request creates no scope row");
+    let accepted = named_scope("well-formed");
+    assert!(search_labels(&daemon, "marker", Some(&accepted)).is_empty());
+    assert!(scope_row_exists(&daemon, &accepted), "a read of a named scope ensures its row");
+}
+
+/// S5 + F1 (preserve): a request that names no scope is served the daemon's own
+/// canonical scope exactly as before, `/summary` and `/status` still describe
+/// that scope, and the v1 "serves one scope only" `400` is gone — another
+/// well-formed scope answers `200` with its own (empty) data.
+#[test]
+fn an_unnamed_request_keeps_the_daemon_scope_and_another_scope_answers_200() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let daemon = Daemon::spawn(temp.path());
+    let own = daemon_scope(&daemon);
+    let elsewhere = named_scope("elsewhere");
+
+    // No scope named: writes and reads keep the daemon's own scope.
+    let captured = capture_in(&daemon, None, "Own");
+    let fact = captured["fact_id"].as_i64().expect("fact id");
+    assert_eq!(count_in_scope(&daemon, "mq_facts", &own), 1);
+    assert!(
+        !search_labels(&daemon, "marker", None).is_empty(),
+        "the own-scope fact stays searchable without a scope"
+    );
+    let summary = expect_ok(daemon.get("/summary"));
+    assert_eq!(summary["scope"], json!(own), "{summary}");
+    assert_eq!(summary["totals"]["facts_total"], json!(1), "{summary}");
+    let status = expect_ok(daemon.get("/status"));
+    assert_eq!(status["scope"], json!(own), "{status}");
+
+    // The rewritten v1 rule: another well-formed scope is served, not refused.
+    assert!(search_labels(&daemon, "marker", Some(&elsewhere)).is_empty());
+    let review = expect_ok(daemon.post("/review", json!({"scope": elsewhere})));
+    assert_eq!(review["candidates"], json!([]), "{review}");
+    assert_eq!(review["reviewed"], json!(0));
+    let metrics = expect_ok(daemon.get(&format!("/metrics?scope={}", urlencode(&elsewhere))));
+    assert_eq!(metrics["scope"], json!(elsewhere), "{metrics}");
+    assert_eq!(metrics["operations"], json!([]), "no series in an unwritten scope");
+    let listing = code_listing(&daemon, &elsewhere);
+    assert_eq!(listing["count"], json!(0), "{listing}");
+
+    // The daemon's own trace still answers its own fact; another scope does not
+    // see it.
+    let trace = expect_ok(daemon.get(&format!("/trace/{fact}")));
+    assert_eq!(trace["fact_id"], json!(fact), "{trace}");
+    let (status, error) = daemon.get(&format!("/trace/{fact}?scope={}", urlencode(&elsewhere)));
+    assert_eq!(status, 404, "{error}");
+}
+
+/// F6 (jobs): the sync queue is per scope — a scope holding a queued job is not
+/// drainable from another scope, and the other scope's run leaves that queue
+/// exactly as it was.
+#[test]
+fn the_job_queue_is_per_scope() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let repo = MiniRepo::new(temp.path());
+    let daemon = Daemon::spawn(temp.path());
+    let own = daemon_scope(&daemon);
+    let zone_a = named_scope("zone-a");
+    let zone_b = named_scope("zone-b");
+
+    // A manifest version bump inside scope A enqueues one `evidence_fetch` job
+    // there (the queue is written by the sync, never seeded by this test).
+    expect_ok(daemon.post(
+        "/sync",
+        json!({"root": repo.root.to_string_lossy(), "scope": zone_a}),
+    ));
+    repo.bump_version("2.0.0");
+    let second = expect_ok(daemon.post(
+        "/sync",
+        json!({"root": repo.root.to_string_lossy(), "scope": zone_a}),
+    ));
+    assert_eq!(second["jobs_enqueued"], 1, "the bump queues in A: {second}");
+    // `mq_sync_jobs` keys the scope by the canonical TEXT id.
+    assert_eq!(count_text_scope(&daemon, "mq_sync_jobs", &zone_a), 1);
+    assert_eq!(
+        count_text_scope(&daemon, "mq_sync_jobs", &own),
+        0,
+        "nothing queued in the own scope"
+    );
+
+    // Scope B has nothing to run, and running there dequeues nothing of A's.
+    let elsewhere = expect_ok(daemon.post("/jobs/run", json!({"scope": zone_b})));
+    assert_eq!(elsewhere["executed"], json!(0), "{elsewhere}");
+    assert_eq!(elsewhere["job"], Value::Null, "{elsewhere}");
+    assert_eq!(
+        count_text_scope(&daemon, "mq_sync_jobs", &zone_a),
+        1,
+        "A's queued job is still queued after B's run"
+    );
+    assert_eq!(count_text_scope(&daemon, "mq_sync_jobs", &zone_b), 0);
+}
+
+// ---------------------------------------------------------------------------
+// Service lifecycle (unit G2: F1-F3, S1-S4)
+// ---------------------------------------------------------------------------
+
+/// `mnemora service <flags>`: the real binary, captured output.
+fn service_cli(args: &[String]) -> std::process::Output {
+    std::process::Command::new(common::BIN)
+        .arg("service")
+        .args(args)
+        .output()
+        .expect("run mnemora service")
+}
+
+/// F1/S1/S2: `mnemora service` prints one systemd --user unit whose ExecStart
+/// runs this binary's `run`, and the same inputs always print the same bytes.
+#[test]
+fn service_prints_a_systemd_user_unit_for_the_given_flags() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let data_dir = temp.path().join("data");
+    let dir = data_dir.display().to_string();
+    // Deliberately not in usage order: the unit is canonical, not input order.
+    let output = service_cli(&[
+        "--log-level".into(),
+        "debug".into(),
+        "--data-dir".into(),
+        dir.clone(),
+        "--bind".into(),
+        "127.0.0.1".into(),
+        "--port".into(),
+        "7501".into(),
+    ]);
+    assert!(
+        output.status.success(),
+        "service renders: status={} stderr={}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let exec = format!("ExecStart={} run --port 7501 --bind 127.0.0.1 --data-dir {dir}", common::BIN);
+    assert_eq!(
+        stdout.lines().collect::<Vec<_>>(),
+        vec![
+            "[Unit]",
+            "Description=Mnemora Quipu — graph second brain daemon",
+            "After=network.target",
+            "",
+            "[Service]",
+            exec.as_str(),
+            "Restart=on-failure",
+            "RestartSec=2",
+            "Environment=MNEMORA_LOG_LEVEL=debug",
+            "",
+            "[Install]",
+            "WantedBy=default.target",
+        ],
+        "the frozen unit text (F1)"
+    );
+    assert!(stdout.ends_with('\n'), "the unit ends with a newline: {stdout:?}");
+
+    // S2: the ExecStart path is the binary that rendered the unit.
+    let exec_path = exec
+        .strip_prefix("ExecStart=")
+        .and_then(|rest| rest.split(' ').next())
+        .expect("ExecStart carries the binary path");
+    assert_eq!(
+        std::fs::canonicalize(exec_path).expect("the ExecStart binary exists"),
+        std::fs::canonicalize(common::BIN).expect("the built binary exists"),
+        "the unit embeds current_exe(), not a hardcoded path"
+    );
+
+    // S1: the same flags in another order are the same unit, byte for byte.
+    let again = service_cli(&[
+        "--port".into(),
+        "7501".into(),
+        "--bind".into(),
+        "127.0.0.1".into(),
+        "--data-dir".into(),
+        dir,
+        "--log-level".into(),
+        "debug".into(),
+    ]);
+    assert!(again.status.success(), "{again:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&again.stdout),
+        stdout,
+        "render is deterministic and order-independent"
+    );
+}
+
+/// F1: a flag the caller did not pass is not invented in the unit — `run`'s own
+/// defaults apply.
+#[test]
+fn service_without_flags_renders_only_the_run_defaults() {
+    let output = service_cli(&[]);
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains(&format!("\nExecStart={} run\n", common::BIN)),
+        "an unflagged unit runs `run` with the daemon defaults: {stdout}"
+    );
+    assert!(!stdout.contains("--port"), "{stdout}");
+    assert!(!stdout.contains("--data-dir"), "{stdout}");
+    assert!(!stdout.contains("Environment="), "no level, no Environment line: {stdout}");
+}
+
+/// F2/S3: `--unit-path` writes exactly the rendered unit; a missing parent is an
+/// error that writes nothing, and a relative path is refused.
+#[test]
+fn service_writes_the_unit_to_an_explicit_path_and_refuses_a_missing_parent() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let rendered = service_cli(&[]);
+    assert!(rendered.status.success(), "{rendered:?}");
+
+    let unit_path = temp.path().join("mnemora.service");
+    let written = service_cli(&["--unit-path".into(), unit_path.display().to_string()]);
+    assert!(
+        written.status.success(),
+        "status={} stderr={}",
+        written.status,
+        String::from_utf8_lossy(&written.stderr)
+    );
+    assert!(
+        written.stdout.is_empty(),
+        "the file form prints nothing to stdout: {:?}",
+        String::from_utf8_lossy(&written.stdout)
+    );
+    assert_eq!(
+        std::fs::read_to_string(&unit_path).expect("the unit file exists"),
+        String::from_utf8_lossy(&rendered.stdout),
+        "the file holds exactly the rendered text"
+    );
+
+    // Parents are never auto-created.
+    let missing = temp.path().join("missing-dir").join("mnemora.service");
+    let failed = service_cli(&["--unit-path".into(), missing.display().to_string()]);
+    assert!(!failed.status.success(), "a missing parent is an error: {failed:?}");
+    let stderr = String::from_utf8_lossy(&failed.stderr);
+    assert!(
+        stderr.contains(&missing.display().to_string()),
+        "the diagnostic names the path: {stderr}"
+    );
+    assert!(
+        !temp.path().join("missing-dir").exists(),
+        "no parent directory was created"
+    );
+
+    // `--unit-path` is an explicit path: relative is refused, nothing is written.
+    let relative = service_cli(&["--unit-path".into(), "mnemora.service".into()]);
+    assert!(!relative.status.success(), "a relative path is refused: {relative:?}");
+    assert!(
+        String::from_utf8_lossy(&relative.stderr).contains("absolute"),
+        "the diagnostic asks for an absolute path: {}",
+        String::from_utf8_lossy(&relative.stderr)
+    );
+    assert!(
+        !Path::new("mnemora.service").exists(),
+        "the refused path was not created"
+    );
+
+    // The unit is rendered by the verb-less form; start/stop print commands.
+    let with_start = service_cli(&[
+        "start".into(),
+        "--unit-path".into(),
+        unit_path.display().to_string(),
+    ]);
+    assert!(!with_start.status.success(), "`start --unit-path` is refused: {with_start:?}");
+    assert!(
+        String::from_utf8_lossy(&with_start.stderr).contains("--unit-path"),
+        "the diagnostic names the flag: {}",
+        String::from_utf8_lossy(&with_start.stderr)
+    );
+}
+
+/// F3/S4: `service start`/`stop` are honest sugar — they print the copy-paste
+/// block naming `mnemora.service` and touch nothing.
+#[test]
+fn service_start_and_stop_print_the_copy_paste_commands() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let data_dir = temp.path().join("data");
+
+    let start = service_cli(&[
+        "start".into(),
+        "--port".into(),
+        "7501".into(),
+        "--data-dir".into(),
+        data_dir.display().to_string(),
+    ]);
+    assert!(
+        start.status.success(),
+        "status={} stderr={}",
+        start.status,
+        String::from_utf8_lossy(&start.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&start.stdout);
+    assert!(
+        stdout.contains(&format!("ExecStart={} run --port 7501", common::BIN)),
+        "start prints the unit it validated: {stdout}"
+    );
+    assert!(
+        stdout.contains("systemctl --user daemon-reload\nsystemctl --user enable --now mnemora.service\n"),
+        "start prints the two copy-paste lines: {stdout}"
+    );
+    assert!(
+        !data_dir.exists() && !temp.path().join("mnemora.pid").exists(),
+        "start is sugar: it creates no data dir and no pidfile"
+    );
+
+    let stop = service_cli(&["stop".into()]);
+    assert!(
+        stop.status.success(),
+        "status={} stderr={}",
+        stop.status,
+        String::from_utf8_lossy(&stop.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&stop.stdout);
+    assert!(
+        stdout.contains("systemctl --user disable --now mnemora.service\n"),
+        "stop prints the disable-now line: {stdout}"
+    );
+    assert!(
+        stdout.contains("systemctl --user stop mnemora.service\n"),
+        "stop prints the plain stop line: {stdout}"
+    );
+    assert!(!stdout.contains("[Unit]"), "stop prints no unit text: {stdout}");
+}
+
+/// PRESERVE (F5): the service work leaves `run`'s flag validation and its
+/// "nothing created before the flags are valid" order alone — an unparsable
+/// `--port` still fails fast with the same diagnostic.
+#[test]
+fn run_still_rejects_an_unparsable_port_before_any_state() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let data_dir = temp.path().join("data");
+    let output = std::process::Command::new(common::BIN)
+        .arg("run")
+        .arg("--port")
+        .arg("nope")
+        .arg("--data-dir")
+        .arg(&data_dir)
+        .output()
+        .expect("run mnemora with a bad port");
+    assert!(!output.status.success(), "a bad port is fatal: {output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("--port must be a TCP port (0..=65535), got \"nope\""),
+        "the run diagnostic is unchanged: {stderr}"
+    );
+    assert!(!data_dir.exists(), "nothing was created");
+    assert!(!temp.path().join("mnemora.pid").exists(), "nothing was locked");
+}
+
+/// PRESERVE (differential check of the shared flag parser): `ps` reads only the
+/// flags it uses — every other value flag the CLI's one parser knows (`--port`,
+/// `--bind`, and now `--unit-path`) is accepted and ignored, exactly as the
+/// first two already were before this unit. Pinned because adding `--unit-path`
+/// to that shared vocabulary changed this command's answer to it.
+#[test]
+fn ps_ignores_the_value_flags_it_does_not_read() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let dir = temp.path().join("data").display().to_string();
+    for extra in [
+        vec!["--port".to_owned(), "3".to_owned()],
+        vec!["--unit-path".to_owned(), "/x".to_owned()],
+    ] {
+        let output = std::process::Command::new(common::BIN)
+            .arg("ps")
+            .args(&extra)
+            .arg("--data-dir")
+            .arg(&dir)
+            .output()
+            .expect("run mnemora ps");
+        assert_eq!(output.status.code(), Some(1), "no pidfile → exit 1: {output:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            "mnemora not running\n",
+            "{extra:?}"
+        );
+        assert!(
+            output.stderr.is_empty(),
+            "an ignored flag prints no diagnostic: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
 }

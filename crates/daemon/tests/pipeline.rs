@@ -47,8 +47,19 @@ fn write_bulk_sources(root: &Path, files: usize, symbols: usize) {
     }
 }
 
+/// `/sync` for one root, naming the daemon's own canonical scope: these pins
+/// describe an explicitly same-scope sync, so they are unaffected by F3 (a root
+/// with no scope named syncs into the root's resolved scope instead, which
+/// `tests/acceptance.rs` covers).
 fn sync(daemon: &Daemon, root: &Path) -> Value {
-    expect_ok(daemon.post("/sync", json!({"root": root.to_string_lossy()})))
+    let scope = expect_ok(daemon.get("/summary"))["scope"]
+        .as_str()
+        .expect("summary carries the canonical scope")
+        .to_owned();
+    expect_ok(daemon.post(
+        "/sync",
+        json!({"root": root.to_string_lossy(), "scope": scope}),
+    ))
 }
 
 fn timing(report: &Value, key: &str) -> f64 {
@@ -310,10 +321,7 @@ fn sync_pipeline_indexes_code_and_records_manifest_adoptions() {
     let repo = MiniRepo::new(temp.path());
     let daemon = Daemon::spawn(temp.path());
 
-    let report = expect_ok(daemon.post(
-        "/sync",
-        json!({"root": repo.root.to_string_lossy()}),
-    ));
+    let report = sync(&daemon, &repo.root);
     assert_eq!(report["files_scanned"], 2, "{report}");
     assert_eq!(report["files_persisted"], 2, "{report}");
     assert_eq!(report["files_skipped"], 0, "{report}");
@@ -384,9 +392,9 @@ fn jobs_run_executes_an_evidence_fetch_without_creating_facts() {
     let repo = MiniRepo::new(temp.path());
     let daemon = Daemon::spawn(temp.path());
 
-    expect_ok(daemon.post("/sync", json!({"root": repo.root.to_string_lossy()})));
+    sync(&daemon, &repo.root);
     repo.bump_version("2.0.0");
-    let second = expect_ok(daemon.post("/sync", json!({"root": repo.root.to_string_lossy()})));
+    let second = sync(&daemon, &repo.root);
     assert_eq!(second["jobs_enqueued"], 1, "version bump queues a fetch: {second}");
     assert_eq!(second["manifests"][0]["changed"], 1, "{second}");
     assert_eq!(second["adoptions"], 2, "both declarations are re-recorded: {second}");
@@ -438,9 +446,9 @@ fn queued_jobs_survive_a_daemon_restart() {
     let repo = MiniRepo::new(temp.path());
     let mut first = Daemon::spawn(temp.path());
 
-    expect_ok(first.post("/sync", json!({"root": repo.root.to_string_lossy()})));
+    sync(&first, &repo.root);
     repo.bump_version("3.0.0");
-    let second_sync = expect_ok(first.post("/sync", json!({"root": repo.root.to_string_lossy()})));
+    let second_sync = sync(&first, &repo.root);
     assert_eq!(second_sync["jobs_enqueued"], 1, "{second_sync}");
     assert_eq!(expect_ok(first.get("/status"))["jobs"]["queued"], 1);
 

@@ -14,6 +14,13 @@
 //!   across a size-based rotation).
 //! - `doctor [--data-dir DIR] [--json]` — the same diagnostic payload as
 //!   `GET /doctor`; exit 0 when no check fails, 1 otherwise.
+//! - `service [--port N] [--bind ADDR] [--data-dir DIR] [--log-level L]
+//!   [--unit-path FILE]` — print a systemd --user unit whose `ExecStart` is
+//!   this binary's `run` with the flags as given (`--unit-path` writes the unit
+//!   to that file instead). `service start` / `service stop` print the
+//!   `systemctl --user` copy-paste lines for that unit; they run no process
+//!   management behind systemd's back. The install is the caller's redirect:
+//!   `mnemora service > ~/.config/systemd/user/mnemora.service`.
 //! - `--version` / `-V` / `version` — print the crate version.
 //!
 //! Observability (T12 hardening): every log line is
@@ -83,6 +90,10 @@ const LOG_ROTATE_BYTES: u64 = 8 * 1024 * 1024;
 const LOG_ROTATE_BYTES_ENV: &str = "MNEMORA_LOG_MAX_BYTES";
 /// Suffix of the single kept previous log file (`<name>.1`).
 const LOG_ROTATE_SUFFIX: &str = ".1";
+/// systemd --user unit name the copy-paste blocks name.
+const SERVICE_UNIT_NAME: &str = "mnemora.service";
+/// Unit description (F1: fixed text, not derived from the flags).
+const SERVICE_DESCRIPTION: &str = "Mnemora Quipu — graph second brain daemon";
 
 /// Process-wide graceful-shutdown flag set by SIGTERM/SIGINT.
 static SIGNAL_STOP: AtomicBool = AtomicBool::new(false);
@@ -411,6 +422,8 @@ fn usage() -> &'static str {
      \x20 mnemora stop [--data-dir DIR]\n\
      \x20 mnemora logs [-f] [--data-dir DIR]\n\
      \x20 mnemora doctor [--data-dir DIR] [--json]\n\
+     \x20 mnemora service [--port N] [--bind ADDR] [--data-dir DIR] [--log-level LEVEL] [--unit-path FILE]\n\
+     \x20 mnemora service start|stop [--port N] [--bind ADDR] [--data-dir DIR] [--log-level LEVEL]\n\
      \x20 mnemora --version\n\
      \n\
      run flags:\n\
@@ -422,7 +435,23 @@ fn usage() -> &'static str {
      logs flags:\n\
      \x20 -f              follow the log file\n\
      doctor flags:\n\
-     \x20 --json          print the raw `GET /doctor` payload instead of a summary\n"
+     \x20 --json          print the raw `GET /doctor` payload instead of a summary\n\
+     service (systemd --user):\n\
+     \x20 no verb         print the unit; redirect it into ~/.config/systemd/user/mnemora.service\n\
+     \x20 start|stop      print the systemctl --user lines that install/remove that unit\n\
+     \x20 --unit-path F   write the unit to F instead of stdout (absolute; parent must exist)\n"
+}
+
+/// `--port`: a TCP port, or `None` when the flag was not given (each command
+/// decides what its own default is).
+fn parse_port(raw: Option<&str>) -> Result<Option<u16>, String> {
+    match raw {
+        Some(raw) => raw
+            .parse()
+            .map(Some)
+            .map_err(|_| format!("--port must be a TCP port (0..=65535), got {raw:?}")),
+        None => Ok(None),
+    }
 }
 
 fn parse_flags(args: &[String]) -> Result<BTreeMap<String, String>, String> {
@@ -435,7 +464,8 @@ fn parse_flags(args: &[String]) -> Result<BTreeMap<String, String>, String> {
             None => (arg.clone(), None),
         };
         match name.as_str() {
-            "--port" | "--bind" | "--data-dir" | "--mnemora-url" | "--log-level" => {
+            "--port" | "--bind" | "--data-dir" | "--mnemora-url" | "--log-level"
+            | "--unit-path" => {
                 let value = match inline {
                     Some(value) => value,
                     None => {
@@ -478,6 +508,7 @@ fn dispatch(args: Vec<String>) -> Result<i32, String> {
         Some("stop") => cmd_stop(parse_flags(&args[1..])?),
         Some("logs") => cmd_logs(parse_flags(&args[1..])?),
         Some("doctor") => cmd_doctor(parse_flags(&args[1..])?),
+        Some("service") => cmd_service(&args[1..]),
         Some("--version") | Some("-V") | Some("version") => {
             println!("mnemora {}", env!("CARGO_PKG_VERSION"));
             Ok(0)
@@ -513,12 +544,7 @@ fn cmd_run(flags: BTreeMap<String, String>) -> Result<i32, String> {
     )?;
     let data_dir = data_dir_flag(&flags)?;
     let paths = paths_for(data_dir);
-    let port: u16 = match flags.get("--port") {
-        Some(raw) => raw
-            .parse()
-            .map_err(|_| format!("--port must be a TCP port (0..=65535), got {raw:?}"))?,
-        None => DEFAULT_PORT,
-    };
+    let port = parse_port(flags.get("--port").map(String::as_str))?.unwrap_or(DEFAULT_PORT);
     let bind = flags.get("--bind").cloned().unwrap_or_else(|| DEFAULT_BIND.to_owned());
 
     // The runtime directory first: creating it through the data directory
@@ -863,6 +889,147 @@ fn cmd_logs(flags: BTreeMap<String, String>) -> Result<i32, String> {
     }
 }
 
+/// Which `systemctl --user` block `mnemora service start|stop` prints.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ServiceVerb {
+    Start,
+    Stop,
+}
+
+/// The systemd --user unit for `run` with these flags (`render_service_unit`,
+/// F1/F4).
+///
+/// Only what the caller gave appears, in the canonical flag order: a flag the
+/// caller did not pass is left to `run`'s own default instead of being frozen
+/// into the unit. The log level becomes `Environment=MNEMORA_LOG_LEVEL` (the
+/// daemon reads that variable; the flag is not repeated in `ExecStart`), and
+/// the binary path is this process's `current_exe()` — resolved here, at render
+/// time, so the unit names the binary that rendered it. Pure otherwise: no
+/// filesystem access, so the same inputs always render the same bytes.
+fn render_service_unit(
+    port: Option<u16>,
+    bind: Option<&str>,
+    data_dir: Option<&Path>,
+    log_level: Option<&str>,
+) -> String {
+    // `current_exe` cannot fail for a running binary except in exotic sandboxes;
+    // the PATH name keeps the unit honest rather than embedding a fake path.
+    let binary = std::env::current_exe()
+        .map(|path| path.display().to_string())
+        .unwrap_or_else(|_| "mnemora".to_owned());
+    let mut exec_start = format!("{binary} run");
+    if let Some(port) = port {
+        exec_start.push_str(&format!(" --port {port}"));
+    }
+    if let Some(bind) = bind {
+        exec_start.push_str(&format!(" --bind {bind}"));
+    }
+    if let Some(data_dir) = data_dir {
+        exec_start.push_str(&format!(" --data-dir {}", data_dir.display()));
+    }
+
+    // No `User=` (this is a user unit) and no `WorkingDirectory=`: the daemon
+    // resolves its scope from the data it serves, not from a directory the unit
+    // would have to invent.
+    let mut unit = format!(
+        "[Unit]\nDescription={SERVICE_DESCRIPTION}\nAfter=network.target\n\n[Service]\nExecStart={exec_start}\nRestart=on-failure\nRestartSec=2\n"
+    );
+    if let Some(level) = log_level {
+        unit.push_str(&format!("Environment={LOG_LEVEL_ENV}={level}\n"));
+    }
+    unit.push_str("\n[Install]\nWantedBy=default.target\n");
+    unit
+}
+
+/// The copy-paste block of `service start|stop` (F3/S4): the only instruction
+/// this CLI gives about systemd, with no process management behind it.
+fn service_commands(verb: ServiceVerb) -> String {
+    match verb {
+        ServiceVerb::Start => format!(
+            "systemctl --user daemon-reload\nsystemctl --user enable --now {SERVICE_UNIT_NAME}\n"
+        ),
+        ServiceVerb::Stop => format!(
+            "systemctl --user disable --now {SERVICE_UNIT_NAME}\nsystemctl --user stop {SERVICE_UNIT_NAME}\n"
+        ),
+    }
+}
+
+/// `mnemora service [start|stop] [flags]`.
+///
+/// - no verb: print the unit (`--unit-path FILE` writes it to FILE instead);
+/// - `start`: print the unit, then the two lines that install and enable it;
+/// - `stop`: print the two lines that disable and stop it.
+///
+/// Every form is a pure text command: nothing here writes a pidfile, touches a
+/// data directory or starts a process.
+fn cmd_service(args: &[String]) -> Result<i32, String> {
+    let (verb, rest) = match args.first().map(String::as_str) {
+        Some("start") => (Some(ServiceVerb::Start), &args[1..]),
+        Some("stop") => (Some(ServiceVerb::Stop), &args[1..]),
+        Some(other) if !other.starts_with('-') => {
+            return Err(format!(
+                "unknown service command {other:?} (expected start or stop)"
+            ));
+        }
+        _ => (None, args),
+    };
+    let flags = parse_flags(rest)?;
+    if verb.is_some() && flags.contains_key("--unit-path") {
+        return Err(
+            "--unit-path is only for `mnemora service` without start/stop (start/stop print commands)"
+                .to_owned(),
+        );
+    }
+    let port = parse_port(flags.get("--port").map(String::as_str))?;
+    // Validated like `run` validates it, then rendered in the canonical name so
+    // the unit text stays byte-stable whatever spelling the caller used.
+    let log_level = match flags.get("--log-level").map(String::as_str) {
+        Some(raw) => Some(
+            Level::from_name(raw)
+                .ok_or_else(|| invalid_log_level("--log-level", raw))?
+                .label()
+                .to_ascii_lowercase(),
+        ),
+        None => None,
+    };
+    let unit = render_service_unit(
+        port,
+        flags.get("--bind").map(String::as_str),
+        flags.get("--data-dir").map(Path::new),
+        log_level.as_deref(),
+    );
+    match verb {
+        Some(ServiceVerb::Start) => {
+            // The unit is printed first: the documented install is a redirect,
+            // and `start` is the form that also tells the caller what to run.
+            print!("{unit}\n");
+            print!("{}", service_commands(ServiceVerb::Start));
+        }
+        Some(ServiceVerb::Stop) => print!("{}", service_commands(ServiceVerb::Stop)),
+        None => match flags.get("--unit-path") {
+            Some(path) => write_unit_file(Path::new(path), &unit)?,
+            None => print!("{unit}"),
+        },
+    }
+    Ok(0)
+}
+
+/// Write the rendered unit to an explicit absolute path.
+///
+/// The parent directory is never created: the caller named the file, so a
+/// missing directory is an error rather than a directory this process invents
+/// (`~/.config/systemd/user` exists on the systemd target).
+fn write_unit_file(path: &Path, unit: &str) -> Result<(), String> {
+    if !path.is_absolute() {
+        return Err(format!(
+            "--unit-path must be an absolute path, got {}",
+            path.display()
+        ));
+    }
+    fs::write(path, unit)
+        .map_err(|error| format!("cannot write unit {}: {error}", path.display()))
+}
+
 /// SIGTERM/SIGINT → graceful shutdown (pidfile removal, bounded drain).
 extern "C" fn on_signal(_signal: libc::c_int) {
     SIGNAL_STOP.store(true, Ordering::SeqCst);
@@ -1000,6 +1167,85 @@ mod tests {
         assert!(
             current.contains("line 11") && !current.contains("line 0"),
             "the fresh file continues after the rotation: {current:?}"
+        );
+    }
+
+    #[test]
+    fn render_service_unit_is_deterministic_and_byte_stable() {
+        let dir = Path::new("/home/u/.mnemora/data");
+        let first = render_service_unit(Some(7501), Some("127.0.0.1"), Some(dir), Some("debug"));
+        let second = render_service_unit(Some(7501), Some("127.0.0.1"), Some(dir), Some("debug"));
+        assert_eq!(first, second, "same inputs render the same unit (S1)");
+
+        let exe = std::env::current_exe()
+            .expect("current exe")
+            .display()
+            .to_string();
+        assert_eq!(
+            first,
+            format!(
+                "[Unit]\n\
+                 Description=Mnemora Quipu — graph second brain daemon\n\
+                 After=network.target\n\
+                 \n\
+                 [Service]\n\
+                 ExecStart={exe} run --port 7501 --bind 127.0.0.1 --data-dir /home/u/.mnemora/data\n\
+                 Restart=on-failure\n\
+                 RestartSec=2\n\
+                 Environment=MNEMORA_LOG_LEVEL=debug\n\
+                 \n\
+                 [Install]\n\
+                 WantedBy=default.target\n"
+            ),
+            "the frozen unit text (F1)"
+        );
+        // Honest user unit: no system user, no working directory requirement.
+        assert!(!first.contains("User="), "{first}");
+        assert!(!first.contains("WorkingDirectory="), "{first}");
+    }
+
+    #[test]
+    fn service_unit_renders_only_the_flags_it_was_given() {
+        let exe = std::env::current_exe()
+            .expect("current exe")
+            .display()
+            .to_string();
+        let plain = render_service_unit(None, None, None, None);
+        assert!(
+            plain.contains(&format!("\nExecStart={exe} run\n")),
+            "an unflagged unit runs `run` with the daemon defaults: {plain}"
+        );
+        assert!(!plain.contains("--data-dir"), "{plain}");
+        assert!(!plain.contains("Environment="), "no level, no Environment line: {plain}");
+
+        let other = render_service_unit(
+            Some(8123),
+            Some("0.0.0.0"),
+            Some(Path::new("/srv/q/data")),
+            Some("warn"),
+        );
+        assert!(
+            other.contains(&format!(
+                "\nExecStart={exe} run --port 8123 --bind 0.0.0.0 --data-dir /srv/q/data\n"
+            )),
+            "flag changes land in ExecStart (S1): {other}"
+        );
+        assert!(other.contains("Environment=MNEMORA_LOG_LEVEL=warn\n"), "{other}");
+    }
+
+    #[test]
+    fn service_commands_name_the_unit_for_start_and_stop() {
+        assert_eq!(
+            service_commands(ServiceVerb::Start),
+            "systemctl --user daemon-reload\n\
+             systemctl --user enable --now mnemora.service\n",
+            "the two copy-paste lines of `service start` (F3/S4)"
+        );
+        assert_eq!(
+            service_commands(ServiceVerb::Stop),
+            "systemctl --user disable --now mnemora.service\n\
+             systemctl --user stop mnemora.service\n",
+            "the two copy-paste lines of `service stop` (F3/S4)"
         );
     }
 

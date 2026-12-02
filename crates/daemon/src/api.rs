@@ -23,9 +23,13 @@
 //!   widget reads the aliases while the T12 contract names the aggregates;
 //! - search rows carry both the engine shape (`kind`, `id`, `label`, `score`)
 //!   and the handoff aliases (`kind_label`, `title`, `preview`, `truncated`);
-//! - scope: this daemon serves exactly one canonical scope (resolved at
-//!   startup). A request may pass that same scope or omit it; any other scope
-//!   is a `400` (multi-scope serving is outside v1 — fail closed, D10/D15).
+//! - scope: the daemon never guesses a caller's scope over HTTP (it cannot see
+//!   the caller's cwd). A request may **name** one through the existing `scope`
+//!   query/body parameter, in the canonical `<project>@<8hex>` form; a
+//!   well-formed name is served (an unwritten scope answers empty on reads and
+//!   gets its scope row on the first write), an omitted name is the daemon's own
+//!   canonical scope (v1-compatible), and only a malformed id is a `400` — fail
+//!   closed, D10/D15 (F1/F2/F4).
 //!
 //! Observability surfaces (T12 hardening):
 //!
@@ -181,7 +185,7 @@ pub fn route(request: &Request, state: &DaemonState) -> Response {
         "/metrics" => method(request, "GET").and_then(|()| metrics(request, state)),
         "/doctor" => method(request, "GET").and_then(|()| doctor(state)),
         path if path.starts_with("/trace/") => method(request, "GET")
-            .and_then(|()| trace_fact(state, path.trim_start_matches("/trace/"))),
+            .and_then(|()| trace_fact(request, state, path.trim_start_matches("/trace/"))),
         other => Err(ApiError::NotFound(format!("unknown endpoint {other}"))),
     };
 
@@ -267,23 +271,41 @@ fn method(request: &Request, expected: &str) -> Result<(), ApiError> {
     }
 }
 
-/// Resolve the request scope. One daemon = one canonical scope (fail closed).
+/// Name of the scope a request carries, if any: the existing `scope` query
+/// parameter first, then the body field of the same name (F2).
+fn named_scope(request: &Request, body: Option<&Value>) -> Option<String> {
+    request.query("scope").map(str::to_owned).or_else(|| {
+        body.and_then(|body| body.get("scope"))
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    })
+}
+
+/// Parse a named scope (F2): only a canonical `<project>@<8 lowercase hex>` id is
+/// accepted. Nothing is normalized and nothing is guessed, and the refusal names
+/// the value that was sent.
+fn parse_scope(raw: &str) -> Result<ScopeId, ApiError> {
+    raw.parse::<ScopeId>().map_err(|_| {
+        ApiError::BadRequest(format!(
+            "scope must be a canonical <project>@<8 lowercase hex> id, got {raw:?}"
+        ))
+    })
+}
+
+/// Resolve the scope one request is served for (F1/F2/F4).
+///
+/// No scope named means the daemon's own canonical scope, which is what keeps a
+/// v1 caller byte-identical. A named scope is served exactly as named: reads
+/// answer its data (empty when nothing was captured yet) and writes create its
+/// scope row on demand through the engine's `ensure_scope`.
 fn scope_for(
     request: &Request,
     body: Option<&Value>,
     state: &DaemonState,
 ) -> Result<ScopeId, ApiError> {
-    let requested = request
-        .query("scope")
-        .map(str::to_owned)
-        .or_else(|| body.and_then(|body| body.get("scope")).and_then(Value::as_str).map(str::to_owned));
-    match requested {
+    match named_scope(request, body) {
         None => Ok(state.scope.clone()),
-        Some(scope) if scope == state.scope.to_string() => Ok(state.scope.clone()),
-        Some(scope) => Err(ApiError::BadRequest(format!(
-            "this daemon serves scope {} only (requested {scope:?}); multi-scope serving is outside v1",
-            state.scope
-        ))),
+        Some(raw) => parse_scope(&raw),
     }
 }
 
@@ -1636,7 +1658,11 @@ const CODE_MAP_DEFAULT_LIMIT: usize = 100;
 /// graph answer byte for byte. Bounds: `limit` caps the page (default 100, the
 /// endpoint's D13 row cap applies) and the payload is re-trimmed to the D28-P5
 /// byte budget by dropping rows whole — never slicing one.
-fn code_map_listing(request: &Request, state: &DaemonState) -> Result<Value, ApiError> {
+fn code_map_listing(
+    request: &Request,
+    state: &DaemonState,
+    scope: &ScopeId,
+) -> Result<Value, ApiError> {
     // D3: symbol name search is not implemented, so the prefix is the only
     // filter this branch honors and a path-less request is refused by name. An
     // empty `path=` is no prefix at all — it would list the whole scope, which
@@ -1657,7 +1683,7 @@ fn code_map_listing(request: &Request, state: &DaemonState) -> Result<Value, Api
     // The code-graph tables key their scope by the canonical TEXT id (unlike
     // the knowledge tables' integer scope row), and this is a pure read: no
     // ensure_scope write, no mutation of the code data.
-    let scope = state.scope.to_string();
+    let canonical = scope.to_string();
     // One row over `limit` is fetched to tell "exactly a full page" apart from
     // "there is more"; the prefix match is `substr`, so a `%` or `_` in the
     // caller's path stays a literal character instead of a LIKE wildcard.
@@ -1672,7 +1698,7 @@ fn code_map_listing(request: &Request, state: &DaemonState) -> Result<Value, Api
                   LIMIT ?3",
             )?;
             let rows = statement.query_map(
-                params![scope, prefix, (limit + 1) as i64],
+                params![canonical, prefix, (limit + 1) as i64],
                 |row| {
                     Ok((
                         row.get(0)?,
@@ -1733,7 +1759,7 @@ fn graph_query(request: &Request, state: &DaemonState) -> Result<Value, ApiError
     // answered before any node resolution (id, name and the depth bound below
     // belong to the knowledge walk, not to this branch).
     if request.query("kind") == Some("code") {
-        return code_map_listing(request, state);
+        return code_map_listing(request, state, &scope);
     }
     let requested_depth = match request.query("depth") {
         Some(raw) => raw
@@ -1812,10 +1838,29 @@ fn graph_query(request: &Request, state: &DaemonState) -> Result<Value, ApiError
     })
 }
 
-fn trace_fact(state: &DaemonState, raw_id: &str) -> Result<Value, ApiError> {
+fn trace_fact(request: &Request, state: &DaemonState, raw_id: &str) -> Result<Value, ApiError> {
     let fact_id: i64 = raw_id
         .parse()
         .map_err(|_| ApiError::BadRequest(format!("trace id must be a fact id, got {raw_id:?}")))?;
+    let scope = scope_for(request, None, state)?;
+    let canonical = scope.to_string();
+    // F4: a per-scope read. A fact id is global, so the scope is checked before
+    // the report is built (a pure read — no scope row is created here): a fact of
+    // another scope is `not found` for this one.
+    let owner: Option<String> = state.store.with_connection(|conn| {
+        conn.query_row(
+            "SELECT s.scope_id FROM mq_facts f JOIN mq_scopes s ON s.id = f.scope_id
+              WHERE f.id = ?1",
+            params![fact_id],
+            |row| row.get(0),
+        )
+        .optional()
+    })?;
+    if owner.as_deref() != Some(canonical.as_str()) {
+        return Err(ApiError::NotFound(format!(
+            "fact {fact_id} not found in scope {canonical}"
+        )));
+    }
     let report = match state
         .store
         .with_connection(|conn| trace::trace_fact(conn, fact_id))
@@ -1874,9 +1919,39 @@ fn trace_fact(state: &DaemonState, raw_id: &str) -> Result<Value, ApiError> {
 // POST /sync, /jobs/run
 // ---------------------------------------------------------------------------
 
+/// Resolve the scope one `/sync` request syncs into (F3).
+///
+/// An explicit `scope` is the caller's choice and always wins, `root` or not.
+/// Without one, a named `root` is resolved through the engine resolver
+/// (config binding, then git anchor, then auto scope), so a project under a
+/// `~/.mnemora/config.toml` binding or a git root is synced into its canonical
+/// scope. A request that names neither keeps the daemon's own canonical scope,
+/// which is what makes a v1 `/sync` byte-compatible.
+fn sync_scope(request: &Request, body: &Value, state: &DaemonState) -> Result<ScopeId, ApiError> {
+    if let Some(raw) = named_scope(request, Some(body)) {
+        return parse_scope(&raw);
+    }
+    let Some(raw_root) = body.get("root").and_then(Value::as_str) else {
+        return Ok(state.scope.clone());
+    };
+    // The same loader `mnemora run` uses at startup (`ConfigBindings::load()`
+    // reads `$HOME/.mnemora/config.toml`): the daemon keeps no second copy, and
+    // one root resolution reads it once.
+    engine::scope::resolve(
+        Path::new(raw_root),
+        &engine::scope::ConfigBindings::load(),
+        None,
+    )
+    .map_err(|error| {
+        ApiError::BadRequest(format!(
+            "cannot resolve the scope of sync root {raw_root:?}: {error}"
+        ))
+    })
+}
+
 fn sync(request: &Request, state: &DaemonState) -> Result<Value, ApiError> {
     let body = request.json().map_err(ApiError::BadRequest)?;
-    let scope = scope_for(request, Some(&body), state)?;
+    let scope = sync_scope(request, &body, state)?;
     let root = match body.get("root").and_then(Value::as_str) {
         Some(root) => PathBuf::from(root),
         None => state.root.clone(),
