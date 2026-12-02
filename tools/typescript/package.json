@@ -1,0 +1,28 @@
+{
+  "name": "mnemora-quipu",
+  "version": "0.1.0",
+  "description": "Mnemora-Quipu — graph second brain for pi-agent: native pi extension + MCP stdio client over the local daemon (D19/D21/D23).",
+  "license": "MIT",
+  "type": "module",
+  "pi": {
+    "extensions": [
+      "./src/main.ts"
+    ]
+  },
+  "bin": {
+    "mnemora-quipu-mcp": "./dist/mcp.js"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "test": "node --test tests/*.test.mjs"
+  },
+  "files": [
+    "src",
+    "dist"
+  ],
+  "devDependencies": {
+    "@types/node": "^26.6.11"
+  }
+}
