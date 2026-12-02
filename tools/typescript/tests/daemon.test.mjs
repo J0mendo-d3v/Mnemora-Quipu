@@ -3,7 +3,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { createDaemonClient, ENDPOINTS } from "../src/daemon.js";
+import { createDaemonClient, ENDPOINTS, TIMEOUTS } from "../src/daemon.js";
 import {
   SUMMARY_FIXTURE,
   STATUS_FIXTURE,
@@ -17,6 +17,26 @@ import {
 function client(t, handler) {
   const calls = installFetch(t, handler);
   return { daemon: createDaemonClient({ baseUrl: "http://127.0.0.1:7461" }), calls };
+}
+
+/**
+ * A request that never answers on its own: it rejects with the abort reason
+ * once the client's budget expires, which is what a busy daemon looks like.
+ * Every abort is appended to `order` so a test can assert which budget ran out
+ * first without sleeping for the shipped default.
+ */
+function hangUntilAbort(order = []) {
+  return (url, init) =>
+    new Promise((_resolve, reject) => {
+      init.signal.addEventListener(
+        "abort",
+        () => {
+          order.push(new URL(String(url)).pathname);
+          reject(init.signal.reason);
+        },
+        { once: true },
+      );
+    });
 }
 
 test("summary returns the parsed payload with the documented endpoint map", async (t) => {
@@ -134,6 +154,92 @@ test("a failing doctor check names itself; a warn-only doctor degrades; a clean 
   doctor = doctorFixture();
   await daemon.doctor();
   assert.deepEqual(daemon.health(), { state: "ok", reasons: [], lastError: null });
+});
+
+test("the shipped budgets keep cheap probes at 2s and give /sync 60s to finish", () => {
+  assert.deepEqual(
+    { ...TIMEOUTS },
+    { probeMs: 2000, syncMs: 60000, doctorMs: 65000 },
+    "the daemon's own engram/context7 probes can each take 30s, so /doctor gets room too",
+  );
+});
+
+test("sync and doctor wait on their own long budget; the cheap probes keep the short one", async (t) => {
+  const order = [];
+  installFetch(t, hangUntilAbort(order));
+  const daemon = createDaemonClient({
+    baseUrl: "http://127.0.0.1:7461",
+    timeoutMs: 50,
+    syncTimeoutMs: 400,
+    doctorTimeoutMs: 800,
+  });
+
+  const [status, sync, doctor] = await Promise.all([
+    daemon.status(),
+    daemon.sync({ mode: "full" }),
+    daemon.doctor(),
+  ]);
+
+  assert.deepEqual(order, ["/status", "/sync", "/doctor"], "each endpoint ran out of its own budget");
+  assert.match(status.error, /timeout after 50ms/);
+  assert.match(sync.error, /timeout after 400ms/, "sync never runs on the 2000ms probe budget");
+  assert.match(doctor.error, /timeout after 800ms/);
+});
+
+test("a per-request budget overrides the endpoint default", async (t) => {
+  const order = [];
+  installFetch(t, hangUntilAbort(order));
+  const daemon = createDaemonClient({ baseUrl: "http://127.0.0.1:7461", syncTimeoutMs: 400 });
+
+  const result = await daemon.request("POST", ENDPOINTS.sync, { body: {}, timeoutMs: 25 });
+
+  assert.match(result.error, /timeout after 25ms/);
+});
+
+test("a timeout is not offline: it keeps the health state and says the daemon may still be working", async (t) => {
+  const hang = hangUntilAbort();
+  let slow = false;
+  installFetch(t, (url, init) => (slow ? hang(url, init) : jsonResponse(STATUS_FIXTURE)));
+  const daemon = createDaemonClient({ baseUrl: "http://127.0.0.1:7461", timeoutMs: 20, syncTimeoutMs: 30 });
+
+  slow = true;
+  const cold = await daemon.sync({ mode: "full" });
+  assert.equal(cold.ok, false);
+  assert.equal(cold.offline, false, "a timeout never claims the daemon is offline");
+  assert.equal(cold.timeout, true);
+  assert.match(cold.error, /^timeout after 30ms — daemon may still be working/);
+  assert.match(cold.error, /\/quipu doctor|quipu_brief/);
+  assert.deepEqual(daemon.health(), { state: "unknown", reasons: [], lastError: null }, "nothing was learned");
+
+  slow = false;
+  await daemon.status();
+  assert.deepEqual(daemon.health(), { state: "ok", reasons: [], lastError: null });
+
+  slow = true;
+  await daemon.sync({ mode: "full" });
+  assert.deepEqual(
+    daemon.health(),
+    { state: "ok", reasons: [], lastError: null },
+    "a slow sync leaves the last known health untouched",
+  );
+});
+
+test("a refused connection is still offline, not a timeout", async (t) => {
+  installFetch(t, () => {
+    const error = new TypeError("fetch failed");
+    error.cause = { code: "ECONNREFUSED" };
+    throw error;
+  });
+  const daemon = createDaemonClient({ baseUrl: "http://127.0.0.1:7461" });
+
+  const result = await daemon.sync({});
+
+  assert.equal(result.ok, false);
+  assert.equal(result.offline, true);
+  assert.ok(!result.timeout, "a connection refusal is not a timeout");
+  assert.match(result.error, /fetch failed/);
+  assert.equal(daemon.health().state, "offline");
+  assert.equal(daemon.health().lastError.kind, "offline");
 });
 
 test("a transport failure is offline and remembers when it broke until the daemon answers again", async (t) => {

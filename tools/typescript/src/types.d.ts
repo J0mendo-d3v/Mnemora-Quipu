@@ -12,10 +12,14 @@
 
 // ── Daemon wire shapes (the local HTTP daemon; engine structs are the source) ──
 
-/** Result of one daemon HTTP call. Never thrown, always resolved. */
+/**
+ * Result of one daemon HTTP call. Never thrown, always resolved. `timeout` marks
+ * a request that ran out of its budget: the daemon may still be working, so the
+ * tracked health is untouched and `offline` stays false.
+ */
 export type DaemonResult<T = unknown> =
   | { ok: true; data: T }
-  | { ok: false; offline: boolean; error: string; status?: number; data?: unknown };
+  | { ok: false; offline: boolean; timeout?: boolean; error: string; status?: number; data?: unknown };
 
 /** Client-side health states (`HEALTH` in src/daemon.js): unknown → ok | degraded | offline. */
 export type HealthState = "unknown" | "ok" | "degraded" | "offline";
@@ -29,7 +33,16 @@ export const HEALTH: {
 };
 
 /**
- * The frozen endpoint map (`ENDPOINTS` in src/daemon.js). `{id}` is substituted
+ * The frozen per-request budgets (`TIMEOUTS` in src/daemon.js): cheap probes,
+ * the long `/sync`, and `/doctor`, which waits on the daemon's own checks.
+ */
+export const TIMEOUTS: {
+  readonly probeMs: number;
+  readonly syncMs: number;
+  readonly doctorMs: number;
+};
+
+/** The frozen endpoint map (`ENDPOINTS` in src/daemon.js). `{id}` is substituted
  * by the client (`/trace/{id}` → `/trace/42`).
  */
 export interface Endpoints {
@@ -168,7 +181,7 @@ export interface HealthSnapshot {
 /** The shared client surface (src/daemon.js). */
 export interface DaemonClient {
   baseUrl: string;
-  request(method: string, path: string, options?: { query?: Record<string, unknown>; body?: unknown }): Promise<DaemonResult>;
+  request(method: string, path: string, options?: { query?: Record<string, unknown>; body?: unknown; timeoutMs?: number }): Promise<DaemonResult>;
   summary(): Promise<DaemonResult<SummaryPayload>>;
   capture(body: Record<string, unknown>): Promise<DaemonResult<CapturePayload>>;
   link(body: Record<string, unknown>): Promise<DaemonResult<{ edge_id?: number }>>;

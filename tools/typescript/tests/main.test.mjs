@@ -5,6 +5,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import activate from "../src/main.js";
+import { buildTools } from "../src/tools.js";
 import { WIDGET_ID, STATUS_ID } from "../src/widget.js";
 import {
   SUMMARY_FIXTURE,
@@ -451,3 +452,37 @@ test("(16) the offline widget states a clock time that does not drift while offl
   assert.equal(host.widgetLines(WIDGET_ID).join("\n"), first, "same failure, same text");
 });
 
+test("(17) a timed-out write says so instead of claiming the daemon is offline", async () => {
+  const timeout = {
+    ok: false,
+    offline: false,
+    timeout: true,
+    error: "timeout after 60000ms — daemon may still be working; check /quipu doctor or quipu_brief",
+  };
+  const sync = buildTools({ client: { sync: async () => timeout } }).find((tool) => tool.name === "quipu_sync");
+
+  const result = await sync.execute("call-timeout", { mode: "full" });
+
+  assert.equal(result.content[0].text, timeout.error, "the tool text is the honest timeout message");
+  assert.doesNotMatch(result.content[0].text, /^offline:/);
+  assert.equal(result.details, timeout);
+
+  const line = sync
+    .renderResult(result, { expanded: false, isPartial: false }, createFakeTheme(), {})
+    .render(200)[0];
+  assert.ok(line.startsWith("↳"), line);
+  assert.match(line, /timeout after 60000ms/);
+  assert.doesNotMatch(line, /✓/);
+
+  // PRESERVE: a stopped daemon still reads as offline in both surfaces.
+  const offline = { ok: false, offline: true, error: "fetch failed" };
+  const capture = buildTools({ client: { capture: async () => offline } }).find(
+    (tool) => tool.name === "quipu_capture",
+  );
+  const failed = await capture.execute("call-offline", { text: "note" });
+  assert.equal(failed.content[0].text, "offline: fetch failed");
+  const offlineLine = capture
+    .renderResult(failed, { expanded: false, isPartial: false }, createFakeTheme(), {})
+    .render(200)[0];
+  assert.match(offlineLine, /offline · fetch failed/);
+});

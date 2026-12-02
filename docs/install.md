@@ -96,6 +96,11 @@ Run the daemon in the repo to index, then let the agent drive the tools (`quipu_
 - **offline** — chip `quipu · offline`; widget `Quipu` + `offline since 14:32` (with the date,
   `offline since 2026-12-01 14:32`, when it started on an earlier local day). The times are absolute because the
   widget only repaints when its text changes, so a relative age would sit frozen on screen.
+- **busy (a timeout, not a state)** — each request has its own budget: 2 s for the cheap probes (`/status`,
+  `/summary`, the reading tools), 60 s for `quipu_sync`, 65 s for `/doctor` (its Engram and Context7 probes are
+  each allowed 30 s). A request that runs out of its budget answers
+  `timeout after 60000ms — daemon may still be working; check /quipu doctor or quipu_brief` and leaves the chip
+  and widget exactly as they were: a slow sync never turns a healthy daemon `offline`.
 
 `/quipu doctor` opens the panel with the eight checks (`↑↓` move, `q` close); `/quipu` alone (or `ctrl+q`) opens
 the review queue. Routine refreshes never call `/doctor`.
@@ -126,6 +131,11 @@ untouched: the reader in `crates/engine/src/engram_reader.rs` only issues HTTP G
   search, trace and review keep working.
 - **`context7 … not probed`** — the probe is hand-rolled over std, which cannot speak TLS, so an `https://` base is
   reported `ok` with that note instead of a guess. Point `MNEMORA_CONTEXT7_URL` at an `http://` mirror for a probe.
+- **`timeout after …ms — daemon may still be working`** — the client gave up waiting, the daemon did not fail. A
+  full `/sync` runs for seconds on a big root; check the result with `quipu_brief` or `/quipu doctor` instead of
+  retrying blind. The chip and widget keep their previous state, so `quipu · online` after a timeout is accurate.
+- **`offline: …`** — the opposite case: nothing answered at the socket level (daemon stopped, wrong port in
+  `MNEMORA_QUIPU_URL`). This is the only complaint that flips the chip to `quipu · offline`.
 - **Log** — `~/.mnemora/mnemora.log` (state files live in the data dir's parent), lines of
   `<rfc3339> <LEVEL> <request_id> <message>`, rotated to `mnemora.log.1` past 8 MiB; `mnemora logs -f` follows it,
   `--log-level`/`MNEMORA_LOG_LEVEL` widen it.

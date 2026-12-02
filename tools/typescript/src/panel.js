@@ -20,6 +20,11 @@ function truncateLine(text, width) {
   return `${chars.slice(0, Math.max(0, width - 1)).join("")}…`;
 }
 
+/** Banner for a failed panel load: a timeout is not a missing daemon. */
+function failureMessage(response) {
+  return response.timeout ? response.error : `offline: ${response.error}`;
+}
+
 function rowLabel(row) {
   const kind = row?.kind ?? row?.type ?? "candidate";
   const label = row?.label ?? row?.status ?? "";
@@ -58,7 +63,7 @@ export function createPanel(options) {
         if (state.closed) return;
         if (!response.ok) {
           state.checks = [];
-          state.message = `offline: ${response.error}`;
+          state.message = failureMessage(response);
         } else {
           const checks = response.data?.checks ?? [];
           state.checks = Array.isArray(checks) ? checks : [];
@@ -74,7 +79,7 @@ export function createPanel(options) {
       if (state.closed) return;
       if (!response.ok) {
         state.rows = [];
-        state.message = `offline: ${response.error}`;
+        state.message = failureMessage(response);
       } else {
         const rows = response.data?.candidates ?? response.data?.rows ?? [];
         state.rows = Array.isArray(rows) ? rows : [];

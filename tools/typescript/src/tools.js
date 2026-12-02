@@ -31,6 +31,11 @@ const params = (properties, required) => ({
 
 const BRIDGE_RELATIONS = ["justifies", "affects", "implemented_as", "observed_in"];
 
+/** Text for one failed call: a timeout is a busy daemon, not a missing one. */
+function failureText(response) {
+  return response.timeout ? response.error : `offline: ${response.error}`;
+}
+
 export const TOOL_SPECS = [
   {
     name: "quipu_brief",
@@ -210,7 +215,7 @@ export function buildTools(options) {
         content: [
           {
             type: "text",
-            text: response.ok ? JSON.stringify(response.data) : `offline: ${response.error}`,
+            text: response.ok ? JSON.stringify(response.data) : failureText(response),
           },
         ],
         details: response,

@@ -5,6 +5,7 @@
 //            ↳ ✓ <n> hits · truncated          (reading tools with preview rows)
 //            ↳ ✓ saved #<id>                    (legacy payload, no counters)
 //            ↳ ⌁ offline · <reason>             (daemon stopped)
+//            ↳ ⌁ timeout after <n>ms — …       (daemon busy, not gone)
 //
 // Totals never appear here: they belong to the widget (H1). Visual pass is
 // deferred (D23), so the lines are plain text wrapped in a minimal pi
@@ -52,6 +53,7 @@ function writtenCount(counts) {
 
 export function formatResult(details) {
   if (!details || typeof details !== "object") return "↳ ✓ ok";
+  if (details.timeout) return `↳ ⌁ ${details.error ?? "timeout"}`;
   if (details.offline) return `↳ ⌁ offline · ${details.error ?? "daemon unreachable"}`;
 
   const data = details.data && typeof details.data === "object" ? details.data : details;
