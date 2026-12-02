@@ -114,6 +114,10 @@ pub enum KnowledgeError {
     FactNotInScope(i64),
     #[error("episode ref {0} does not exist in this scope")]
     EpisodeRefNotInScope(i64),
+    #[error(
+        "code symbol {reference} does not exist in this scope; a code symbol reference is never resolved to a placeholder"
+    )]
+    CodeSymbolNotFound { reference: String },
 }
 
 /// Which identity rule resolved a node ([`upsert_node`] precedence).

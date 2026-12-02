@@ -159,7 +159,8 @@ fn knowledge_error(error: engine::knowledge::KnowledgeError) -> ApiError {
         | KnowledgeError::AmbiguousNodeName { .. }
         | KnowledgeError::FactNotFound(_)
         | KnowledgeError::FactNotInScope(_)
-        | KnowledgeError::EpisodeRefNotInScope(_) => ApiError::BadRequest(message),
+        | KnowledgeError::EpisodeRefNotInScope(_)
+        | KnowledgeError::CodeSymbolNotFound { .. } => ApiError::BadRequest(message),
     }
 }
 
@@ -1241,32 +1242,186 @@ fn capture(request: &Request, state: &DaemonState) -> Result<Value, ApiError> {
 enum NodeRef {
     Id(i64),
     Name(String),
+    /// A `mq_code_symbols.id` end (Unit A: bridges may anchor code symbols).
+    SymbolId(i64),
+    /// A `mq_code_symbols.qualified_name` end (Unit A).
+    SymbolName(String),
 }
 
-fn node_ref(body: &Value, keys: &[&str]) -> Result<NodeRef, ApiError> {
-    for key in keys {
-        match body.get(*key) {
-            None | Some(Value::Null) => {}
-            Some(Value::Number(number)) => {
+/// Which reference family one bridge-end body key carries.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RefKind {
+    /// The pre-existing `mq_nodes` id / canonical name forms.
+    Node,
+    /// One code symbol by id (`symbol_id`).
+    SymbolId,
+    /// One code symbol by qualified name (`symbol`).
+    SymbolName,
+}
+
+/// Keys of the `from` end, in resolution order (S1: explicit id forms, then
+/// the name form, then the symbol forms).
+const FROM_REF_KEYS: &[(&str, RefKind)] = &[
+    ("from_node", RefKind::Node),
+    ("source_id", RefKind::Node),
+    ("symbol_id", RefKind::SymbolId),
+    ("symbol", RefKind::SymbolName),
+];
+
+/// Keys of the `to` end, same order as [`FROM_REF_KEYS`].
+const TO_REF_KEYS: &[(&str, RefKind)] = &[
+    ("to_node", RefKind::Node),
+    ("target_id", RefKind::Node),
+    ("symbol_id", RefKind::SymbolId),
+    ("symbol", RefKind::SymbolName),
+];
+
+fn node_ref(body: &Value, keys: &[(&str, RefKind)]) -> Result<NodeRef, ApiError> {
+    for (key, kind) in keys {
+        match (kind, body.get(*key)) {
+            (_, None | Some(Value::Null)) => {}
+            (RefKind::Node, Some(Value::Number(number))) => {
                 if let Some(id) = number.as_i64() {
                     return Ok(NodeRef::Id(id));
                 }
                 return Err(ApiError::BadRequest(format!("{key} must be a node id or name")));
             }
-            Some(Value::String(name)) if !name.trim().is_empty() => {
+            (RefKind::Node, Some(Value::String(name))) if !name.trim().is_empty() => {
                 return Ok(NodeRef::Name(name.clone()));
             }
-            Some(_) => {
+            (RefKind::Node, Some(_)) => {
                 return Err(ApiError::BadRequest(format!(
                     "{key} must be a node id or a non-empty name"
+                )));
+            }
+            (RefKind::SymbolId, Some(raw)) => match raw.as_i64() {
+                Some(id) => return Ok(NodeRef::SymbolId(id)),
+                None => {
+                    return Err(ApiError::BadRequest(format!("{key} must be a code symbol id")));
+                }
+            },
+            (RefKind::SymbolName, Some(Value::String(name))) if !name.trim().is_empty() => {
+                return Ok(NodeRef::SymbolName(name.clone()));
+            }
+            (RefKind::SymbolName, Some(_)) => {
+                return Err(ApiError::BadRequest(format!(
+                    "{key} must be a non-empty code symbol qualified name"
                 )));
             }
         }
     }
     Err(ApiError::BadRequest(format!(
         "link needs {}",
-        keys.join(" or ")
+        keys.iter().map(|(key, _)| *key).collect::<Vec<_>>().join(" or ")
     )))
+}
+
+/// The selected columns of one resolved code symbol (see [`CodeSymbol`]).
+const CODE_SYMBOL_COLUMNS: &str = "s.id, s.file_id, s.kind, s.name, s.qualified_name, f.path";
+
+/// One resolved `mq_code_symbols` row plus the path of its file.
+struct CodeSymbol {
+    id: i64,
+    file_id: i64,
+    kind: String,
+    name: String,
+    qualified_name: String,
+    path: String,
+}
+
+fn read_code_symbol(row: &rusqlite::Row<'_>) -> rusqlite::Result<CodeSymbol> {
+    Ok(CodeSymbol {
+        id: row.get(0)?,
+        file_id: row.get(1)?,
+        kind: row.get(2)?,
+        name: row.get(3)?,
+        qualified_name: row.get(4)?,
+        path: row.get(5)?,
+    })
+}
+
+/// Look one code symbol up by id inside `scope`.
+fn code_symbol_by_id(
+    tx: &rusqlite::Connection,
+    scope: &ScopeId,
+    symbol_id: i64,
+) -> Result<Option<CodeSymbol>, rusqlite::Error> {
+    tx.query_row(
+        &format!(
+            "SELECT {CODE_SYMBOL_COLUMNS}
+               FROM mq_code_symbols s JOIN mq_files f ON f.id = s.file_id
+              WHERE s.id = ?1 AND s.scope_id = ?2"
+        ),
+        params![symbol_id, scope.to_string()],
+        read_code_symbol,
+    )
+    .optional()
+}
+
+/// Look one code symbol up by qualified name inside `scope`.
+///
+/// Overloads legitimately share a qualified name, and the projection's identity
+/// is that name, so every match would land on the same node row anyway: the
+/// lowest id is the deterministic pick (never a guess between outcomes).
+fn code_symbol_by_qualified_name(
+    tx: &rusqlite::Connection,
+    scope: &ScopeId,
+    qualified_name: &str,
+) -> Result<Option<CodeSymbol>, rusqlite::Error> {
+    tx.query_row(
+        &format!(
+            "SELECT {CODE_SYMBOL_COLUMNS}
+               FROM mq_code_symbols s JOIN mq_files f ON f.id = s.file_id
+              WHERE s.scope_id = ?1 AND s.qualified_name = ?2
+              ORDER BY s.id LIMIT 1"
+        ),
+        params![scope.to_string(), qualified_name],
+        read_code_symbol,
+    )
+    .optional()
+}
+
+/// Project a resolved code symbol onto its `mq_nodes` row and return the id.
+///
+/// The frozen v1.1 projection: `node_type = 'code_symbol'`,
+/// `canonical_name` = the qualified name (falling back to the bare name), and
+/// `attributes_json` recording the symbol identity ("symbol_id", "file_id",
+/// "kind", "path"). [`knowledge::upsert_node`] owns the identity precedence,
+/// so projecting the same symbol twice reuses the row (idempotent) and a name
+/// already stored as another node type is updated in place instead of
+/// duplicated.
+///
+/// Lingering projections: re-indexing a symbol away (or deleting its file)
+/// leaves this node row behind. That is accepted v1.1 behavior (D25: history is
+/// never deleted); no sweep pass exists and none is built here.
+fn project_code_symbol(
+    tx: &rusqlite::Connection,
+    scope: &ScopeId,
+    symbol: &CodeSymbol,
+) -> Result<i64, engine::knowledge::KnowledgeError> {
+    let canonical_name = if symbol.qualified_name.trim().is_empty() {
+        symbol.name.as_str()
+    } else {
+        symbol.qualified_name.as_str()
+    };
+    let attributes = json!({
+        "symbol_id": symbol.id,
+        "file_id": symbol.file_id,
+        "kind": symbol.kind,
+        "path": symbol.path,
+    })
+    .to_string();
+    Ok(knowledge::upsert_node(
+        tx,
+        scope,
+        &NewNode {
+            node_id: None,
+            node_type: "code_symbol",
+            canonical_name,
+            attributes_json: Some(&attributes),
+        },
+    )?
+    .node_id)
 }
 
 fn resolve_link_node(
@@ -1303,14 +1458,30 @@ fn resolve_link_node(
                 Some(_) => Ok(*node_id),
             }
         }
+        NodeRef::SymbolId(symbol_id) => {
+            let symbol = code_symbol_by_id(tx, scope, *symbol_id)?.ok_or_else(|| {
+                engine::knowledge::KnowledgeError::CodeSymbolNotFound {
+                    reference: format!("id {symbol_id}"),
+                }
+            })?;
+            project_code_symbol(tx, scope, &symbol)
+        }
+        NodeRef::SymbolName(qualified_name) => {
+            let symbol = code_symbol_by_qualified_name(tx, scope, qualified_name)?.ok_or_else(|| {
+                engine::knowledge::KnowledgeError::CodeSymbolNotFound {
+                    reference: format!("qualified name {qualified_name:?}"),
+                }
+            })?;
+            project_code_symbol(tx, scope, &symbol)
+        }
     }
 }
 
 fn link(request: &Request, state: &DaemonState) -> Result<Value, ApiError> {
     let body = request.json().map_err(ApiError::BadRequest)?;
     let scope = scope_for(request, Some(&body), state)?;
-    let from = node_ref(&body, &["from_node", "source_id"])?;
-    let to = node_ref(&body, &["to_node", "target_id"])?;
+    let from = node_ref(&body, FROM_REF_KEYS)?;
+    let to = node_ref(&body, TO_REF_KEYS)?;
     let kind = string_field(&body, "kind")
         .or_else(|| string_field(&body, "relation"))
         .ok_or_else(|| ApiError::BadRequest("link needs a kind".to_owned()))?;
