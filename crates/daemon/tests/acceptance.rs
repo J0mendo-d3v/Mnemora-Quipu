@@ -1,4 +1,5 @@
-//! Bridge → code-symbol acceptance tests (D-S1–D-S4: per-end symbol forms).
+//! Bridge → code-symbol acceptance tests (D-S1–D-S4: per-end symbol forms) plus
+//! the read side of the code graph (`kind=code`, unit D).
 //!
 //! Each test names the frozen rule it covers. Every daemon runs from a temp
 //! data dir on an ephemeral loopback port; the store is opened from the test
@@ -53,6 +54,50 @@ fn stored_symbol_in(daemon: &Daemon, path: &str, name: &str) -> (i64, i64, Strin
 /// The indexed `src/a.ts` symbol `name` as stored (see [`stored_symbol_in`]).
 fn stored_symbol(daemon: &Daemon, name: &str) -> (i64, i64, String, String) {
     stored_symbol_in(daemon, "src/a.ts", name)
+}
+
+/// A second, `crates/`-shaped slice of the fixture repo (unit D, S2): the
+/// prefix cases need two sibling directories and `MiniRepo` only ships `src/`.
+/// Each file holds one top-level declaration per line so the expected symbol
+/// set of the listing is known exactly.
+fn add_crates_slice(repo: &MiniRepo) {
+    let files = [
+        (
+            "crates/engine/src/core.ts",
+            "export function helper(n: number): number { return n * 2; }\nexport class Engine { step(): number { return helper(1); } }\n",
+        ),
+        (
+            "crates/daemon/src/api.ts",
+            "export function handler(): number { return 1; }\n",
+        ),
+    ];
+    for (path, source) in files {
+        let absolute = repo.root.join(path);
+        std::fs::create_dir_all(absolute.parent().expect("parent dir"))
+            .expect("create fixture dir");
+        std::fs::write(&absolute, source).expect("write fixture file");
+    }
+}
+
+/// One listing row as `(name, qualified_name, kind, path, start_line)`: the
+/// static half of the D2 row shape, so the pin reads as the fixture itself.
+fn listing_row(row: &Value) -> (String, String, String, String, i64) {
+    let text = |key: &str| {
+        row[key]
+            .as_str()
+            .unwrap_or_else(|| panic!("row.{key} is a string: {row}"))
+            .to_owned()
+    };
+    let line = row["start_line"]
+        .as_i64()
+        .unwrap_or_else(|| panic!("row.start_line is an integer: {row}"));
+    (
+        text("name"),
+        text("qualified_name"),
+        text("kind"),
+        text("path"),
+        line,
+    )
 }
 
 /// One stored node row: (node_type, canonical_name, attributes_json).
@@ -383,4 +428,226 @@ fn name_and_node_id_link_forms_keep_their_previous_behavior() {
         "{error}"
     );
     assert_eq!(count(&daemon, "mq_nodes"), nodes, "the rejected link wrote no node");
+}
+
+// ---------------------------------------------------------------------------
+// GET /graph/query?kind=code — the code-graph reading branch (unit D, D1–D3)
+// ---------------------------------------------------------------------------
+
+/// D1/D2 (S1): `kind=code` with a path prefix answers the symbol listing of the
+/// code graph instead of a node lookup — the known fixture set, in the frozen
+/// order, with the ids the graph stores.
+#[test]
+fn code_map_lists_the_symbols_under_a_path_prefix() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let repo = MiniRepo::new(temp.path());
+    add_crates_slice(&repo);
+    let daemon = Daemon::spawn(temp.path());
+    sync(&daemon, &repo.root);
+
+    let listing = expect_ok(daemon.get("/graph/query?kind=code&path=crates"));
+
+    assert_eq!(listing["kind"], "code", "the request kind is echoed: {listing}");
+    assert_eq!(listing["path"], "crates", "the prefix is echoed: {listing}");
+    assert_eq!(
+        listing["root"].as_str().map(Path::new).map(Path::to_path_buf),
+        std::env::current_dir().ok(),
+        "root is the daemon's served root: {listing}"
+    );
+
+    let rows = listing["symbols"].as_array().expect("symbols array");
+    let listed: Vec<(String, String, String, String, i64)> =
+        rows.iter().map(listing_row).collect();
+    assert_eq!(
+        listed,
+        vec![
+            (
+                "handler".to_owned(),
+                "handler".to_owned(),
+                "function".to_owned(),
+                "crates/daemon/src/api.ts".to_owned(),
+                1
+            ),
+            (
+                "helper".to_owned(),
+                "helper".to_owned(),
+                "function".to_owned(),
+                "crates/engine/src/core.ts".to_owned(),
+                1
+            ),
+            (
+                "Engine".to_owned(),
+                "Engine".to_owned(),
+                "class".to_owned(),
+                "crates/engine/src/core.ts".to_owned(),
+                2
+            ),
+            (
+                "step".to_owned(),
+                "Engine.step".to_owned(),
+                "method".to_owned(),
+                "crates/engine/src/core.ts".to_owned(),
+                2
+            ),
+        ],
+        "path ASC, start_line ASC, name ASC over the known fixture: {listing}"
+    );
+    assert_eq!(listing["count"], 4, "count is the page size: {listing}");
+    assert_eq!(listing["truncated"], false, "four rows fit one page: {listing}");
+    assert_eq!(
+        count(&daemon, "mq_code_symbols"),
+        4 + 3,
+        "the four crates symbols plus the three the src/ fixture declares"
+    );
+
+    // Each row carries the identity the graph stored for that declaration.
+    for row in rows {
+        let (id, _, qualified_name, kind) = stored_symbol_in(
+            &daemon,
+            row["path"].as_str().expect("row path"),
+            row["name"].as_str().expect("row name"),
+        );
+        assert_eq!(row["id"], json!(id), "row id is the stored symbol id: {row}");
+        assert_eq!(row["qualified_name"], json!(qualified_name), "{row}");
+        assert_eq!(row["kind"], json!(kind), "{row}");
+    }
+}
+
+/// D1 prefix semantics (S2): the filter is a repo-relative prefix, not a
+/// directory listing — a deeper prefix narrows to that subtree, a partial
+/// segment still matches, and a prefix nothing lives under is an empty page,
+/// never an error.
+#[test]
+fn code_map_prefix_scopes_the_listing() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let repo = MiniRepo::new(temp.path());
+    add_crates_slice(&repo);
+    let daemon = Daemon::spawn(temp.path());
+    sync(&daemon, &repo.root);
+
+    let engine = expect_ok(daemon.get("/graph/query?kind=code&path=crates/engine/src"));
+    let names: Vec<String> = engine["symbols"]
+        .as_array()
+        .expect("symbols array")
+        .iter()
+        .map(|row| listing_row(row).0)
+        .collect();
+    assert_eq!(names, vec!["helper", "Engine", "step"], "{engine}");
+    assert_eq!(engine["count"], 3, "{engine}");
+    assert!(
+        engine["symbols"]
+            .as_array()
+            .expect("symbols array")
+            .iter()
+            .all(|row| row["path"] == "crates/engine/src/core.ts"),
+        "only the engine subtree: {engine}"
+    );
+
+    // A prefix that stops mid-segment is still a prefix (no implicit `/`).
+    let partial = expect_ok(daemon.get("/graph/query?kind=code&path=crates/eng"));
+    assert_eq!(partial["count"], 3, "prefix, not directory: {partial}");
+
+    // Nothing lives under this prefix: an empty page, not a 404 and not a 400.
+    let empty = expect_ok(daemon.get("/graph/query?kind=code&path=crates/nope"));
+    assert_eq!(empty["kind"], "code", "{empty}");
+    assert_eq!(empty["path"], "crates/nope", "{empty}");
+    assert_eq!(empty["count"], 0, "{empty}");
+    assert_eq!(empty["symbols"], json!([]), "{empty}");
+    assert_eq!(empty["truncated"], false, "{empty}");
+}
+
+/// D1 limit + D2 `truncated` (S1): `limit` bounds the page (default 100) and
+/// `truncated` reports that the graph held more rows than the page.
+#[test]
+fn code_map_limit_bounds_the_page_and_flags_truncation() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let repo = MiniRepo::new(temp.path());
+    add_crates_slice(&repo);
+    let daemon = Daemon::spawn(temp.path());
+    sync(&daemon, &repo.root);
+
+    let page = expect_ok(daemon.get("/graph/query?kind=code&path=crates&limit=2"));
+    assert_eq!(page["count"], 2, "{page}");
+    assert_eq!(page["truncated"], true, "four rows exist, two were asked for: {page}");
+    let names: Vec<String> = page["symbols"]
+        .as_array()
+        .expect("symbols array")
+        .iter()
+        .map(|row| listing_row(row).0)
+        .collect();
+    assert_eq!(names, vec!["handler", "helper"], "the first page keeps the order: {page}");
+
+    // The default page (100) is not a truncation.
+    let all = expect_ok(daemon.get("/graph/query?kind=code&path=crates"));
+    assert_eq!(all["count"], 4, "{all}");
+    assert_eq!(all["truncated"], false, "{all}");
+
+    // D28-P5 byte budget: rows are dropped whole from the tail until the page
+    // fits, and dropping any row is itself a truncation.
+    let squeezed = expect_ok(daemon.get("/graph/query?kind=code&path=crates&max_bytes=1"));
+    assert_eq!(squeezed["count"], 0, "no row fits one byte: {squeezed}");
+    assert_eq!(squeezed["symbols"], json!([]), "{squeezed}");
+    assert_eq!(squeezed["truncated"], true, "{squeezed}");
+}
+
+/// D3 (S3): symbol name search is not implemented, so a path-less `kind=code`
+/// request fails honestly instead of listing the whole scope — `kind=code` is
+/// branched before any node resolution, so an id or name cannot stand in for
+/// the prefix either.
+#[test]
+fn code_map_without_a_path_fails_honestly() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let repo = MiniRepo::new(temp.path());
+    add_crates_slice(&repo);
+    let daemon = Daemon::spawn(temp.path());
+    sync(&daemon, &repo.root);
+    let (symbol_id, ..) = stored_symbol(&daemon, "alpha");
+
+    for query in [
+        "/graph/query?kind=code".to_owned(),
+        "/graph/query?kind=code&limit=5".to_owned(),
+        "/graph/query?kind=code&query=alpha".to_owned(),
+        "/graph/query?kind=code&path=".to_owned(),
+        format!("/graph/query?kind=code&node={symbol_id}"),
+    ] {
+        let (status, error) = daemon.get(&query);
+        assert_eq!(status, 400, "{query}: {error}");
+        assert_eq!(error["error"], "kind=code needs a path prefix", "{query}: {error}");
+    }
+}
+
+/// S4 (preserve): the node-lookup forms keep their previous answer byte for
+/// byte — the `kind=code` branch is keyed on the exact value only, so an id or
+/// name lookup still resolves through the graph walk.
+#[test]
+fn graph_query_node_forms_are_unchanged() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let daemon = Daemon::spawn(temp.path());
+    let (_, subject_node_id) = capture_fact(&daemon, "Preserve Node Subject", "affects");
+
+    let by_name = expect_ok(daemon.get("/graph/query?query=Preserve%20Node%20Subject"));
+    assert_eq!(
+        by_name,
+        json!({
+            "rows": [],
+            "node_id": subject_node_id,
+            "depth": 2,
+            "requested_depth": 2,
+            "truncated": false,
+            "bytes": 2,
+        }),
+        "the name form answers the same envelope"
+    );
+
+    let by_id = expect_ok(daemon.get(&format!("/graph/query?node={subject_node_id}")));
+    assert_eq!(by_id, by_name, "the id form answers the same envelope");
+
+    // Every other `kind` value is outside the code branch: the lookup runs.
+    let other_kind = expect_ok(daemon.get(&format!("/graph/query?node={subject_node_id}&kind=node")));
+    assert_eq!(other_kind, by_name, "kind=node is still a node lookup");
+
+    // And the unfiltered endpoint still needs one of the two lookup forms.
+    let (status, error) = daemon.get("/graph/query");
+    assert_eq!(status, 400, "{error}");
+    assert_eq!(error["error"], "node (id) or query (node name) is required");
 }

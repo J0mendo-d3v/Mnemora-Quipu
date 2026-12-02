@@ -67,11 +67,43 @@ function stateful(state) {
 /**
  * `GET /graph/query` exactly as the daemon answers it (crates/daemon/src/api.rs
  * `graph_query`): `node`/`node_id` is the id form, `query` is the name lookup,
- * everything else (`q`, `kind`, `path`) is ignored, and neither of the two
- * accepted forms means `400`. A name that resolves is answered with rows.
+ * everything else (`q`) is ignored, and neither of the two accepted forms means
+ * `400`. A name that resolves is answered with rows. `kind=code` is the code
+ * listing (unit D): it needs a `path` prefix and never resolves a node.
  */
 function graphQueryRoute(url) {
   const params = new URL(url).searchParams;
+  if (params.get("kind") === "code") {
+    const prefix = params.get("path");
+    if (!prefix) return jsonResponse({ error: "kind=code needs a path prefix" }, 400);
+    const limit = Number(params.get("limit") ?? 100);
+    const symbols = [
+      {
+        id: 4,
+        name: "graph_query",
+        qualified_name: "graph_query",
+        kind: "function",
+        path: `${prefix}/src/api.rs`,
+        start_line: 1621,
+      },
+      {
+        id: 7,
+        name: "code_map",
+        qualified_name: "code_map",
+        kind: "function",
+        path: `${prefix}/src/api.rs`,
+        start_line: 1700,
+      },
+    ].slice(0, limit);
+    return jsonResponse({
+      kind: "code",
+      root: "/repo",
+      path: prefix,
+      count: symbols.length,
+      symbols,
+      truncated: limit < 2,
+    });
+  }
   const id = params.get("node_id") ?? params.get("node");
   const name = params.get("query");
   if (!id && !name) return jsonResponse({ error: "node (id) or query (node name) is required" }, 400);
@@ -643,27 +675,38 @@ test("(20) an id lookup keeps the node_id form and passes depth/limit through", 
   assert.equal(result.details.data.rows[0].label, "node 7");
 });
 
-test("(21) code_map sends `query` for a name and keeps its honest error for kind=code", async (t) => {
+test("(21) code_map sends the path prefix for a symbol listing and keeps the path-less 400", async (t) => {
   const { host, calls } = boot(t, graphRoutes);
   const codeMap = host.tools.get("quipu_code_map");
 
-  const found = await codeMap.execute("call-map-query", { query: "graph_query", limit: 4 }, undefined, undefined, host.ctx);
+  // kind=code is a symbol listing over the code graph: the path prefix is the
+  // filter, the listing comes back whole and the text body is that payload.
+  const listed = await codeMap.execute("call-map-path", { path: "crates/daemon", limit: 4 }, undefined, undefined, host.ctx);
   const sent = new URL(calls.at(-1).url);
-  assert.equal(`${sent.pathname}${sent.search}`, "/graph/query?query=graph_query&limit=4&kind=code");
-  assert.equal(sent.searchParams.get("query"), "graph_query");
-  assert.equal(found.details.ok, true);
-  assert.equal(found.details.data.rows[0].label, "graph_query");
+  assert.equal(`${sent.pathname}${sent.search}`, "/graph/query?path=crates%2Fdaemon&limit=4&kind=code");
+  assert.equal(sent.searchParams.get("path"), "crates/daemon");
+  assert.equal(sent.searchParams.get("kind"), "code");
+  assert.equal(listed.details.ok, true);
+  assert.equal(listed.details.data.kind, "code");
+  assert.equal(listed.details.data.path, "crates/daemon");
+  assert.equal(listed.details.data.count, 2);
+  assert.equal(listed.details.data.truncated, false);
+  assert.deepEqual(
+    listed.details.data.symbols.map((symbol) => symbol.name),
+    ["graph_query", "code_map"],
+  );
+  assert.equal(listed.content[0].text, JSON.stringify(listed.details.data), "the listing is the text body");
 
-  // kind=code has no daemon branch in v1: a path-only slice reaches the
-  // endpoint with nothing to resolve and the daemon's 400 is surfaced as-is.
-  const pathOnly = await codeMap.execute("call-map-path", { path: "crates/daemon" }, undefined, undefined, host.ctx);
-  const sentPath = new URL(calls.at(-1).url);
-  assert.equal(`${sentPath.pathname}${sentPath.search}`, "/graph/query?path=crates%2Fdaemon&kind=code");
-  assert.equal(sentPath.searchParams.get("path"), "crates/daemon");
-  assert.equal(pathOnly.details.ok, false);
-  assert.equal(pathOnly.details.status, 400);
-  assert.equal(pathOnly.details.data.error, "node (id) or query (node name) is required");
-  assert.equal(pathOnly.content[0].text, "offline: HTTP 400 /graph/query");
+  // A name search over code symbols has no daemon branch today: the query still
+  // travels as `query`, and the path-less kind=code form answers with the one
+  // thing it needs instead of pretending the name filtered the symbols.
+  const pathLess = await codeMap.execute("call-map-query", { query: "graph_query", limit: 4 }, undefined, undefined, host.ctx);
+  const sentPathless = new URL(calls.at(-1).url);
+  assert.equal(`${sentPathless.pathname}${sentPathless.search}`, "/graph/query?query=graph_query&limit=4&kind=code");
+  assert.equal(pathLess.details.ok, false);
+  assert.equal(pathLess.details.status, 400);
+  assert.equal(pathLess.details.data.error, "kind=code needs a path prefix");
+  assert.equal(pathLess.content[0].text, "offline: HTTP 400 /graph/query");
 });
 
 test("(22) quipu_link sends a mixed id+symbol end pair as the flat per-end keys", async (t) => {

@@ -1618,8 +1618,123 @@ fn search(request: &Request, state: &DaemonState) -> Result<Value, ApiError> {
     }
 }
 
+/// Default page of a `kind=code` listing (D1).
+const CODE_MAP_DEFAULT_LIMIT: usize = 100;
+
+/// `GET /graph/query?kind=code&path=<prefix>` — the read side of the code graph
+/// (D1/D2, unit D).
+///
+/// `kind=code` is a different question on the same endpoint (which symbols live
+/// under this path?), so it is answered **instead of** the node lookup, before
+/// any node resolution: a symbol listing over `mq_code_symbols` joined to its
+/// `mq_files` row. The only filter this branch honors is the repo-relative path
+/// **prefix** (`crates` or `crates/engine/src`); symbol name search is not
+/// implemented, so a path-less request fails honestly (D3) rather than listing
+/// the whole scope.
+///
+/// Determinism: the order is `path, start_line, name`, so two calls on the same
+/// graph answer byte for byte. Bounds: `limit` caps the page (default 100, the
+/// endpoint's D13 row cap applies) and the payload is re-trimmed to the D28-P5
+/// byte budget by dropping rows whole — never slicing one.
+fn code_map_listing(request: &Request, state: &DaemonState) -> Result<Value, ApiError> {
+    // D3: symbol name search is not implemented, so the prefix is the only
+    // filter this branch honors and a path-less request is refused by name. An
+    // empty `path=` is no prefix at all — it would list the whole scope, which
+    // is exactly what the rule refuses.
+    let prefix = request
+        .query("path")
+        .filter(|path| !path.is_empty())
+        .map(str::to_owned);
+    let Some(prefix) = prefix else {
+        return Err(ApiError::BadRequest(
+            "kind=code needs a path prefix".to_owned(),
+        ));
+    };
+    let limit = usizefield(request, &["limit"], CODE_MAP_DEFAULT_LIMIT)?
+        .min(query::consts::GRAPH_ROW_CAP);
+    let max_bytes = usizefield(request, &["max_bytes"], query::consts::DEFAULT_MAX_BYTES)?;
+
+    // The code-graph tables key their scope by the canonical TEXT id (unlike
+    // the knowledge tables' integer scope row), and this is a pure read: no
+    // ensure_scope write, no mutation of the code data.
+    let scope = state.scope.to_string();
+    // One row over `limit` is fetched to tell "exactly a full page" apart from
+    // "there is more"; the prefix match is `substr`, so a `%` or `_` in the
+    // caller's path stays a literal character instead of a LIKE wildcard.
+    let rows: Vec<(i64, String, String, String, String, i64)> = state.store.with_connection(
+        |conn| {
+            let mut statement = conn.prepare(
+                "SELECT s.id, s.name, s.qualified_name, s.kind, f.path, s.start_line
+                   FROM mq_code_symbols s
+                   JOIN mq_files f ON f.id = s.file_id
+                  WHERE s.scope_id = ?1 AND substr(f.path, 1, length(?2)) = ?2
+                  ORDER BY f.path ASC, s.start_line ASC, s.name ASC
+                  LIMIT ?3",
+            )?;
+            let rows = statement.query_map(
+                params![scope, prefix, (limit + 1) as i64],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                    ))
+                },
+            )?;
+            rows.collect()
+        },
+    )?;
+
+    let mut truncated = rows.len() > limit;
+    let mut symbols: Vec<Value> = rows
+        .into_iter()
+        .take(limit)
+        .map(|(id, name, qualified_name, kind, path, start_line)| {
+            json!({
+                "id": id,
+                "name": name,
+                "qualified_name": qualified_name,
+                "kind": kind,
+                "path": path,
+                "start_line": start_line,
+            })
+        })
+        .collect();
+
+    // The richer row shape may exceed the caller's budget even when the engine
+    // row cap did not: drop trailing rows whole until the page fits (D28-P5).
+    while !symbols.is_empty() {
+        let bytes = serde_json::to_vec(&symbols)
+            .map(|encoded| encoded.len())
+            .unwrap_or(usize::MAX);
+        if bytes <= max_bytes {
+            break;
+        }
+        symbols.pop();
+        truncated = true;
+    }
+
+    Ok(json!({
+        "kind": "code",
+        "root": state.root.to_string_lossy(),
+        "path": prefix,
+        "count": symbols.len(),
+        "symbols": symbols,
+        "truncated": truncated,
+    }))
+}
+
 fn graph_query(request: &Request, state: &DaemonState) -> Result<Value, ApiError> {
     let scope = scope_for(request, None, state)?;
+    // D1: `kind=code` asks the code graph for a symbol listing, so it is
+    // answered before any node resolution (id, name and the depth bound below
+    // belong to the knowledge walk, not to this branch).
+    if request.query("kind") == Some("code") {
+        return code_map_listing(request, state);
+    }
     let requested_depth = match request.query("depth") {
         Some(raw) => raw
             .parse::<usize>()
