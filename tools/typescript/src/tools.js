@@ -87,16 +87,22 @@ export const TOOL_SPECS = [
   {
     name: "quipu_link",
     label: "Quipu Link",
-    description: "Author one bridge edge between knowledge and code (sole bridge author).",
+    // Symbol ends resolve by qualified name on the daemon (D-S1/D-S2); the id
+    // keys of each end stay exactly as they were.
+    description:
+      "Author one bridge edge between knowledge and code (sole bridge author). " +
+      "A code symbol end resolves by qualified name (source_symbol/target_symbol).",
     parameters: params(
       {
         source_id: int("Source node id."),
+        source_symbol: str("Source code symbol by qualified name (e.g. plan_sync or Request.query)."),
         target_id: int("Target node id."),
+        target_symbol: str("Target code symbol by qualified name (e.g. plan_sync or Request.query)."),
         relation: { type: "string", enum: BRIDGE_RELATIONS, description: "Frozen bridge vocabulary." },
         justification: str("Why the edge holds."),
         scope: str("Scope id; defaults to the daemon's canonical scope."),
       },
-      ["source_id", "target_id", "relation"],
+      ["relation"],
     ),
     write: true,
     run: (client, args) => client.link(args),

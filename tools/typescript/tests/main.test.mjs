@@ -92,6 +92,25 @@ function graphRoutes(url, init) {
   return routes(url, init);
 }
 
+/**
+ * {@link routes} with the real `/link` contract in place: each end needs one of
+ * its own keys, and forgetting one is the daemon's 400, not a write.
+ */
+function linkRoutes(url, init) {
+  if (!url.endsWith("/link")) return routes(url, init);
+  const body = JSON.parse(init.body);
+  const ends = [
+    ["from_node", "source_id", "source_symbol"],
+    ["to_node", "target_id", "target_symbol"],
+  ];
+  for (const keys of ends) {
+    if (!keys.some((key) => body[key] !== undefined)) {
+      return jsonResponse({ error: `link needs ${keys.join(" or ")}` }, 400);
+    }
+  }
+  return jsonResponse({ bridge_edges: 1, created: true, edge_id: 3, from_node_id: 1, to_node_id: 2 });
+}
+
 function boot(t, handler = routes) {
   const host = createFakeHost();
   const calls = installFetch(t, handler);
@@ -645,4 +664,100 @@ test("(21) code_map sends `query` for a name and keeps its honest error for kind
   assert.equal(pathOnly.details.status, 400);
   assert.equal(pathOnly.details.data.error, "node (id) or query (node name) is required");
   assert.equal(pathOnly.content[0].text, "offline: HTTP 400 /graph/query");
+});
+
+test("(22) quipu_link sends a mixed id+symbol end pair as the flat per-end keys", async (t) => {
+  const { host, calls } = boot(t, linkRoutes);
+  const link = host.tools.get("quipu_link");
+  const linkCalls = () => calls.filter((call) => call.url.endsWith("/link"));
+
+  const mixed = await link.execute(
+    "call-link-mixed",
+    { source_id: 9, target_symbol: "plan_sync", relation: "implemented_as", justification: "sync owns the plan" },
+    undefined,
+    undefined,
+    host.ctx,
+  );
+
+  assert.equal(linkCalls().length, 1);
+  assert.equal(linkCalls()[0].method, "POST");
+  assert.deepEqual(JSON.parse(linkCalls()[0].body), {
+    source_id: 9,
+    target_symbol: "plan_sync",
+    relation: "implemented_as",
+    justification: "sync owns the plan",
+  });
+  assert.equal(mixed.details.ok, true);
+
+  // The symbol end may sit on either side of the bridge.
+  await link.execute(
+    "call-link-mixed-reverse",
+    { source_symbol: "Request.query", target_id: 4, relation: "observed_in" },
+    undefined,
+    undefined,
+    host.ctx,
+  );
+  assert.deepEqual(JSON.parse(linkCalls().at(-1).body), {
+    source_symbol: "Request.query",
+    target_id: 4,
+    relation: "observed_in",
+  });
+});
+
+test("(23) quipu_link resolves two symbol ends independently", async (t) => {
+  const { host, calls } = boot(t, linkRoutes);
+  const definition = host.tools.get("quipu_link");
+
+  for (const name of ["source_symbol", "target_symbol"]) {
+    assert.equal(definition.parameters.properties[name]?.type, "string", `${name} is a string param`);
+  }
+  assert.deepEqual(definition.parameters.required, ["relation"], "only the relation is required");
+  assert.match(definition.description, /qualified name/i);
+
+  await definition.execute(
+    "call-link-symbols",
+    { source_symbol: "plan_sync", target_symbol: "Request.query", relation: "affects" },
+    undefined,
+    undefined,
+    host.ctx,
+  );
+
+  // One shared `symbol` key would collapse both ends into one symbol; each end
+  // travels under its own key.
+  assert.deepEqual(JSON.parse(calls.filter((call) => call.url.endsWith("/link")).at(-1).body), {
+    source_symbol: "plan_sync",
+    target_symbol: "Request.query",
+    relation: "affects",
+  });
+});
+
+test("(24) quipu_link keeps the id-form body and invents no end", async (t) => {
+  const { host, calls } = boot(t, linkRoutes);
+  const link = host.tools.get("quipu_link");
+  const linkCalls = () => calls.filter((call) => call.url.endsWith("/link"));
+
+  await link.execute(
+    "call-link-ids",
+    { source_id: 7, target_id: 8, relation: "justifies" },
+    undefined,
+    undefined,
+    host.ctx,
+  );
+  assert.deepEqual(JSON.parse(linkCalls()[0].body), { source_id: 7, target_id: 8, relation: "justifies" });
+
+  // PRESERVE: a call without its target end is still an error that writes
+  // nothing — now the daemon's own per-end 400, since an end may also be
+  // satisfied by a symbol instead of an id.
+  const incomplete = await link.execute(
+    "call-link-incomplete",
+    { source_id: 7, relation: "justifies" },
+    undefined,
+    undefined,
+    host.ctx,
+  );
+  assert.deepEqual(JSON.parse(linkCalls().at(-1).body), { source_id: 7, relation: "justifies" });
+  assert.equal(incomplete.details.ok, false);
+  assert.equal(incomplete.details.status, 400);
+  assert.match(incomplete.details.data.error, /link needs to_node or target_id or target_symbol/);
+  assert.match(incomplete.content[0].text, /HTTP 400 \/link/);
 });

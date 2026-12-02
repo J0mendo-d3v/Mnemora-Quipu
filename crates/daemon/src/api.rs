@@ -1242,9 +1242,7 @@ fn capture(request: &Request, state: &DaemonState) -> Result<Value, ApiError> {
 enum NodeRef {
     Id(i64),
     Name(String),
-    /// A `mq_code_symbols.id` end (Unit A: bridges may anchor code symbols).
-    SymbolId(i64),
-    /// A `mq_code_symbols.qualified_name` end (Unit A).
+    /// A `mq_code_symbols.qualified_name` end (D-S1/D-S2).
     SymbolName(String),
 }
 
@@ -1253,28 +1251,47 @@ enum NodeRef {
 enum RefKind {
     /// The pre-existing `mq_nodes` id / canonical name forms.
     Node,
-    /// One code symbol by id (`symbol_id`).
-    SymbolId,
-    /// One code symbol by qualified name (`symbol`).
+    /// One code symbol by qualified name.
     SymbolName,
 }
 
-/// Keys of the `from` end, in resolution order (S1: explicit id forms, then
-/// the name form, then the symbol forms).
+/// Keys of the `from` end, in resolution order (D-S1: explicit id form, then
+/// the name form, then the symbol form).
 const FROM_REF_KEYS: &[(&str, RefKind)] = &[
     ("from_node", RefKind::Node),
     ("source_id", RefKind::Node),
-    ("symbol_id", RefKind::SymbolId),
-    ("symbol", RefKind::SymbolName),
+    ("source_symbol", RefKind::SymbolName),
 ];
 
 /// Keys of the `to` end, same order as [`FROM_REF_KEYS`].
 const TO_REF_KEYS: &[(&str, RefKind)] = &[
     ("to_node", RefKind::Node),
     ("target_id", RefKind::Node),
-    ("symbol_id", RefKind::SymbolId),
-    ("symbol", RefKind::SymbolName),
+    ("target_symbol", RefKind::SymbolName),
 ];
+
+/// The retired shared symbol keys of commit 19de738.
+///
+/// One flat key fed both ends, so a body naming two symbols silently resolved
+/// both ends to the same symbol and stored a self-edge instead of the requested
+/// bridge. Removed in D-S1; a body carrying one is refused, never re-read.
+const REMOVED_REF_KEYS: &[&str] = &["symbol", "symbol_id"];
+
+/// Refuse the retired shared symbol keys, naming the per-end replacement.
+fn reject_removed_ref_keys(body: &Value) -> Result<(), ApiError> {
+    let present: Vec<String> = REMOVED_REF_KEYS
+        .iter()
+        .filter(|key| body.get(**key).is_some_and(|value| !value.is_null()))
+        .map(|key| format!("\"{key}\""))
+        .collect();
+    if present.is_empty() {
+        return Ok(());
+    }
+    Err(ApiError::BadRequest(format!(
+        "link end {} is removed: use source_symbol or target_symbol",
+        present.join(" and ")
+    )))
+}
 
 fn node_ref(body: &Value, keys: &[(&str, RefKind)]) -> Result<NodeRef, ApiError> {
     for (key, kind) in keys {
@@ -1294,12 +1311,6 @@ fn node_ref(body: &Value, keys: &[(&str, RefKind)]) -> Result<NodeRef, ApiError>
                     "{key} must be a node id or a non-empty name"
                 )));
             }
-            (RefKind::SymbolId, Some(raw)) => match raw.as_i64() {
-                Some(id) => return Ok(NodeRef::SymbolId(id)),
-                None => {
-                    return Err(ApiError::BadRequest(format!("{key} must be a code symbol id")));
-                }
-            },
             (RefKind::SymbolName, Some(Value::String(name))) if !name.trim().is_empty() => {
                 return Ok(NodeRef::SymbolName(name.clone()));
             }
@@ -1340,26 +1351,10 @@ fn read_code_symbol(row: &rusqlite::Row<'_>) -> rusqlite::Result<CodeSymbol> {
     })
 }
 
-/// Look one code symbol up by id inside `scope`.
-fn code_symbol_by_id(
-    tx: &rusqlite::Connection,
-    scope: &ScopeId,
-    symbol_id: i64,
-) -> Result<Option<CodeSymbol>, rusqlite::Error> {
-    tx.query_row(
-        &format!(
-            "SELECT {CODE_SYMBOL_COLUMNS}
-               FROM mq_code_symbols s JOIN mq_files f ON f.id = s.file_id
-              WHERE s.id = ?1 AND s.scope_id = ?2"
-        ),
-        params![symbol_id, scope.to_string()],
-        read_code_symbol,
-    )
-    .optional()
-}
-
 /// Look one code symbol up by qualified name inside `scope`.
 ///
+/// A qualified name is the symbol's identity (`alpha` at the top level,
+/// `Beta.run` for a member), so it is the only name a bridge end accepts.
 /// Overloads legitimately share a qualified name, and the projection's identity
 /// is that name, so every match would land on the same node row anyway: the
 /// lowest id is the deterministic pick (never a guess between outcomes).
@@ -1458,14 +1453,6 @@ fn resolve_link_node(
                 Some(_) => Ok(*node_id),
             }
         }
-        NodeRef::SymbolId(symbol_id) => {
-            let symbol = code_symbol_by_id(tx, scope, *symbol_id)?.ok_or_else(|| {
-                engine::knowledge::KnowledgeError::CodeSymbolNotFound {
-                    reference: format!("id {symbol_id}"),
-                }
-            })?;
-            project_code_symbol(tx, scope, &symbol)
-        }
         NodeRef::SymbolName(qualified_name) => {
             let symbol = code_symbol_by_qualified_name(tx, scope, qualified_name)?.ok_or_else(|| {
                 engine::knowledge::KnowledgeError::CodeSymbolNotFound {
@@ -1479,6 +1466,7 @@ fn resolve_link_node(
 
 fn link(request: &Request, state: &DaemonState) -> Result<Value, ApiError> {
     let body = request.json().map_err(ApiError::BadRequest)?;
+    reject_removed_ref_keys(&body)?;
     let scope = scope_for(request, Some(&body), state)?;
     let from = node_ref(&body, FROM_REF_KEYS)?;
     let to = node_ref(&body, TO_REF_KEYS)?;
