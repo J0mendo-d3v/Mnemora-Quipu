@@ -127,3 +127,32 @@ untouched: the reader in `crates/engine/src/engram_reader.rs` only issues HTTP G
 - **Log** — `~/.mnemora/mnemora.log` (state files live in the data dir's parent), lines of
   `<rfc3339> <LEVEL> <request_id> <message>`, rotated to `mnemora.log.1` past 8 MiB; `mnemora logs -f` follows it,
   `--log-level`/`MNEMORA_LOG_LEVEL` widen it.
+
+## 8. Dogfood without touching your other projects
+
+The install above is **project-scoped**: `.pi/settings.json` in this repo declares the
+package by absolute path, so the extension loads only while pi runs here — your other
+projects never see it.
+
+```bash
+# already prepared in this repo (adjust the absolute path if you move the clone):
+cat .pi/settings.json
+# → { "packages": [ { "source": "/…/Mnemora-Quipu/tools/typescript" } ] }
+```
+
+First use, in order:
+
+1. Open pi inside this repo → grant **project trust** when asked (it is your own code).
+2. Start the daemon: `./target/debug/mnemora run` (or `mnemora run` once installed).
+3. Verify: the footer chip shows `quipu · online` and the widget appears above the editor.
+4. Work normally — `quipu_capture`, `quipu_search`, `quipu_trace` — and check `/quipu doctor`.
+
+Notes:
+
+- The daemon does **not** need to be running in other projects: without it the chip shows
+  `quipu · offline` and the widget says `offline since …`; nothing breaks, nothing injects.
+- Data lives in `~/.mnemora/data` regardless of project; **who** uses the brain is scoped,
+  **where the brain lives** is not.
+- To go global later: move the package entry from `.pi/settings.json` to
+  `~/.pi/agent/settings.json` (`pi install <path>` without `--local`). One step, no reinstall.
+- `.pi/settings.json.README.md` explains why the file is project-scoped and portable.
