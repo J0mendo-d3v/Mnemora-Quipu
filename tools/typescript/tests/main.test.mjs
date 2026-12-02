@@ -235,7 +235,7 @@ test("(8) offline daemon: chrome banner, offline status and a tool call that nev
   const offlineLines = host.widgetLines(WIDGET_ID);
   assert.ok(Array.isArray(offlineLines) && offlineLines.length > 0, "offline widget rendered");
   const offlineText = offlineLines.join("\n");
-  assert.match(offlineText, /offline since \d+s ago/);
+  assert.match(offlineText, /offline since \d{2}:\d{2}/);
   assert.doesNotMatch(offlineText, /degraded/);
 });
 
@@ -285,7 +285,7 @@ test("(10) a degraded daemon gets its own chip reason and widget line, distinct 
   assert.equal(host.status(STATUS_ID), "quipu · degraded");
   let text = host.widgetLines(WIDGET_ID).join("\n");
   assert.match(text, /degraded/);
-  assert.match(text, /error \d+s ago/);
+  assert.match(text, /error since \d{2}:\d{2}/);
   assert.doesNotMatch(text, /sin datos todavía/);
 
   // A write while degraded refreshes /doctor, so the reason reaches the chrome.
@@ -294,7 +294,7 @@ test("(10) a degraded daemon gets its own chip reason and widget line, distinct 
 
   assert.equal(host.status(STATUS_ID), "quipu · degraded: migrations");
   text = host.widgetLines(WIDGET_ID).join("\n");
-  assert.match(text, /degraded · migrations · error \d+s ago/);
+  assert.match(text, /degraded · migrations · error since \d{2}:\d{2}/);
   assert.match(text, /facts 12/);
 });
 
@@ -318,14 +318,14 @@ test("(12) the lastError age survives a successful degraded refresh and recovery
   const { host } = boot(t, stateful(state));
   await host.emit("session_start", { reason: "startup" });
   await sleep(WAIT_MS);
-  assert.match(host.widgetLines(WIDGET_ID).join("\n"), /error \d+s ago/);
+  assert.match(host.widgetLines(WIDGET_ID).join("\n"), /error since \d{2}:\d{2}/);
 
   // A later refresh succeeds (HTTP 200) but the daemon is still unwell.
   await host.tools.get("quipu_sync").execute("call-1", {}, undefined, undefined, host.ctx);
   await sleep(WAIT_MS);
   assert.equal(host.status(STATUS_ID), "quipu · degraded");
   assert.match(host.widgetLines(WIDGET_ID).join("\n"), /degraded/);
-  assert.match(host.widgetLines(WIDGET_ID).join("\n"), /error \d+s ago/);
+  assert.match(host.widgetLines(WIDGET_ID).join("\n"), /error since \d{2}:\d{2}/);
 
   state.status = STATUS_FIXTURE;
   await host.tools.get("quipu_sync").execute("call-2", {}, undefined, undefined, host.ctx);
@@ -334,7 +334,7 @@ test("(12) the lastError age survives a successful degraded refresh and recovery
   assert.equal(host.status(STATUS_ID), "quipu · online");
   const recovered = host.widgetLines(WIDGET_ID).join("\n");
   assert.doesNotMatch(recovered, /degraded/);
-  assert.doesNotMatch(recovered, /error \d+s ago/);
+  assert.doesNotMatch(recovered, /error since/);
 });
 
 test("(13) routine refreshes never fetch /doctor; a write after degradation does", async (t) => {
@@ -425,3 +425,29 @@ test("(15) the widget never renders per-call data, even right after a write", as
   assert.doesNotMatch(text, /last[- ]capture/i);
   assert.doesNotMatch(text, /saved #/);
 });
+
+test("(16) the offline widget states a clock time that does not drift while offline", async (t) => {
+  // Boot the client at a pinned instant so the failure time is predictable;
+  // the session then sits idle for five minutes before the next refresh.
+  const realNow = Date.now;
+  const base = new Date(2026, 11, 1, 14, 32, 0).getTime();
+  let offsetMs = 0;
+  Date.now = () => base + offsetMs;
+  t.after(() => {
+    Date.now = realNow;
+  });
+
+  const { host } = boot(t, offlineFetch);
+  await host.emit("session_start", { reason: "startup" });
+  await sleep(WAIT_MS);
+
+  const first = host.widgetLines(WIDGET_ID).join("\n");
+  assert.equal(first, "Quipu\noffline since 14:32");
+
+  offsetMs = 5 * 60 * 1000;
+  await host.emit("session_start", { reason: "resume" });
+  await sleep(WAIT_MS);
+
+  assert.equal(host.widgetLines(WIDGET_ID).join("\n"), first, "same failure, same text");
+});
+

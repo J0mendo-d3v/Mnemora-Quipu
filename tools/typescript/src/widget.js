@@ -31,6 +31,26 @@ export function formatAge(seconds) {
 }
 
 /**
+ * Absolute local clock for a failure: `HH:MM`, plus `YYYY-MM-DD ` when it did
+ * not happen on the current local day. Absolute on purpose — the surface only
+ * re-renders when its text changes (D24), so a relative age would freeze.
+ * @param {number} atMs
+ * @param {number} nowMs
+ */
+export function formatClock(atMs, nowMs) {
+  const at = new Date(atMs);
+  const now = new Date(nowMs);
+  const hh = String(at.getHours()).padStart(2, "0");
+  const mm = String(at.getMinutes()).padStart(2, "0");
+  const sameDay =
+    at.getFullYear() === now.getFullYear() && at.getMonth() === now.getMonth() && at.getDate() === now.getDate();
+  if (sameDay) return `${hh}:${mm}`;
+  const month = String(at.getMonth() + 1).padStart(2, "0");
+  const day = String(at.getDate()).padStart(2, "0");
+  return `${at.getFullYear()}-${month}-${day} ${hh}:${mm}`;
+}
+
+/**
  * Widget lines for one `/summary` payload — totals only, stable order.
  * A reachable daemon with an empty graph states it instead of showing zeros.
  * @param {SummaryPayload} summary
@@ -54,10 +74,10 @@ export function formatWidget(summary) {
   return lines;
 }
 
-/** Compact age of the failure that broke the state, `null` when none is known. */
-function errorAge(lastError) {
+/** Clock time of the failure that broke the state, `null` when none is known. */
+function errorClock(lastError) {
   if (!lastError || typeof lastError.at !== "number") return null;
-  return formatAge((Date.now() - lastError.at) / 1000);
+  return formatClock(lastError.at, Date.now());
 }
 
 /**
@@ -75,8 +95,8 @@ export function formatStatus(health) {
 
 /** Offline widget: the H1 surface without totals, saying since when. */
 function formatOfflineWidget(health) {
-  const age = errorAge(health?.lastError);
-  return ["Quipu", age ? `offline since ${age}` : "offline"];
+  const at = errorClock(health?.lastError);
+  return ["Quipu", at ? `offline since ${at}` : "offline"];
 }
 
 /**
@@ -97,8 +117,8 @@ export function formatHealthWidget(summary, health, summaryOk = true) {
   if (state === HEALTH.degraded) {
     const reasons = Array.isArray(health.reasons) ? health.reasons : [];
     const parts = ["degraded", ...(reasons.length > 0 ? [reasons.join(", ")] : [])];
-    const age = errorAge(health.lastError);
-    if (age) parts.push(`error ${age}`);
+    const at = errorClock(health.lastError);
+    if (at) parts.push(`error since ${at}`);
     lines.push(parts.join(" · "));
   }
   return lines;

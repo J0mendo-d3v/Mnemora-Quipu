@@ -90,10 +90,12 @@ Run the daemon in the repo to index, then let the agent drive the tools (`quipu_
 
 - **ok** — chip `quipu · online`; widget `Quipu · <scope>`, then `facts N · nodes N · edges N`,
   `review N pending`, `sync <age>` (`sin datos todavía` while the graph is still empty).
-- **degraded** — chip `quipu · degraded: <check names>`; the widget adds a `degraded · …` line with the age of the
-  failure. `/status` always reports `healthy:true` today, so degradation comes from `/doctor` checks (`warn` or
-  `fail`), fetched on demand.
-- **offline** — chip `quipu · offline`; widget `Quipu` + `offline since <age>`.
+- **degraded** — chip `quipu · degraded: <check names>`; the widget adds a `degraded · …` line ending in
+  `error since 14:32`, the local clock time the failure started. `/status` always reports `healthy:true` today, so
+  degradation comes from `/doctor` checks (`warn` or `fail`), fetched on demand.
+- **offline** — chip `quipu · offline`; widget `Quipu` + `offline since 14:32` (with the date,
+  `offline since 2026-12-01 14:32`, when it started on an earlier local day). The times are absolute because the
+  widget only repaints when its text changes, so a relative age would sit frozen on screen.
 
 `/quipu doctor` opens the panel with the eight checks (`↑↓` move, `q` close); `/quipu` alone (or `ctrl+q`) opens
 the review queue. Routine refreshes never call `/doctor`.
@@ -150,7 +152,8 @@ First use, in order:
 Notes:
 
 - The daemon does **not** need to be running in other projects: without it the chip shows
-  `quipu · offline` and the widget says `offline since …`; nothing breaks, nothing injects.
+  `quipu · offline` and the widget says `offline since 14:32` (a clock time, so it stays accurate); nothing breaks,
+  nothing injects.
 - Data lives in `~/.mnemora/data` regardless of project; **who** uses the brain is scoped,
   **where the brain lives** is not.
 - To go global later: move the package entry from `.pi/settings.json` to
