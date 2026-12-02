@@ -57,7 +57,75 @@ test("summary returns the parsed payload with the documented endpoint map", asyn
     review: "/review",
     status: "/status",
     doctor: "/doctor",
+    scope: "/scope",
   });
+});
+
+test("a session scope rides GET queries and POST bodies, and an explicit scope wins", async (t) => {
+  const { daemon, calls } = client(t, () => jsonResponse({ ok: true }));
+  const SCOPE = "other-project@1a2b3c4d";
+  daemon.setScope(SCOPE);
+
+  // One choke point: a GET carries `scope=` in its query, a POST in its body.
+  await daemon.search({ query: "fts5 edge", limit: 5 });
+  const search = new URL(calls.at(-1).url);
+  assert.equal(search.pathname, "/search");
+  assert.equal(search.searchParams.get("scope"), SCOPE);
+  assert.equal(search.searchParams.get("limit"), "5");
+
+  await daemon.capture({ text: "hello" });
+  assert.equal(calls.at(-1).method, "POST");
+  assert.deepEqual(JSON.parse(calls.at(-1).body), { text: "hello", scope: SCOPE });
+
+  await daemon.graphQuery({ node_id: 7, depth: 2 });
+  assert.equal(new URL(calls.at(-1).url).searchParams.get("scope"), SCOPE);
+
+  // The caller stays the owner of its own scope name.
+  await daemon.trace(7, { max_bytes: 1024, scope: "explicit-zone@aabbccdd" });
+  assert.equal(new URL(calls.at(-1).url).searchParams.get("scope"), "explicit-zone@aabbccdd");
+  await daemon.capture({ text: "hello", scope: "explicit-zone@aabbccdd" });
+  assert.deepEqual(JSON.parse(calls.at(-1).body), { text: "hello", scope: "explicit-zone@aabbccdd" });
+
+  // Probes that answer for the daemon itself never read a scope (api.rs
+  // `status`/`summary`/`doctor` use the daemon's own), so they keep today's URL.
+  await daemon.status();
+  assert.equal(new URL(calls.at(-1).url).search, "");
+
+  // No resolved scope → today's bytes, exactly (a failed resolution fails open).
+  daemon.setScope(undefined);
+  await daemon.search({ query: "fts5 edge", limit: 5 });
+  assert.equal(new URL(calls.at(-1).url).search, "?query=fts5+edge&limit=5");
+  await daemon.capture({ text: "hello" });
+  assert.deepEqual(JSON.parse(calls.at(-1).body), { text: "hello" });
+});
+
+test("resolving a root is one read-only /scope call that never names a scope itself", async (t) => {
+  const { daemon, calls } = client(t, () =>
+    jsonResponse({ scope: "repo@deadbeef", root: "/tmp/repo" }),
+  );
+  daemon.setScope("stale-project@11223344");
+
+  const result = await daemon.resolveScope("/tmp/repo");
+
+  assert.equal(result.ok, true);
+  assert.deepEqual(result.data, { scope: "repo@deadbeef", root: "/tmp/repo" });
+  assert.equal(calls.length, 1, "one probe, nothing else");
+  const sent = new URL(calls[0].url);
+  assert.equal(sent.pathname, "/scope");
+  assert.equal(sent.searchParams.get("root"), "/tmp/repo");
+  assert.deepEqual([...sent.searchParams.keys()], ["root"], "the probe names only the root");
+  assert.equal(calls[0].method, "GET");
+  assert.equal(calls[0].body, undefined, "resolving writes nothing");
+
+  // A failed resolution is reported, never thrown; the caller decides what to store.
+  const failing = createDaemonClient({
+    baseUrl: "http://127.0.0.1:7461",
+    fetchImpl: () => jsonResponse({ error: "root is required" }, 400),
+  });
+  const rejected = await failing.resolveScope("/nope");
+  assert.equal(rejected.ok, false);
+  assert.equal(rejected.status, 400);
+  assert.equal(rejected.data.error, "root is required");
 });
 
 test("a stopped daemon is reported as offline and never throws", async (t) => {

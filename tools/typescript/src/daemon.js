@@ -46,7 +46,30 @@ export const ENDPOINTS = Object.freeze({
   review: "/review",
   status: "/status",
   doctor: "/doctor",
+  scope: "/scope",
 });
+
+/**
+ * Endpoints whose daemon handler reads a caller-named `scope`
+ * (crates/daemon/src/api.rs `named_scope`, reached through `scope_for`/`sync_scope`),
+ * plus the `/trace/{id}` prefix below. `/summary`, `/status`, `/doctor` and
+ * `/scope` answer for the daemon itself (or take a `root`, not a scope), so a
+ * scope merged there would be a parameter the daemon drops on the floor.
+ */
+const SCOPED_PATHS = Object.freeze([
+  ENDPOINTS.capture,
+  ENDPOINTS.link,
+  ENDPOINTS.search,
+  ENDPOINTS.graphQuery,
+  ENDPOINTS.sync,
+  ENDPOINTS.review,
+]);
+
+/** A caller-named scope in a query or body bag: the only thing that overrides the session scope. */
+function explicitScope(bag) {
+  const value = bag?.scope;
+  return typeof value === "string" && value.length > 0 ? value : undefined;
+}
 
 function queryString(query) {
   if (!query) return "";
@@ -83,6 +106,12 @@ export function createDaemonClient(options = {}) {
   let checks = null;
   let transportDown = false;
   let transportMessage = "";
+  /**
+   * The scope this session's project resolves to (unit G5, F3/F4), captured once
+   * at `session_start` by `resolveScope` + `setScope`. `undefined` means nothing
+   * was resolved, which is what keeps an unscoped client byte-identical to v1.
+   */
+  let sessionScope;
   /** The failure that broke the state, kept until the daemon is clean again. */
   let lastError = null;
 
@@ -126,6 +155,18 @@ export function createDaemonClient(options = {}) {
 
   async function request(method, path, { query, body, timeoutMs: budgetMs } = {}) {
     const budget = budgetMs ?? timeoutMs;
+    // The one choke point where a caller's scope is named (unit G5, F4): a GET
+    // carries `scope=` in its query, a POST in its JSON body, for every endpoint
+    // whose daemon handler reads one. A scope the caller put in the query/body
+    // itself always wins, and while nothing was resolved nothing is merged — so
+    // no tool needs to know the session scope exists.
+    if (sessionScope !== undefined && (SCOPED_PATHS.includes(path) || path.startsWith("/trace/"))) {
+      if (method === "GET" && explicitScope(query) === undefined) {
+        query = { ...(query ?? {}), scope: sessionScope };
+      } else if (method !== "GET" && body !== undefined && explicitScope(body) === undefined) {
+        body = { ...body, scope: sessionScope };
+      }
+    }
     const url = `${baseUrl}${path}${queryString(query)}`;
     try {
       const response = await fetchImpl(url, {
@@ -193,6 +234,15 @@ export function createDaemonClient(options = {}) {
   return {
     baseUrl,
     request,
+    /**
+     * Remember (or forget, with `undefined`) the scope this session names on
+     * every scoped request. Fails open: no value means today's unnamed request.
+     */
+    setScope(next) {
+      sessionScope = typeof next === "string" && next.length > 0 ? next : undefined;
+    },
+    /** GET /scope?root= — the canonical scope of one path (unit G5, F1/F2). */
+    resolveScope: (root) => request("GET", ENDPOINTS.scope, { query: { root } }),
     /**
      * Snapshot of the tracked health, for the footer/widget (never throws).
      * @returns {{ state: "unknown"|"ok"|"degraded"|"offline", reasons: string[], lastError: { kind: string, message: string, at: number } | null }}

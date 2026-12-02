@@ -31,6 +31,11 @@
 //!   canonical scope (v1-compatible), and only a malformed id is a `400` — fail
 //!   closed, D10/D15 (F1/F2/F4).
 //!
+//!   A caller that cannot see the daemon's cwd (the service daemon's unnamed
+//!   scope is its systemd working directory) asks `GET /scope?root=<path>` for
+//!   the name to send; that probe is read-only and creates no scope row
+//!   (unit G5, F1).
+//!
 //! Observability surfaces (T12 hardening):
 //!
 //! - `GET /metrics?since=<rfc3339>` reports persisted behaviour aggregates
@@ -181,6 +186,7 @@ pub fn route(request: &Request, state: &DaemonState) -> Response {
         "/sync" => method(request, "POST").and_then(|()| sync(request, state)),
         "/review" => method(request, "POST").and_then(|()| review(request, state)),
         "/status" => method(request, "GET").and_then(|()| status(state)),
+        "/scope" => method(request, "GET").and_then(|()| scope_of_root(request)),
         "/jobs/run" => method(request, "POST").and_then(|()| jobs_run(request, state)),
         "/metrics" => method(request, "GET").and_then(|()| metrics(request, state)),
         "/doctor" => method(request, "GET").and_then(|()| doctor(state)),
@@ -236,6 +242,7 @@ const ENDPOINT_KEYS: &[&str] = &[
     "/sync",
     "/review",
     "/status",
+    "/scope",
     "/jobs/run",
     "/metrics",
     "/doctor",
@@ -517,6 +524,45 @@ fn status(state: &DaemonState) -> Result<Value, ApiError> {
         "migrations_applied": schema_version,
         "jobs": {"queued": queued, "running": running, "failed": failed},
         "engram": {"last_run_at": last_run_at},
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// GET /scope — the caller's scope name for one filesystem root (unit G5)
+// ---------------------------------------------------------------------------
+
+/// `GET /scope?root=<path>` answers the canonical scope of `root` (unit G5, F1).
+///
+/// This is the probe a caller outside the daemon's own working directory uses to
+/// learn the name it must send: the service daemon's unnamed default scope is
+/// its systemd cwd, which is not the caller's project. Resolution is the engine's,
+/// through the same `ConfigBindings::load()` the `/sync` root path uses, so the
+/// probe and the sync can never disagree about a root's scope.
+///
+/// Read-only by construction: it never calls `scope_for`, never ensures a scope
+/// row and never reads the store — asking a question creates nothing. A relative
+/// `root` is canonicalized against the daemon's cwd (honest: it answers for the
+/// path it names). A root that is not there is a `400` naming the path instead of
+/// the auto scope the resolver would otherwise invent, because that invented
+/// scope is exactly the junk this endpoint exists to avoid.
+fn scope_of_root(request: &Request) -> Result<Value, ApiError> {
+    let Some(raw) = request.query("root") else {
+        return Err(ApiError::BadRequest("root is required".to_owned()));
+    };
+    let canonical = std::fs::canonicalize(raw).map_err(|error| {
+        ApiError::BadRequest(format!("cannot resolve the scope of root {raw:?}: {error}"))
+    })?;
+    let resolved = engine::scope::resolve(
+        &canonical,
+        &engine::scope::ConfigBindings::load(),
+        None,
+    )
+    .map_err(|error| {
+        ApiError::BadRequest(format!("cannot resolve the scope of root {raw:?}: {error}"))
+    })?;
+    Ok(json!({
+        "scope": resolved.to_string(),
+        "root": canonical.to_string_lossy(),
     }))
 }
 

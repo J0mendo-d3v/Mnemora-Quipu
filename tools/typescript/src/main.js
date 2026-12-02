@@ -3,7 +3,9 @@
 // What this file registers (all through the public `ExtensionAPI`, never by
 // patching the harness — D9/D21):
 //   • 11 quipu_* tools (tools.js) against one daemon HTTP client (daemon.js)
-//   • session_start  → fetch /summary, set the footer status and show the
+//   • session_start  → resolve this project's canonical scope once (GET
+//                      /scope?root=<cwd>) so every quipu_* request names it,
+//                      fetch /summary, set the footer status and show the
 //                      totals-only widget only while the daemon is degraded or
 //                      offline (setWidget/setStatus, T9); a healthy daemon keeps
 //                      the chip alone and the widget hidden
@@ -29,6 +31,14 @@ export default function activate(pi) {
   const client = createDaemonClient();
   /** @type {{ refresh: () => void, dispose: () => void } | null} */
   let surface = null;
+
+  // Resolve this session's scope once (F3) and hand it to the client's single
+  // choke point (daemon.js), which merges it into every scoped request.
+  const rememberScope = async () => {
+    const resolved = await client.resolveScope(process.cwd());
+    const scope = resolved.ok && typeof resolved.data?.scope === "string" ? resolved.data.scope : undefined;
+    client.setScope(scope);
+  };
 
   const openPanel = async (ctx, args) => {
     if (!ctx?.hasUI) {
@@ -70,8 +80,14 @@ export default function activate(pi) {
   });
 
   pi.on("session_start", async (_event, ctx) => {
+    // Unit G5 (F3): the daemon may be a service whose own working directory is
+    // not this project, so the session asks once for this project's canonical
+    // scope and the client names it on every scoped request from then on. A
+    // daemon that cannot answer (down, slow, no root) stores nothing and the
+    // requests stay exactly as they were — no log line, no user-visible noise.
     surface?.dispose();
     surface = createSummarySurface({ client, ui: ctx.ui });
+    await rememberScope();
     surface.refresh();
   });
 

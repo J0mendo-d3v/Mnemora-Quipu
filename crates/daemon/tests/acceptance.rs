@@ -1399,6 +1399,121 @@ fn the_job_queue_is_per_scope() {
 }
 
 // ---------------------------------------------------------------------------
+// Scope naming (unit G5: F1/F2, S1/S2)
+// ---------------------------------------------------------------------------
+
+/// S1 + F1: `GET /scope?root=<path>` answers that root's canonical scope with
+/// the engine resolver, two roots answer two ids, and the answer is read-only:
+/// resolving never creates a scope row.
+#[test]
+fn scope_endpoint_resolves_a_root_and_writes_nothing() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let repo = MiniRepo::new(temp.path());
+    let nested = MiniRepo::new(&temp.path().join("elsewhere"));
+    // A `.git` directory is the whole git anchor the resolver reads (see
+    // `sync_resolves_the_root_scope_and_an_explicit_scope_wins`).
+    for fixture in [&repo, &nested] {
+        std::fs::create_dir_all(fixture.root.join(".git")).expect("mark the fixture repo");
+    }
+    let daemon = Daemon::spawn(temp.path());
+
+    let first = expect_ok(daemon.get(&format!(
+        "/scope?root={}",
+        urlencode(&repo.root.to_string_lossy())
+    )));
+    let expected = engine::scope::resolve(&repo.root, &engine::scope::ConfigBindings::load(), None)
+        .expect("the fixture repo resolves to one scope")
+        .to_string();
+    assert_eq!(first["scope"], json!(expected), "{first}");
+    assert_eq!(
+        first["root"],
+        json!(std::fs::canonicalize(&repo.root).expect("canonical fixture root").to_string_lossy()),
+        "the answer names the canonicalized root it resolved: {first}"
+    );
+
+    // A second root is a second scope: the answer follows the root it is asked
+    // about, never the daemon's own working directory.
+    let second = expect_ok(daemon.get(&format!(
+        "/scope?root={}",
+        urlencode(&nested.root.to_string_lossy())
+    )));
+    assert_ne!(second["scope"], first["scope"], "{second}");
+    assert_eq!(
+        second["scope"],
+        json!(engine::scope::resolve(&nested.root, &engine::scope::ConfigBindings::load(), None)
+            .expect("the nested fixture repo resolves to one scope")
+            .to_string()),
+        "{second}"
+    );
+
+    // F1: reading a scope is not writing one — no scope row, and a repeat call
+    // answers the same id.
+    assert_eq!(count(&daemon, "mq_scopes"), 0, "resolving a root creates no scope row");
+    let again = expect_ok(daemon.get(&format!(
+        "/scope?root={}",
+        urlencode(&repo.root.to_string_lossy())
+    )));
+    assert_eq!(again, first, "the resolver is deterministic");
+    assert_eq!(count(&daemon, "mq_scopes"), 0);
+}
+
+/// S2 + F1: a missing `root` is a `400` naming the parameter, a root that does
+/// not exist and an ambiguous root are `400`s that name what failed, and no
+/// rejection writes anything.
+#[test]
+fn scope_endpoint_requires_a_root_and_fails_closed() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let daemon = Daemon::spawn(temp.path());
+
+    let (status, error) = daemon.get("/scope");
+    assert_eq!(status, 400, "{error}");
+    assert_eq!(error["error"], json!("root is required"), "{error}");
+    let (status, error) = daemon.get("/scope?root=");
+    assert_eq!(status, 400, "an empty root is a missing root: {error}");
+    assert_eq!(error["error"], json!("root is required"), "{error}");
+
+    // A path that is not there is never resolved into an auto scope (that is
+    // exactly the junk scope this unit removes): fail closed, name the path.
+    let missing = temp.path().join("no-such-project");
+    let (status, error) = daemon.get(&format!(
+        "/scope?root={}",
+        urlencode(&missing.to_string_lossy())
+    ));
+    assert_eq!(status, 400, "{error}");
+    let message = error["error"].as_str().expect("error message");
+    assert!(
+        message.contains(&*missing.to_string_lossy()),
+        "the refusal names the root it could not resolve: {message}"
+    );
+
+    // Ambiguity is the resolver's own refusal, passed through verbatim: two
+    // candidate repos directly under one root (its own `.git` is what makes a
+    // child a candidate).
+    let parent = temp.path().join("ambiguous");
+    let mut candidates = Vec::new();
+    for name in ["one", "two"] {
+        let root = parent.join(name);
+        std::fs::create_dir_all(root.join(".git")).expect("mark the fixture repo");
+        candidates.push(std::fs::canonicalize(&root).expect("canonical fixture root"));
+    }
+    let (status, error) = daemon.get(&format!("/scope?root={}", urlencode(&parent.to_string_lossy())));
+    assert_eq!(status, 400, "{error}");
+    let message = error["error"].as_str().expect("error message");
+    assert!(
+        message.contains("ambiguous scope (fail-closed D10/D15)"),
+        "the resolver's own message travels: {message}"
+    );
+    for candidate in &candidates {
+        assert!(
+            message.contains(&*candidate.to_string_lossy()),
+            "the refusal lists candidate {candidate:?}: {message}"
+        );
+    }
+
+    assert_eq!(count(&daemon, "mq_scopes"), 0, "a rejected resolution writes nothing");
+}
+
+// ---------------------------------------------------------------------------
 // Service lifecycle (unit G2: F1-F3, S1-S4)
 // ---------------------------------------------------------------------------
 

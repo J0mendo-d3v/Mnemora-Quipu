@@ -841,3 +841,59 @@ test("(25) quipu_trace forwards a named scope and keeps today's query shape with
   const minimal = new URL(calls.at(-1).url);
   assert.equal(`${minimal.pathname}${minimal.search}`, "/trace/13");
 });
+
+test("(26) session_start resolves the project scope once and every quipu request names it", async (t) => {
+  const SCOPE = "other-project@1a2b3c4d";
+  const { host, calls } = boot(t, (url, init) => {
+    if (new URL(url).pathname === "/scope") return jsonResponse({ scope: SCOPE, root: process.cwd() });
+    return routes(url, init);
+  });
+
+  await host.emit("session_start", { reason: "startup" });
+
+  // F3: resolved once per session, for the process's own project.
+  const probes = calls.filter((call) => new URL(call.url).pathname === "/scope");
+  assert.equal(probes.length, 1, "one resolution per session");
+  assert.equal(new URL(probes[0].url).searchParams.get("root"), process.cwd());
+  assert.equal(probes[0].method, "GET");
+
+  // F4: the resolved scope rides a GET query …
+  const search = host.tools.get("quipu_search");
+  await search.execute("call-search", { query: "fts5", limit: 5 }, undefined, undefined, host.ctx);
+  const sent = new URL(calls.at(-1).url);
+  assert.equal(sent.pathname, "/search");
+  assert.equal(sent.searchParams.get("scope"), SCOPE);
+
+  // … and a POST body, with no per-tool code naming it.
+  const capture = host.tools.get("quipu_capture");
+  await capture.execute("call-capture", { text: "one fact" }, undefined, undefined, host.ctx);
+  assert.equal(calls.at(-1).method, "POST");
+  assert.equal(JSON.parse(calls.at(-1).body).scope, SCOPE, "the body carries the session scope");
+
+  // The caller's own scope still wins over the session one.
+  const trace = host.tools.get("quipu_trace");
+  await trace.execute(
+    "call-trace",
+    { fact_id: 4, scope: "explicit-zone@aabbccdd" },
+    undefined,
+    undefined,
+    host.ctx,
+  );
+  assert.equal(new URL(calls.at(-1).url).searchParams.get("scope"), "explicit-zone@aabbccdd");
+});
+
+test("(27) a failed scope resolution fails open: the next session's requests stay unnamed", async (t) => {
+  // No `/scope` route: the daemon answers the generic probe, without a scope.
+  const { host, calls } = boot(t);
+  await host.emit("session_start", { reason: "startup" });
+
+  await host.tools
+    .get("quipu_search")
+    .execute("call-search", { query: "fts5" }, undefined, undefined, host.ctx);
+  assert.equal(`${new URL(calls.at(-1).url).pathname}${new URL(calls.at(-1).url).search}`, "/search?query=fts5");
+
+  await host.tools
+    .get("quipu_capture")
+    .execute("call-capture", { text: "one fact" }, undefined, undefined, host.ctx);
+  assert.deepEqual(JSON.parse(calls.at(-1).body), { text: "one fact" }, "no scope key is invented");
+});
