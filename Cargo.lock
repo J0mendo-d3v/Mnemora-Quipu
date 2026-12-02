@@ -94,6 +94,7 @@ dependencies = [
  "rusqlite",
  "tempfile",
  "thiserror",
+ "tiny_http",
  "tree-sitter",
  "tree-sitter-c",
  "tree-sitter-c-sharp",
@@ -106,6 +107,7 @@ dependencies = [
  "tree-sitter-ruby",
  "tree-sitter-rust",
  "tree-sitter-typescript",
+ "ureq",
 ]
 
 [[package]]

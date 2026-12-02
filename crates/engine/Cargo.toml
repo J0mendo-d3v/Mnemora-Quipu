@@ -8,6 +8,15 @@ license.workspace = true
 rusqlite = { workspace = true }
 thiserror = { workspace = true }
 
+# F4 Engram reader (task T8 [S6,D15]): read-only HTTP client for the installed
+# Engram 3.7.2 API (`GET /search`, `GET /observations/{id}`; PA9). Version is
+# the exact one the parent-authorized engine `cargo fetch` resolved on
+# 2026-12-01 and that `Cargo.lock` already pins for crates/context7 (ureq
+# 2.12.1); the `json` feature re-exports serde_json (`ureq::serde_json`), so
+# the reader needs no second dependency declaration. Only GETs are issued:
+# the reader never POSTs/PATCHes Engram (D24-H3, read-only reader).
+ureq = { version = "=2.12.1", features = ["json"] }
+
 # F3a code-graph anchor (task T5 [S11,S15], D13/D14): tree-sitter grammars are
 # loaded lazily per language pack; the v1 anchor pack = TS/TSX/JS.
 # Exact versions are the ones the parent-authorized single `cargo fetch`
@@ -63,3 +72,9 @@ pack-c = [
 
 [dev-dependencies]
 tempfile = { workspace = true }
+
+# LOCAL MOCK TEST SERVER ONLY (dev): the F4 reader tests hit
+# 127.0.0.1:<ephemeral port>; the real Engram daemon is never contacted by
+# tests (zero network). Same pin as crates/context7 (Cargo.lock: tiny_http
+# 0.12.0).
+tiny_http = "=0.12.0"

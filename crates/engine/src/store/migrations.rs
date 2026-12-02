@@ -38,6 +38,11 @@ const MIGRATIONS: &[(i64, &str, &str)] = &[
         "006_registry",
         include_str!("migrations/006_registry.sql"),
     ),
+    (
+        7,
+        "007_engram_reader",
+        include_str!("migrations/007_engram_reader.sql"),
+    ),
 ];
 
 /// Highest migration version compiled into this binary.

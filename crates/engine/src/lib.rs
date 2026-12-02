@@ -33,8 +33,13 @@
 //! blame), and [`registry`], the deterministic manifest parsers plus
 //! `mq_libraries` / `mq_library_adoptions` / `mq_sync_jobs` (D26 manifests,
 //! D25/D27-PA3 version_drift propagation and the post-commit job queue).
+//!
+//! F4 (task T8 [S6→D15]) adds the read-only Engram reader — [`engram_reader`],
+//! compact search previews, D15 fail-closed promotion into `mq_episode_refs`,
+//! the evidence-orphan sweep (D25) and the migration-007 reader cursor (D28).
 
 pub mod codegraph;
+pub mod engram_reader;
 pub mod gitmeta;
 pub mod knowledge;
 pub mod registry;
