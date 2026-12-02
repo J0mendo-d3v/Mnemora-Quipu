@@ -6,7 +6,11 @@
 
 mod common;
 
+use std::path::Path;
+use std::time::Duration;
+
 use common::{Daemon, MiniRepo, expect_ok, start_json_mock};
+use rusqlite::Connection;
 use serde_json::{Value, json};
 
 /// context7 docs wire shape (the request is served by a local mock only).
@@ -20,6 +24,184 @@ const CONTEXT7_DOC_BODY: &str = r#"{"error_code":0,"error_message":null,"data":{
 
 fn summary_totals(daemon: &Daemon) -> Value {
     expect_ok(daemon.get("/summary"))["totals"].clone()
+}
+
+/// Bulk fixture size. Small sources, enough of them that a cold parse is
+/// measurably above zero milliseconds: "the warm run parsed nothing" is then a
+/// real measurement instead of an integer-rounding artifact.
+const BULK_FILES: usize = 60;
+const BULK_SYMBOLS: usize = 24;
+
+/// Add `files` more indexable sources (each with `symbols` declarations) beside
+/// the mini repo, so parse work is large enough to time.
+fn write_bulk_sources(root: &Path, files: usize, symbols: usize) {
+    let src = root.join("src");
+    for file in 0..files {
+        let mut source = String::new();
+        for symbol in 0..symbols {
+            source.push_str(&format!(
+                "export function bulk_{file}_{symbol}(value: number): number {{ return value + {symbol}; }}\n"
+            ));
+        }
+        std::fs::write(src.join(format!("bulk_{file}.ts")), source).expect("write a bulk source");
+    }
+}
+
+fn sync(daemon: &Daemon, root: &Path) -> Value {
+    expect_ok(daemon.post("/sync", json!({"root": root.to_string_lossy()})))
+}
+
+fn timing(report: &Value, key: &str) -> f64 {
+    report["timings"][key]
+        .as_f64()
+        .unwrap_or_else(|| panic!("missing timing {key}: {report}"))
+}
+
+/// The store the daemon itself opens (`<data>/mnemora.db`), reached from the
+/// test side so one stored verdict can be inspected (or seeded) directly.
+fn store(daemon: &Daemon) -> Connection {
+    let conn = Connection::open(daemon.data_dir.join("mnemora.db")).expect("open the daemon store");
+    conn.busy_timeout(Duration::from_secs(10)).expect("busy timeout");
+    conn
+}
+
+/// Symbol names stored for one indexed file (the file's symbol set, so a test
+/// can see a rewrite replace it instead of appending to it).
+fn stored_symbol_names(daemon: &Daemon, path: &str) -> Vec<String> {
+    let conn = store(daemon);
+    let mut statement = conn
+        .prepare(
+            "SELECT s.name FROM mq_code_symbols s
+             JOIN mq_files f ON f.id = s.file_id
+             WHERE f.path = ?1 ORDER BY s.name",
+        )
+        .expect("prepare the stored symbol query");
+    statement
+        .query_map([path], |row| row.get::<_, String>(0))
+        .expect("query stored symbols")
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .expect("read stored symbols")
+}
+
+/// Seed the stored parse-error count of one file (the retry case: a row that
+/// failed to parse last time must not be trusted as exact).
+fn mark_stored_errors(daemon: &Daemon, path: &str, errors: i64) {
+    let updated = store(daemon)
+        .execute(
+            "UPDATE mq_files SET errors = ?1 WHERE path = ?2",
+            rusqlite::params![errors, path],
+        )
+        .expect("seed the stored parse-error count");
+    assert_eq!(updated, 1, "exactly one stored row for {path}");
+}
+
+/// A warm sync has nothing to do on disk, so it must not parse: the stored row
+/// proves the symbol rows are exact and `parse_ms` collapses to zero, while
+/// every stored symbol and file row survives (no data loss).
+#[test]
+fn warm_sync_skips_unchanged_files_without_parsing() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let repo = MiniRepo::new(temp.path());
+    write_bulk_sources(&repo.root, BULK_FILES, BULK_SYMBOLS);
+    let daemon = Daemon::spawn(temp.path());
+
+    let cold = sync(&daemon, &repo.root);
+    let scanned = cold["files_scanned"].as_u64().expect("files_scanned");
+    assert_eq!(scanned as usize, BULK_FILES + 2, "fixture size: {cold}");
+    assert_eq!(cold["files_parsed"].as_u64(), Some(scanned), "a cold sync parses every file: {cold}");
+    assert_eq!(cold["files_skipped"], 0, "{cold}");
+    assert_eq!(cold["files_persisted"], scanned, "{cold}");
+    let cold_parse = timing(&cold, "parse_ms");
+    assert!(cold_parse > 0.0, "the cold parse is measurable: {cold}");
+    let totals_before = summary_totals(&daemon);
+
+    let warm = sync(&daemon, &repo.root);
+    assert_eq!(warm["files_scanned"], scanned, "{warm}");
+    assert_eq!(warm["files_parsed"], 0, "a warm sync parses nothing: {warm}");
+    assert!(
+        warm["files_skipped"].as_u64().is_some_and(|skipped| skipped > 0),
+        "the saving is reported: {warm}"
+    );
+    assert_eq!(warm["files_skipped"], scanned, "{warm}");
+    assert_eq!(warm["files_persisted"], 0, "{warm}");
+    assert_eq!(warm["symbols"], 0, "no symbol row was rewritten: {warm}");
+    assert_eq!(warm["unresolved"], 0, "no import ref was rewritten: {warm}");
+    assert_eq!(warm["drift"]["current"], scanned, "{warm}");
+    let warm_parse = timing(&warm, "parse_ms");
+    assert_eq!(warm_parse, 0.0, "no file was parsed, so there is no parse time: {warm}");
+    assert!(warm_parse < cold_parse, "warm {warm_parse} < cold {cold_parse}: {warm}");
+
+    let totals_after = summary_totals(&daemon);
+    assert_eq!(
+        totals_after["symbols_total"], totals_before["symbols_total"],
+        "skipping the parse loses no symbol: {totals_after}"
+    );
+    assert_eq!(totals_after["by_lang"], totals_before["by_lang"], "{totals_after}");
+    let summary = expect_ok(daemon.get("/summary"));
+    assert_eq!(summary["last_sync"]["files"], scanned, "every file row survived: {summary}");
+}
+
+/// A file whose content changed is still fully re-parsed and its symbols
+/// replaced; only that one file is parsed, every unchanged file stays skipped.
+#[test]
+fn changed_content_reparses_exactly_one_file_and_replaces_its_symbols() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let repo = MiniRepo::new(temp.path());
+    write_bulk_sources(&repo.root, BULK_FILES, BULK_SYMBOLS);
+    let daemon = Daemon::spawn(temp.path());
+
+    let cold = sync(&daemon, &repo.root);
+    let scanned = cold["files_scanned"].as_u64().expect("files_scanned");
+    assert_eq!(stored_symbol_names(&daemon, "src/a.ts"), vec!["alpha".to_owned()]);
+    let symbols_before = summary_totals(&daemon)["symbols_total"]
+        .as_i64()
+        .expect("symbols_total");
+
+    std::fs::write(
+        repo.root.join("src/a.ts"),
+        "export function alpha(x: number): number { return x + 1; }\nexport function gamma(x: number): number { return x * 3; }\n",
+    )
+    .expect("rewrite a.ts");
+
+    let changed = sync(&daemon, &repo.root);
+    assert_eq!(changed["files_parsed"], 1, "only the edited file is parsed: {changed}");
+    assert_eq!(changed["files_skipped"], scanned - 1, "{changed}");
+    assert_eq!(changed["files_persisted"], 1, "{changed}");
+    assert_eq!(
+        stored_symbol_names(&daemon, "src/a.ts"),
+        vec!["alpha".to_owned(), "gamma".to_owned()],
+        "the edited file's symbol rows are replaced, never appended"
+    );
+    assert_eq!(
+        summary_totals(&daemon)["symbols_total"].as_i64(),
+        Some(symbols_before + 1),
+        "the new declaration is in the graph"
+    );
+}
+
+/// A stored parse failure (`errors > 0`) is retried even when the content hash
+/// still matches: the row is not trusted as exact.
+#[test]
+fn a_stored_parse_error_is_retried_even_when_the_hash_matches() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let repo = MiniRepo::new(temp.path());
+    write_bulk_sources(&repo.root, BULK_FILES, BULK_SYMBOLS);
+    let daemon = Daemon::spawn(temp.path());
+
+    let cold = sync(&daemon, &repo.root);
+    assert_eq!(cold["files_skipped"], 0, "the fixture is fully indexed first: {cold}");
+
+    mark_stored_errors(&daemon, "src/b.ts", 3);
+
+    let retried = sync(&daemon, &repo.root);
+    assert_eq!(
+        retried["files_parsed"], 1,
+        "the file with a stored parse error is parsed again: {retried}"
+    );
+    assert_eq!(
+        retried["files_persisted"], 0,
+        "its bytes are unchanged, so the write step still has nothing to write: {retried}"
+    );
 }
 
 /// Every phase the `/sync` timing contract names, in response-key form.

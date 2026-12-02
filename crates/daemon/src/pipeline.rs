@@ -6,7 +6,11 @@
 //! 2. The batch is parsed and persisted in one
 //!    `BEGIN IMMEDIATE` transaction (rename-tolerant symbols, deferred refs).
 //!    The engine's `persist_batch` fuses parse and persist, so the daemon
-//!    mirrors that step here to time the two phases separately.
+//!    mirrors that step here to time the two phases separately — and, because
+//!    it owns that step, it reads the stored `mq_files` row *before* parsing: a
+//!    file whose content hash, drift verdict and error count say its rows are
+//!    still exact is neither parsed nor rewritten. A file that failed to parse
+//!    (`errors > 0`) is retried even when its bytes are unchanged.
 //! 3. [`codegraph::file_drift`] reconciles the stored rows against the
 //!    filesystem (freshness, never deletion).
 //! 4. Every manifest the registry parses is synced through
@@ -22,6 +26,14 @@
 //! Every `/sync` answer carries `timings`, one wall-clock measurement per
 //! sequential phase (`scan_ms`, `parse_ms`, `persist_ms`, `drift_ms`,
 //! `manifests_ms`, `git_ms`, `engram_sweep_ms`, `jobs_ms`) plus `total_ms`.
+//! `parse_ms` measures the files this run actually parsed — a warm sync that
+//! skips every unchanged file reports `0`, which is what makes the saving
+//! visible. The file counts say the same in numbers: `files_scanned` is the
+//! scan's batch, `files_parsed` the files handed to the parser,
+//! `files_persisted` the files whose symbol rows were written and
+//! `files_skipped` the files the persist step had nothing to write for (the
+//! pre-parse skip below is the common case; a retried file whose rows the
+//! engine still finds exact counts here too).
 //! The same values are appended as `sync.phase.<name>.duration_ms` metrics;
 //! `sync.duration_ms` stays the whole-pipeline total so history is comparable.
 //! `jobs_ms` is zero on `/sync`: this request only enqueues `evidence_fetch`
@@ -154,18 +166,22 @@ impl PhaseTimings {
 }
 
 /// Parse + persist one scan batch inside the caller's transaction, returning
-/// the parse span separately from the whole (persist) span.
+/// the parse span separately from the whole (persist) span plus the number of
+/// files that were actually parsed.
 ///
 /// Mirrors [`codegraph::persist_batch`] step for step — same cap, same Lang
 /// filter, same summary accumulation — because that engine helper fuses
 /// parsing and persistence; `/sync` must report both phases without changing
-/// engine behavior.
+/// engine behavior. The one deliberate difference is order: this mirror reads
+/// the stored `mq_files` row first and skips the parse when it proves the
+/// rows are exact, so a warm sync never pays the parse of [`codegraph::persist`]'
+/// post-parse churn check.
 fn persist_scanned(
     tx: &rusqlite::Transaction<'_>,
     root: &Path,
     scope: &ScopeId,
     files: &[codegraph::ChangedFile],
-) -> Result<(codegraph::SyncSummary, Duration), codegraph::CodeGraphError> {
+) -> Result<(codegraph::SyncSummary, Duration, usize), codegraph::CodeGraphError> {
     if files.len() > codegraph::MAX_FILES_PER_SYNC {
         return Err(codegraph::CodeGraphError::TooManyFiles {
             count: files.len(),
@@ -179,13 +195,38 @@ fn persist_scanned(
         unresolved: 0,
     };
     let mut parse_time = Duration::ZERO;
+    let mut files_parsed = 0usize;
+    let canonical = scope.to_string();
     for file in files {
         let Some(lang) = codegraph::Lang::from_path(Path::new(&file.path)) else {
             continue;
         };
+        // Warm-sync fast path, checked *before* the parser runs: the scan just
+        // hashed the bytes, so the stored row can prove the symbol rows are
+        // still exact — same content hash, a `current` drift verdict, and no
+        // recorded parse errors. A file that failed last time (`errors > 0`) is
+        // retried instead: a stale failure is not a verdict about the current
+        // parser, and skipping it would hide a file the graph is missing.
+        let stored: Option<(String, String, i64)> = tx
+            .query_row(
+                "SELECT content_hash, drift, errors FROM mq_files
+                 WHERE scope_id = ?1 AND path = ?2",
+                params![canonical, &file.path],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        if let Some((stored_hash, drift, errors)) = stored
+            && stored_hash == file.content_hash
+            && drift == "current"
+            && errors == 0
+        {
+            summary.files_skipped += 1;
+            continue;
+        }
         let parse_started = Instant::now();
         let parsed = codegraph::parse_file(&root.join(&file.path), &file.path, lang)?;
         parse_time += parse_started.elapsed();
+        files_parsed += 1;
         let outcome = codegraph::persist(tx, scope, file, &parsed)?;
         if outcome.skipped {
             summary.files_skipped += 1;
@@ -195,7 +236,7 @@ fn persist_scanned(
         summary.symbols += outcome.symbols_written + outcome.reused;
         summary.unresolved += outcome.unresolved_written;
     }
-    Ok((summary, parse_time))
+    Ok((summary, parse_time, files_parsed))
 }
 
 /// `mode` is accepted for the T9 contract ("incremental" | "full"); both run
@@ -232,7 +273,7 @@ pub fn run_sync(
     // 2. Parse + persist in one code-graph transaction. The parse span is the
     // file parsing itself; persist is the rest of the transaction envelope.
     let codegraph_started = Instant::now();
-    let (summary, parse_time) = state
+    let (summary, parse_time, files_parsed) = state
         .store
         .write_codegraph(|tx| persist_scanned(tx, root, scope, &files))?;
     let codegraph_time = codegraph_started.elapsed();
@@ -405,6 +446,7 @@ pub fn run_sync(
         "mode": mode,
         "timings": timings.json(total_time),
         "files_scanned": files.len(),
+        "files_parsed": files_parsed,
         "files_persisted": summary.files_persisted,
         "files_skipped": summary.files_skipped,
         "symbols": summary.symbols,
