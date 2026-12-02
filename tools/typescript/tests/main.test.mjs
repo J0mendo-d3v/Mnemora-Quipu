@@ -64,6 +64,34 @@ function stateful(state) {
   };
 }
 
+/**
+ * `GET /graph/query` exactly as the daemon answers it (crates/daemon/src/api.rs
+ * `graph_query`): `node`/`node_id` is the id form, `query` is the name lookup,
+ * everything else (`q`, `kind`, `path`) is ignored, and neither of the two
+ * accepted forms means `400`. A name that resolves is answered with rows.
+ */
+function graphQueryRoute(url) {
+  const params = new URL(url).searchParams;
+  const id = params.get("node_id") ?? params.get("node");
+  const name = params.get("query");
+  if (!id && !name) return jsonResponse({ error: "node (id) or query (node name) is required" }, 400);
+  const nodeId = id ? Number(id) : 1;
+  return jsonResponse({
+    rows: [{ id: nodeId, node_id: nodeId, kind: "node", label: name ?? `node ${nodeId}`, depth: 1 }],
+    node_id: nodeId,
+    depth: 2,
+    requested_depth: 2,
+    truncated: false,
+    bytes: 64,
+  });
+}
+
+/** {@link routes} with the real `/graph/query` contract in place. */
+function graphRoutes(url, init) {
+  if (new URL(url).pathname === "/graph/query") return graphQueryRoute(url);
+  return routes(url, init);
+}
+
 function boot(t, handler = routes) {
   const host = createFakeHost();
   const calls = installFetch(t, handler);
@@ -551,4 +579,70 @@ test("(18) the widget appears only while the daemon is offline or degraded", asy
   await sleep(WAIT_MS);
   assert.equal(host.status(STATUS_ID), "mnemora quipu · online");
   assert.equal(host.widgetLines(WIDGET_ID), undefined);
+});
+
+test("(19) a name lookup reaches /graph/query as `query`, never as an id", async (t) => {
+  const { host, calls } = boot(t, graphRoutes);
+  const graphQuery = host.tools.get("quipu_graph_query");
+
+  // The name wins over a node_id left in the same argument bag: the daemon
+  // resolves by id whenever `node_id` arrives, so a name lookup that kept it
+  // would traverse (or 404 on) a node the caller never asked for.
+  const result = await graphQuery.execute(
+    "call-name",
+    { node_id: 9, query: "mnemora-quipu", limit: 5, max_bytes: 4096 },
+    undefined,
+    undefined,
+    host.ctx,
+  );
+
+  const sent = new URL(calls.at(-1).url);
+  assert.equal(calls.at(-1).method, "GET");
+  assert.equal(`${sent.pathname}${sent.search}`, "/graph/query?query=mnemora-quipu&limit=5&max_bytes=4096");
+  assert.equal(sent.searchParams.get("node_id"), null, "a name lookup never sends node_id");
+  assert.equal(result.details.ok, true);
+  assert.equal(result.details.data.rows[0].label, "mnemora-quipu", "the daemon rows are returned");
+  assert.deepEqual(JSON.parse(result.content[0].text), result.details.data);
+});
+
+test("(20) an id lookup keeps the node_id form and passes depth/limit through", async (t) => {
+  const { host, calls } = boot(t, graphRoutes);
+  const graphQuery = host.tools.get("quipu_graph_query");
+
+  const result = await graphQuery.execute(
+    "call-id",
+    { node_id: 7, depth: 2, limit: 3 },
+    undefined,
+    undefined,
+    host.ctx,
+  );
+
+  const sent = new URL(calls.at(-1).url);
+  assert.equal(`${sent.pathname}${sent.search}`, "/graph/query?node_id=7&depth=2&limit=3");
+  assert.equal(sent.searchParams.get("query"), null, "an id lookup sends no name");
+  assert.equal(result.details.data.node_id, 7);
+  assert.equal(result.details.data.rows[0].label, "node 7");
+});
+
+test("(21) code_map sends `query` for a name and keeps its honest error for kind=code", async (t) => {
+  const { host, calls } = boot(t, graphRoutes);
+  const codeMap = host.tools.get("quipu_code_map");
+
+  const found = await codeMap.execute("call-map-query", { query: "graph_query", limit: 4 }, undefined, undefined, host.ctx);
+  const sent = new URL(calls.at(-1).url);
+  assert.equal(`${sent.pathname}${sent.search}`, "/graph/query?query=graph_query&limit=4&kind=code");
+  assert.equal(sent.searchParams.get("query"), "graph_query");
+  assert.equal(found.details.ok, true);
+  assert.equal(found.details.data.rows[0].label, "graph_query");
+
+  // kind=code has no daemon branch in v1: a path-only slice reaches the
+  // endpoint with nothing to resolve and the daemon's 400 is surfaced as-is.
+  const pathOnly = await codeMap.execute("call-map-path", { path: "crates/daemon" }, undefined, undefined, host.ctx);
+  const sentPath = new URL(calls.at(-1).url);
+  assert.equal(`${sentPath.pathname}${sentPath.search}`, "/graph/query?path=crates%2Fdaemon&kind=code");
+  assert.equal(sentPath.searchParams.get("path"), "crates/daemon");
+  assert.equal(pathOnly.details.ok, false);
+  assert.equal(pathOnly.details.status, 400);
+  assert.equal(pathOnly.details.data.error, "node (id) or query (node name) is required");
+  assert.equal(pathOnly.content[0].text, "offline: HTTP 400 /graph/query");
 });

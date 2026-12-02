@@ -36,6 +36,28 @@ function failureText(response) {
   return response.timeout ? response.error : `offline: ${response.error}`;
 }
 
+/**
+ * `/graph/query` parameters, shared by the two tools that read it.
+ *
+ * The daemon resolves by id whenever `node_id`/`node` arrives and by name only
+ * through `query` (crates/daemon/src/api.rs `graph_query`); `q` is not part of
+ * that endpoint, so a name must travel as `query`. A name lookup therefore
+ * drops any `node_id` from the argument bag instead of letting it win, and the
+ * budget/depth/limit knobs pass through untouched.
+ */
+function graphQueryArgs(args = {}) {
+  const named = typeof args.query === "string" && args.query.length > 0;
+  return {
+    query: named ? args.query : undefined,
+    node_id: named ? undefined : args.node_id,
+    path: args.path,
+    relation: args.relation,
+    depth: args.depth,
+    limit: args.limit,
+    max_bytes: args.max_bytes,
+  };
+}
+
 export const TOOL_SPECS = [
   {
     name: "quipu_brief",
@@ -110,7 +132,7 @@ export const TOOL_SPECS = [
       limit: int("Max rows."),
       max_bytes: BUDGET,
     }),
-    run: (client, args) => client.graphQuery(args),
+    run: (client, args) => client.graphQuery(graphQueryArgs(args)),
   },
   {
     name: "quipu_trace",
@@ -148,7 +170,7 @@ export const TOOL_SPECS = [
       limit: int("Max rows."),
       max_bytes: BUDGET,
     }),
-    run: (client, args) => client.graphQuery({ ...args, kind: "code" }),
+    run: (client, args) => client.graphQuery({ ...graphQueryArgs(args), kind: "code" }),
   },
   {
     name: "quipu_sync",
