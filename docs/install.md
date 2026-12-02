@@ -32,6 +32,8 @@ curl -s "localhost:7461/metrics?since=2026-12-01T00:00:00Z"
 
 `/health` is liveness only (`{ok, version, schema_version}`). `/status` adds `daemon`, `db_path`, `scope`,
 `healthy`, `port`, `uptime`, `migrations_applied`, `jobs{queued,running,failed}`, `engram.last_run_at`.
+`/status` and `/summary` name their scope in the payload and accept `?scope=<id>` (an unnamed request answers the
+daemon's own scope, §9).
 `/doctor` is `{ok, scope, checks:[{name,status,detail}]}` over eight checks: `db_integrity`, `migrations`,
 `stale_lock`, `orphan_refs`, `stuck_jobs`, `engram`, `context7`, `disk`. `/metrics?since=<rfc3339>` returns
 per-operation `count/avg/p50/p95/max` for the window (`since` defaults to the last 24 h; at most 40 series).
@@ -218,4 +220,7 @@ curl -s "http://127.0.0.1:7461/scope?root=/abs/path/to/project"   # → {"scope"
 
 `/scope` creates no scope row and reads no store. A missing root is a `400` naming it; a parent holding several
 candidate repositories fails closed and lists them (`ambiguous scope (fail-closed D10/D15): …`). The extension
-resolves its own cwd this way once at session start and names that scope on every scoped request.
+resolves its own cwd this way once at session start and names that scope on every scoped request, `quipu_brief`
+(`/summary`) and `quipu_status` (`/status`) included: their payloads echo the scope they counted, so the widget and
+the briefing describe your project instead of the service daemon's cwd. `/doctor` keeps answering for the daemon
+itself, and an unnamed request still gets the daemon's own scope (that is what `mnemora run` from a repo does).

@@ -1354,6 +1354,54 @@ fn an_unnamed_request_keeps_the_daemon_scope_and_another_scope_answers_200() {
     assert_eq!(status, 404, "{error}");
 }
 
+/// S5 (read surfaces): `/summary` and `/status` resolve the caller's named scope
+/// like every other scoped endpoint, so `quipu_brief`/`quipu_status` describe the
+/// caller's project instead of the service daemon's cwd. The unnamed half stays
+/// the daemon's own scope and is pinned by
+/// `an_unnamed_request_keeps_the_daemon_scope_and_another_scope_answers_200`.
+#[test]
+fn summary_and_status_serve_the_caller_named_scope() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let daemon = Daemon::spawn(temp.path());
+    let own = daemon_scope(&daemon);
+    let elsewhere = named_scope("elsewhere");
+
+    // The daemon's own scope owns one fact and the named scope owns nothing, so
+    // a payload that still describes the daemon's data cannot pass as the
+    // caller's: both the scope name and the zeroed totals are asserted.
+    capture_in(&daemon, None, "Own");
+
+    let summary = expect_ok(daemon.get(&format!("/summary?scope={}", urlencode(&elsewhere))));
+    assert_eq!(summary["scope"], json!(elsewhere), "{summary}");
+    assert_eq!(summary["totals"]["facts_total"], json!(0), "{summary}");
+    assert_eq!(summary["totals"]["facts"], json!(0), "{summary}");
+    assert_eq!(summary["totals"]["nodes"], json!(0), "{summary}");
+    assert_eq!(summary["totals"]["edges"], json!(0), "{summary}");
+
+    let status = expect_ok(daemon.get(&format!("/status?scope={}", urlencode(&elsewhere))));
+    assert_eq!(status["scope"], json!(elsewhere), "{status}");
+
+    // Naming another scope changes nothing about the daemon's own answer.
+    let own_summary = expect_ok(daemon.get("/summary"));
+    assert_eq!(own_summary["scope"], json!(own), "{own_summary}");
+    assert_eq!(own_summary["totals"]["facts_total"], json!(1), "{own_summary}");
+    let own_status = expect_ok(daemon.get("/status"));
+    assert_eq!(own_status["scope"], json!(own), "{own_status}");
+
+    // A value that is not a canonical id is the shared `parse_scope` 400, named
+    // by value, on both read surfaces.
+    for path in ["/summary", "/status"] {
+        let (code, error) = daemon.get(&format!("{path}?scope=no-at-sign"));
+        assert_eq!(code, 400, "{path}: {error}");
+        assert!(
+            error["error"]
+                .as_str()
+                .is_some_and(|text| text.contains("no-at-sign")),
+            "{path} names the refused value: {error}"
+        );
+    }
+}
+
 /// F6 (jobs): the sync queue is per scope — a scope holding a queued job is not
 /// drainable from another scope, and the other scope's run leaves that queue
 /// exactly as it was.

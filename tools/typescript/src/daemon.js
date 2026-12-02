@@ -53,17 +53,22 @@ export const ENDPOINTS = Object.freeze({
 /**
  * Endpoints whose daemon handler reads a caller-named `scope`
  * (crates/daemon/src/api.rs `named_scope`, reached through `scope_for`/`sync_scope`),
- * plus the `/trace/{id}` prefix below. `/summary`, `/status`, `/doctor` and
- * `/scope` answer for the daemon itself (or take a `root`, not a scope), so a
+ * plus the `/trace/{id}` prefix below. `/summary` and `/status` resolve one too
+ * (unit: named read surfaces), which is what makes `quipu_brief`/`quipu_status`
+ * describe the caller's project instead of the service daemon's cwd. `/doctor`
+ * and `/scope` stay excluded on purpose: `/doctor` answers for the daemon
+ * itself, and `/scope` takes a `root` and is how a caller learns its name — a
  * scope merged there would be a parameter the daemon drops on the floor.
  */
 const SCOPED_PATHS = Object.freeze([
+  ENDPOINTS.summary,
   ENDPOINTS.capture,
   ENDPOINTS.link,
   ENDPOINTS.search,
   ENDPOINTS.graphQuery,
   ENDPOINTS.sync,
   ENDPOINTS.review,
+  ENDPOINTS.status,
   ENDPOINTS.decisions,
 ]);
 

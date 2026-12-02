@@ -87,15 +87,34 @@ test("a session scope rides GET queries and POST bodies, and an explicit scope w
   await daemon.capture({ text: "hello", scope: "explicit-zone@aabbccdd" });
   assert.deepEqual(JSON.parse(calls.at(-1).body), { text: "hello", scope: "explicit-zone@aabbccdd" });
 
-  // Probes that answer for the daemon itself never read a scope (api.rs
-  // `status`/`summary`/`doctor` use the daemon's own), so they keep today's URL.
+  // The brief and the status answer for the caller's project too: their daemon
+  // handlers resolve the same named scope, so the session scope rides the GET.
+  await daemon.summary();
+  assert.equal(new URL(calls.at(-1).url).pathname, "/summary");
+  assert.equal(new URL(calls.at(-1).url).searchParams.get("scope"), SCOPE);
   await daemon.status();
+  assert.equal(new URL(calls.at(-1).url).pathname, "/status");
+  assert.equal(new URL(calls.at(-1).url).searchParams.get("scope"), SCOPE);
+
+  // The caller stays the owner of its own scope name there as well.
+  await daemon.summary({ scope: "explicit-zone@aabbccdd" });
+  assert.equal(new URL(calls.at(-1).url).searchParams.get("scope"), "explicit-zone@aabbccdd");
+  await daemon.status({ scope: "explicit-zone@aabbccdd" });
+  assert.equal(new URL(calls.at(-1).url).searchParams.get("scope"), "explicit-zone@aabbccdd");
+
+  // `/doctor` answers for the daemon itself (api.rs `doctor` uses its own scope),
+  // so it keeps today's URL.
+  await daemon.doctor();
   assert.equal(new URL(calls.at(-1).url).search, "");
 
   // No resolved scope → today's bytes, exactly (a failed resolution fails open).
   daemon.setScope(undefined);
   await daemon.search({ query: "fts5 edge", limit: 5 });
   assert.equal(new URL(calls.at(-1).url).search, "?query=fts5+edge&limit=5");
+  await daemon.summary();
+  assert.equal(new URL(calls.at(-1).url).search, "", "an unscoped brief keeps the unnamed URL");
+  await daemon.status();
+  assert.equal(new URL(calls.at(-1).url).search, "", "an unscoped status keeps the unnamed URL");
   await daemon.capture({ text: "hello" });
   assert.deepEqual(JSON.parse(calls.at(-1).body), { text: "hello" });
 });

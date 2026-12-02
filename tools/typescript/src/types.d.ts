@@ -73,6 +73,7 @@ export interface Totals {
 
 /** GET /summary — widget/brief snapshot (totals only, H1). */
 export interface SummaryPayload {
+  /** The scope the totals count: the requested one, or the daemon's own when unnamed. */
   scope: string;
   totals: Totals;
   last_sync: { at: string; age_seconds: number } | null;
@@ -175,6 +176,7 @@ export interface StatusPayload {
   daemon?: string;
   version?: string;
   db_path?: string;
+  /** The scope the request was served for: the requested one, or the daemon's own when unnamed. */
   scope?: string;
   healthy?: boolean;
   [key: string]: unknown;
@@ -203,13 +205,13 @@ export interface HealthSnapshot {
 export interface DaemonClient {
   baseUrl: string;
   request(method: string, path: string, options?: { query?: Record<string, unknown>; body?: unknown; timeoutMs?: number }): Promise<DaemonResult>;
-  /** Remember (or forget, with `undefined`) the scope merged into every scoped request; fails open to the unnamed one. */
+  /** Remember (or forget, with `undefined`) the scope merged into every scoped request — brief and status included; fails open to the unnamed one. */
   setScope(next?: string): void;
   /** GET /scope?root= — read-only resolution of one path's canonical scope; names no scope itself. */
   resolveScope(root: string): Promise<DaemonResult<{ scope: string; root: string }>>;
   /** GET /decisions — one scope's validated, fresh facts in salience order; the scope is always named. */
   decisions(query?: Record<string, unknown>): Promise<DaemonResult<DecisionsPayload>>;
-  summary(): Promise<DaemonResult<SummaryPayload>>;
+  summary(query?: Record<string, unknown>): Promise<DaemonResult<SummaryPayload>>;
   capture(body: Record<string, unknown>): Promise<DaemonResult<CapturePayload>>;
   link(body: Record<string, unknown>): Promise<DaemonResult<{ edge_id?: number }>>;
   search(query: Record<string, unknown>): Promise<DaemonResult<SearchPayload>>;

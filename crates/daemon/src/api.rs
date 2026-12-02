@@ -183,14 +183,14 @@ pub fn route(request: &Request, state: &DaemonState) -> Response {
     let endpoint = endpoint_key(&request.path);
     let result = match request.path.as_str() {
         "/health" => method(request, "GET").and_then(|()| health(state)),
-        "/summary" => method(request, "GET").and_then(|()| summary(state)),
+        "/summary" => method(request, "GET").and_then(|()| summary(request, state)),
         "/capture" => method(request, "POST").and_then(|()| capture(request, state)),
         "/link" => method(request, "POST").and_then(|()| link(request, state)),
         "/search" => method(request, "GET").and_then(|()| search(request, state)),
         "/graph/query" => method(request, "GET").and_then(|()| graph_query(request, state)),
         "/sync" => method(request, "POST").and_then(|()| sync(request, state)),
         "/review" => method(request, "POST").and_then(|()| review(request, state)),
-        "/status" => method(request, "GET").and_then(|()| status(state)),
+        "/status" => method(request, "GET").and_then(|()| status(request, state)),
         "/scope" => method(request, "GET").and_then(|()| scope_of_root(request)),
         "/decisions" => method(request, "GET").and_then(|()| decisions(request, state)),
         "/jobs/run" => method(request, "POST").and_then(|()| jobs_run(request, state)),
@@ -361,14 +361,18 @@ fn health(state: &DaemonState) -> Result<Value, ApiError> {
     }))
 }
 
-fn summary(state: &DaemonState) -> Result<Value, ApiError> {
+fn summary(request: &Request, state: &DaemonState) -> Result<Value, ApiError> {
     // Aggregation semantics (documented so the widget contract is inspectable):
     // - `facts_unvalidated` = candidate/disputed/at_review lifecycle rows;
     // - `stale_count` = facts whose derived freshness is not `active`;
     // - `by_lang` = indexed files per language (`mq_files.language`);
     // - `last_sync.delta` = files whose drift is not `current` (D13 fileDrift);
     // - `last_sync.age_seconds` is computed by SQLite from `last_sync.ts`.
-    let scope = state.scope.clone();
+    //
+    // The scope is the request's (F1/F2/F4): a caller outside the service
+    // daemon's cwd names its project and reads that project's totals, while an
+    // unnamed request still answers the daemon's own scope.
+    let scope = scope_for(request, None, state)?;
     let canonical = scope.to_string();
     let value = state.store.write(|tx| {
         let scope_row = engine::store::scope_bindings::ensure_scope(tx, &scope)?;
@@ -490,8 +494,12 @@ fn summary(state: &DaemonState) -> Result<Value, ApiError> {
     Ok(value)
 }
 
-fn status(state: &DaemonState) -> Result<Value, ApiError> {
-    let canonical = state.scope.to_string();
+fn status(request: &Request, state: &DaemonState) -> Result<Value, ApiError> {
+    // Per-request like `/summary`: the payload echoes the scope it counted, so a
+    // caller reads back the project it named (and the daemon's own when it
+    // named none).
+    let scope = scope_for(request, None, state)?;
+    let canonical = scope.to_string();
     let schema_version = state.store.schema_version()?;
     let (queued, running, failed, last_run_at) = state.store.with_connection(|conn| {
         let queued: i64 = conn.query_row(
