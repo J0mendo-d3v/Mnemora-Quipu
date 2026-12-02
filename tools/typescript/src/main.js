@@ -48,9 +48,13 @@ function briefingContent({ scope, facts }) {
  * @param {import("./types.d.ts").ExtensionAPI} pi
  */
 export default function activate(pi) {
-  const client = createDaemonClient();
-  /** @type {{ refresh: () => void, dispose: () => void } | null} */
+  /** @type {{ refresh: () => void, activity: () => void, dispose: () => void } | null} */
   let surface = null;
+  // F3: the session client is the one activity source — every request it
+  // completes (a tool call, the scope probe, the briefing) reports here, and
+  // only the surface decides whether the chip may pulse. MCP builds its own
+  // client, so the stdio server never repaints this chip.
+  const client = createDaemonClient({ onActivity: () => surface?.activity() });
 
   /** The pending decision briefing (unit G6): fetched at session_start, consumed at the first user turn. */
   /** @type {{ scope: string, facts: Array<{ id: number, class: string, text: string }> } | null} */

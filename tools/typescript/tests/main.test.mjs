@@ -5,8 +5,9 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import activate from "../src/main.js";
+import { createDaemonClient } from "../src/daemon.js";
 import { buildTools } from "../src/tools.js";
-import { WIDGET_ID, STATUS_ID } from "../src/widget.js";
+import { WIDGET_ID, STATUS_ID, PULSE_MS, PULSE_STATUS } from "../src/widget.js";
 import {
   SUMMARY_FIXTURE,
   EMPTY_SUMMARY_FIXTURE,
@@ -193,7 +194,7 @@ test("(2) session_start on a healthy daemon hides the widget and shows the onlin
   assert.equal(renders.length, 1, "one visibility decision");
   assert.equal(renders[0].content, undefined, "a healthy daemon hides the widget");
   assert.equal(host.widgetLines(WIDGET_ID), undefined);
-  assert.equal(host.status(STATUS_ID), "mnemora quipu · online");
+  assert.equal(host.status(STATUS_ID), "🧠 Mnemora Quipu · Online");
 });
 
 test("(3) chrome call line is 🧠 + the first argument trimmed to 32 characters", () => {
@@ -287,7 +288,7 @@ test("(7) session_shutdown clears the widget and marks the status offline", asyn
   assert.equal(lastWidget.id, WIDGET_ID);
   assert.equal(lastWidget.content, undefined);
   assert.equal(host.widgetLines(WIDGET_ID), undefined);
-  assert.equal(host.status(STATUS_ID), "mnemora quipu · offline");
+  assert.equal(host.status(STATUS_ID), "🧠 Mnemora Quipu · offline");
 });
 
 test("(8) offline daemon: chrome banner, offline status and a tool call that never throws", async (t) => {
@@ -309,7 +310,7 @@ test("(8) offline daemon: chrome banner, offline status and a tool call that nev
 
   await host.emit("session_start", { reason: "startup" });
   await sleep(WAIT_MS);
-  assert.equal(host.status(STATUS_ID), "mnemora quipu · offline");
+  assert.equal(host.status(STATUS_ID), "🧠 Mnemora Quipu · offline");
   const offlineLines = host.widgetLines(WIDGET_ID);
   assert.ok(Array.isArray(offlineLines) && offlineLines.length > 0, "offline widget rendered");
   assert.equal(offlineLines[0], "Mnemora Quipu");
@@ -361,7 +362,7 @@ test("(10) a degraded daemon gets its own chip reason and widget line, distinct 
   await sleep(WAIT_MS);
 
   // /status alone knows the daemon is unwell but not why: never invent a reason.
-  assert.equal(host.status(STATUS_ID), "mnemora quipu · degraded");
+  assert.equal(host.status(STATUS_ID), "🧠 Mnemora Quipu · degraded");
   let text = host.widgetLines(WIDGET_ID).join("\n");
   assert.match(text, /^Mnemora Quipu · mnemora-quipu/);
   assert.match(text, /degraded/);
@@ -372,7 +373,7 @@ test("(10) a degraded daemon gets its own chip reason and widget line, distinct 
   await host.tools.get("quipu_sync").execute("call-degraded", {}, undefined, undefined, host.ctx);
   await sleep(WAIT_MS);
 
-  assert.equal(host.status(STATUS_ID), "mnemora quipu · degraded: migrations");
+  assert.equal(host.status(STATUS_ID), "🧠 Mnemora Quipu · degraded: migrations");
   text = host.widgetLines(WIDGET_ID).join("\n");
   assert.match(text, /degraded · migrations · error since \d{2}:\d{2}/);
   assert.match(text, /facts 12/);
@@ -384,7 +385,7 @@ test("(11) a healthy but empty graph shows no widget; a degraded one states the 
   await host.emit("session_start", { reason: "startup" });
   await sleep(WAIT_MS);
 
-  assert.equal(host.status(STATUS_ID), "mnemora quipu · online");
+  assert.equal(host.status(STATUS_ID), "🧠 Mnemora Quipu · Online");
   assert.equal(host.widgetLines(WIDGET_ID), undefined, "a healthy daemon needs no widget");
 
   state.status = UNHEALTHY_STATUS_FIXTURE;
@@ -409,7 +410,7 @@ test("(12) the lastError age survives a successful degraded refresh and recovery
   // A later refresh succeeds (HTTP 200) but the daemon is still unwell.
   await host.tools.get("quipu_sync").execute("call-1", {}, undefined, undefined, host.ctx);
   await sleep(WAIT_MS);
-  assert.equal(host.status(STATUS_ID), "mnemora quipu · degraded");
+  assert.equal(host.status(STATUS_ID), "🧠 Mnemora Quipu · degraded");
   assert.match(host.widgetLines(WIDGET_ID).join("\n"), /degraded/);
   assert.match(host.widgetLines(WIDGET_ID).join("\n"), /error since \d{2}:\d{2}/);
 
@@ -417,7 +418,7 @@ test("(12) the lastError age survives a successful degraded refresh and recovery
   await host.tools.get("quipu_sync").execute("call-2", {}, undefined, undefined, host.ctx);
   await sleep(WAIT_MS);
 
-  assert.equal(host.status(STATUS_ID), "mnemora quipu · online");
+  assert.equal(host.status(STATUS_ID), "🧠 Mnemora Quipu · Online");
   assert.equal(host.widgetLines(WIDGET_ID), undefined, "recovery takes the widget off the screen");
 });
 
@@ -436,7 +437,7 @@ test("(13) routine refreshes never fetch /doctor; a write after degradation does
   await host.tools.get("quipu_sync").execute("call-2", {}, undefined, undefined, host.ctx);
   await sleep(WAIT_MS);
   assert.equal(doctorCalls(), 0, "that write happened while the client still looked healthy");
-  assert.equal(host.status(STATUS_ID), "mnemora quipu · degraded");
+  assert.equal(host.status(STATUS_ID), "🧠 Mnemora Quipu · degraded");
 
   await host.tools.get("quipu_sync").execute("call-3", {}, undefined, undefined, host.ctx);
   await sleep(WAIT_MS);
@@ -589,13 +590,13 @@ test("(18) the widget appears only while the daemon is offline or degraded", asy
   await host.emit("session_start", { reason: "startup" });
   await sleep(WAIT_MS);
   assert.deepEqual(contents(), [undefined], "a healthy daemon renders the hidden widget");
-  assert.equal(host.status(STATUS_ID), "mnemora quipu · online");
+  assert.equal(host.status(STATUS_ID), "🧠 Mnemora Quipu · Online");
 
   // Offline: the widget comes back and names the failure.
   state.mode = "offline";
   await sync();
   await sleep(WAIT_MS);
-  assert.equal(host.status(STATUS_ID), "mnemora quipu · offline");
+  assert.equal(host.status(STATUS_ID), "🧠 Mnemora Quipu · offline");
   const offlineLines = host.widgetLines(WIDGET_ID);
   assert.equal(offlineLines[0], "Mnemora Quipu");
   assert.match(offlineLines[1], /^offline since \d{2}:\d{2}$/);
@@ -604,7 +605,7 @@ test("(18) the widget appears only while the daemon is offline or degraded", asy
   state.mode = "online";
   await sync();
   await sleep(WAIT_MS);
-  assert.equal(host.status(STATUS_ID), "mnemora quipu · online");
+  assert.equal(host.status(STATUS_ID), "🧠 Mnemora Quipu · Online");
   assert.equal(host.widgetLines(WIDGET_ID), undefined);
   assert.equal(contents().at(-1), undefined);
   const afterRecovery = contents().length;
@@ -617,7 +618,7 @@ test("(18) the widget appears only while the daemon is offline or degraded", asy
   state.status = UNHEALTHY_STATUS_FIXTURE;
   await sync();
   await sleep(WAIT_MS);
-  assert.equal(host.status(STATUS_ID), "mnemora quipu · degraded");
+  assert.equal(host.status(STATUS_ID), "🧠 Mnemora Quipu · degraded");
   const degradedText = host.widgetLines(WIDGET_ID).join("\n");
   assert.match(degradedText, /^Mnemora Quipu · mnemora-quipu/);
   assert.match(degradedText, /facts 12/);
@@ -628,7 +629,7 @@ test("(18) the widget appears only while the daemon is offline or degraded", asy
   state.doctor = DOCTOR_FIXTURE;
   await sync();
   await sleep(WAIT_MS);
-  assert.equal(host.status(STATUS_ID), "mnemora quipu · online");
+  assert.equal(host.status(STATUS_ID), "🧠 Mnemora Quipu · Online");
   assert.equal(host.widgetLines(WIDGET_ID), undefined);
 });
 
@@ -1002,4 +1003,106 @@ test("(30) an empty briefing injects nothing, and an unresolved scope never fetc
   assert.equal(decisionCalls(unresolved.calls).length, 0, "no scope resolved, no briefing fetched");
   const [absent] = await unresolved.host.emit("before_agent_start", { messageType: "user", prompt: "hola" });
   assert.equal(absent, undefined, "nothing pending, nothing injected");
+});
+
+test("(31) request() reports one activity per answered response, never on a timeout", async () => {
+  const answered = [];
+  const counting = createDaemonClient({
+    baseUrl: "http://127.0.0.1:7461",
+    fetchImpl: async () => jsonResponse(STATUS_FIXTURE),
+    onActivity: () => answered.push("ok"),
+  });
+  await counting.status();
+  assert.equal(answered.length, 1, "one answered request, one activity");
+
+  // "responde" counts even when the answer is an error: the chip reports the
+  // interaction, not its outcome.
+  const refused = [];
+  const failing = createDaemonClient({
+    baseUrl: "http://127.0.0.1:7461",
+    fetchImpl: async () => jsonResponse({ error: "store: busy" }, 500),
+    onActivity: () => refused.push("error"),
+  });
+  const failed = await failing.status();
+  assert.equal(failed.ok, false);
+  assert.equal(refused.length, 1, "an error response still counts");
+
+  // A request that ran out of budget received nothing, so nothing pulses.
+  let ticked = 0;
+  const slow = createDaemonClient({
+    baseUrl: "http://127.0.0.1:7461",
+    timeoutMs: 20,
+    fetchImpl: hangUntilAbort(),
+    onActivity: () => {
+      ticked += 1;
+    },
+  });
+  const timedOut = await slow.status();
+  assert.equal(timedOut.timeout, true);
+  assert.equal(ticked, 0, "a timeout has no response, so it reports no activity");
+
+  // PRESERVE: a client created without the option (MCP, the panel's) is
+  // unchanged — it answers and nothing is notified anywhere.
+  const silent = createDaemonClient({
+    baseUrl: "http://127.0.0.1:7461",
+    fetchImpl: async () => jsonResponse(STATUS_FIXTURE),
+  });
+  assert.equal((await silent.status()).ok, true);
+});
+
+/** A daemon that never answers: only the client's own budget ends the call. */
+function hangUntilAbort() {
+  return (_url, init = {}) =>
+    new Promise((_resolve, reject) => {
+      const signal = init.signal;
+      if (!signal) return;
+      if (signal.aborted) {
+        reject(signal.reason);
+        return;
+      }
+      signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+    });
+}
+
+// F2/F3: a saved write pulses the online chip, a routine refresh inside the
+// window must not eat the pulse, and it reverts on its own.
+test("(32) an answered write pulses the online chip and reverts to the plain text", async (t) => {
+  const { host } = boot(t, stateful({}));
+  await host.emit("session_start", { reason: "startup" });
+  await sleep(WAIT_MS);
+  assert.equal(host.status(STATUS_ID), "🧠 Mnemora Quipu · Online", "the settled chip");
+
+  await host.tools
+    .get("quipu_capture")
+    .execute("call-pulse", { text: "one fact" }, undefined, undefined, host.ctx);
+  assert.equal(host.status(STATUS_ID), PULSE_STATUS, "the answered write pulses the chip");
+
+  await sleep(WAIT_MS);
+  assert.equal(host.status(STATUS_ID), PULSE_STATUS, "the write's own refresh keeps the pulse alive");
+
+  await sleep(PULSE_MS);
+  assert.equal(host.status(STATUS_ID), "🧠 Mnemora Quipu · Online", "the pulse reverts on its own");
+});
+
+// F2: a problem state must not blink green, even when the daemon answers.
+test("(33) the chip never pulses while offline or degraded", async (t) => {
+  const offline = boot(t, offlineFetch);
+  await offline.host.emit("session_start", { reason: "startup" });
+  await sleep(WAIT_MS);
+  assert.equal(offline.host.status(STATUS_ID), "🧠 Mnemora Quipu · offline");
+
+  const degraded = boot(t, stateful({ status: UNHEALTHY_STATUS_FIXTURE, summary: SUMMARY_FIXTURE }));
+  await degraded.host.emit("session_start", { reason: "startup" });
+  await sleep(WAIT_MS);
+  assert.equal(degraded.host.status(STATUS_ID), "🧠 Mnemora Quipu · degraded");
+
+  for (const { host } of [offline, degraded]) {
+    const before = host.statusCalls.length;
+    await host.tools.get("quipu_capture").execute("call-pulse", { text: "one fact" }, undefined, undefined, host.ctx);
+    assert.ok(
+      !host.statusCalls.slice(before).some((call) => call.value === PULSE_STATUS),
+      "a problem state never blinks green",
+    );
+    assert.notEqual(host.status(STATUS_ID), PULSE_STATUS);
+  }
 });

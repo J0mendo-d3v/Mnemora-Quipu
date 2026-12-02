@@ -6,7 +6,17 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import { HEALTH } from "../src/daemon.js";
-import { ONLINE_STATUS, formatClock, formatHealthWidget, formatStatus } from "../src/widget.js";
+import {
+  OFFLINE_STATUS,
+  ONLINE_STATUS,
+  PULSE_MS,
+  PULSE_STATUS,
+  STARTING_STATUS,
+  createSummarySurface,
+  formatClock,
+  formatHealthWidget,
+  formatStatus,
+} from "../src/widget.js";
 
 const SUMMARY = Object.freeze({
   scope: "mnemora-quipu",
@@ -95,16 +105,88 @@ test("a healthy snapshot keeps the totals block and the relative sync age", () =
   ]);
 });
 
-test("the footer chip names the product as Mnemora Quipu in all three states", () => {
-  assert.equal(formatStatus({ state: HEALTH.ok }), "mnemora quipu · online");
-  assert.equal(formatStatus({ state: HEALTH.offline }), "mnemora quipu · offline");
-  assert.equal(formatStatus({ state: HEALTH.degraded, reasons: ["migrations", "disk"] }), "mnemora quipu · degraded: migrations, disk");
-  assert.equal(formatStatus({ state: HEALTH.degraded, reasons: [] }), "mnemora quipu · degraded");
+test("the footer chip carries the icon and the Mnemora Quipu name in all four states", () => {
+  assert.equal(formatStatus({ state: HEALTH.ok }), "🧠 Mnemora Quipu · Online");
+  assert.equal(formatStatus({ state: HEALTH.offline }), "🧠 Mnemora Quipu · offline");
+  assert.equal(
+    formatStatus({ state: HEALTH.degraded, reasons: ["migrations", "disk"] }),
+    "🧠 Mnemora Quipu · degraded: migrations, disk",
+  );
+  assert.equal(formatStatus({ state: HEALTH.degraded, reasons: [] }), "🧠 Mnemora Quipu · degraded");
+  assert.equal(formatStatus({ state: HEALTH.unknown }), "🧠 Mnemora Quipu · starting");
+
+  // The pin the surface publishes: a pulsing chip is the same text with the dot.
+  assert.equal(ONLINE_STATUS, "🧠 Mnemora Quipu · Online");
+  assert.equal(OFFLINE_STATUS, "🧠 Mnemora Quipu · offline");
+  assert.equal(STARTING_STATUS, "🧠 Mnemora Quipu · starting");
+  assert.equal(PULSE_STATUS, "🧠 🟢 Mnemora Quipu · Online");
 });
 
 // Dogfood finding: before the first probe resolves the daemon has said nothing,
 // so a green "online" chip claimed a fact nobody had established yet.
 test("the footer chip starts neutral while no probe has resolved", () => {
-  assert.equal(formatStatus({ state: HEALTH.unknown }), "mnemora quipu · starting");
+  assert.equal(formatStatus({ state: HEALTH.unknown }), STARTING_STATUS);
   assert.notEqual(formatStatus({ state: HEALTH.unknown }), ONLINE_STATUS);
+});
+
+/** A tracking surface around a fake client whose health a test pins. */
+function surfaceFixture(t, state) {
+  const statuses = [];
+  const client = {
+    status: async () => ({ ok: true, data: {} }),
+    summary: async () => ({ ok: true, data: SUMMARY }),
+    health: () => ({ state, reasons: [], lastError: null }),
+  };
+  const surface = createSummarySurface({
+    client,
+    ui: {
+      setStatus: (_id, value) => statuses.push(value),
+      setWidget: () => {},
+    },
+    debounceMs: 0,
+  });
+  t.after(() => surface.dispose());
+  return { surface, statuses };
+}
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// F2: any answered interaction makes the online chip blink green, then it goes
+// back to the plain online text on its own.
+test("one interaction pulses the online chip and reverts to the plain text", async (t) => {
+  const { surface, statuses } = surfaceFixture(t, HEALTH.ok);
+
+  surface.activity();
+  assert.deepEqual(statuses, [PULSE_STATUS], "the first paint is the pulsing chip");
+
+  await sleep(PULSE_MS + 200);
+  assert.equal(statuses.at(-1), ONLINE_STATUS, "the pulse reverts on its own");
+  assert.equal(statuses.filter((value) => value === PULSE_STATUS).length, 1, "one pulse, one revert");
+});
+
+// F2: two interactions inside the window share the single revert timer instead
+// of stacking, and the chip still ends on the plain online text.
+test("two rapid interactions re-arm the pulse and end on the plain online chip", async (t) => {
+  const { surface, statuses } = surfaceFixture(t, HEALTH.ok);
+
+  surface.activity();
+  await sleep(PULSE_MS - 200);
+  surface.activity();
+
+  // Past the first window, still inside the re-armed one: the pulse is alive.
+  await sleep(300);
+  assert.equal(statuses.at(-1), PULSE_STATUS, "the second activity re-armed the revert");
+
+  await sleep(PULSE_MS);
+  assert.equal(statuses.at(-1), ONLINE_STATUS, "one revert, on the plain online text");
+  assert.equal(statuses.filter((value) => value === ONLINE_STATUS).length, 1, "a single revert write");
+});
+
+// F2: a problem state must never blink green.
+test("the chip never pulses outside the online state", (t) => {
+  for (const state of [HEALTH.offline, HEALTH.degraded, HEALTH.unknown]) {
+    const { surface, statuses } = surfaceFixture(t, state);
+    surface.activity();
+    assert.deepEqual(statuses, [], `${state} paints no pulse`);
+  }
 });

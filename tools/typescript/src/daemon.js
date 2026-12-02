@@ -90,7 +90,11 @@ function isTimeout(error) {
 }
 
 /**
- * @param {{ baseUrl?: string, timeoutMs?: number, syncTimeoutMs?: number, doctorTimeoutMs?: number, fetchImpl?: typeof fetch }} [options]
+ * @param {{ baseUrl?: string, timeoutMs?: number, syncTimeoutMs?: number, doctorTimeoutMs?: number, fetchImpl?: typeof fetch, onActivity?: () => void }} [options]
+ *   `onActivity` (F3) is called once for every request that received a
+ *   response, errors included. It is per client on purpose: this instance is
+ *   the pi session's choke point, while MCP builds its own client without a
+ *   listener, so nothing in the stdio server can repaint the TUI chip.
  */
 export function createDaemonClient(options = {}) {
   const baseUrl = (options.baseUrl ?? process.env.MNEMORA_QUIPU_URL ?? DEFAULT_BASE_URL).replace(/\/+$/, "");
@@ -98,6 +102,8 @@ export function createDaemonClient(options = {}) {
   const syncTimeoutMs = options.syncTimeoutMs ?? TIMEOUTS.syncMs;
   const doctorTimeoutMs = options.doctorTimeoutMs ?? TIMEOUTS.doctorMs;
   const fetchImpl = options.fetchImpl ?? ((...args) => globalThis.fetch(...args));
+  /** The interaction listener (F3), or `null` when this client reports nothing. */
+  const activity = typeof options.onActivity === "function" ? options.onActivity : null;
 
   // Health is derived from what the daemon answered, never from a cache: the
   // last `/status` verdict, the last `/doctor` checks, and the transport state.
@@ -178,6 +184,10 @@ export function createDaemonClient(options = {}) {
         signal: AbortSignal.timeout(budget),
       });
       const text = await response.text();
+      // The response arrived, so this interaction completed (F3). It fires on
+      // an error answer too — "responde" counts — and never on a timeout,
+      // which received nothing.
+      if (activity !== null) activity();
       // Anything that answered proves the transport is up; the payload decides
       // whether the daemon is clean.
       transportDown = false;

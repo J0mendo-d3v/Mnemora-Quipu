@@ -18,10 +18,18 @@ import { HEALTH } from "./daemon.js";
 export const WIDGET_ID = "mnemora-quipu";
 export const STATUS_ID = "mnemora-quipu";
 export const DEBOUNCE_MS = 250;
-export const ONLINE_STATUS = "mnemora quipu · online";
-export const OFFLINE_STATUS = "mnemora quipu · offline";
+/** The product mark every chip state carries, next to the title-cased name. */
+export const CHIP_ICON = "🧠";
+/** The green dot that sits between the icon and the name while the chip pulses. */
+export const PULSE_DOT = "🟢";
+/** How long one interaction keeps the chip green (F2). */
+export const PULSE_MS = 700;
+export const ONLINE_STATUS = `${CHIP_ICON} Mnemora Quipu · Online`;
+export const OFFLINE_STATUS = `${CHIP_ICON} Mnemora Quipu · offline`;
 /** No probe has resolved yet, so the chip claims nothing about the daemon. */
-export const STARTING_STATUS = "mnemora quipu · starting";
+export const STARTING_STATUS = `${CHIP_ICON} Mnemora Quipu · starting`;
+/** The online chip during the ~0.7 s after an interaction (F2). */
+export const PULSE_STATUS = `${CHIP_ICON} ${PULSE_DOT} Mnemora Quipu · Online`;
 /** Hash of the hidden widget, so hiding is itself a change the surface tracks. */
 const HIDDEN_HASH = "\u0000hidden";
 /** Explicit emptiness: a reachable daemon with nothing captured yet. */
@@ -95,7 +103,9 @@ function errorClock(lastError) {
 export function formatStatus(health) {
   if (health?.state === HEALTH.degraded) {
     const reasons = Array.isArray(health.reasons) ? health.reasons : [];
-    return reasons.length > 0 ? `mnemora quipu · degraded: ${reasons.join(", ")}` : "mnemora quipu · degraded";
+    return reasons.length > 0
+      ? `${CHIP_ICON} Mnemora Quipu · degraded: ${reasons.join(", ")}`
+      : `${CHIP_ICON} Mnemora Quipu · degraded`;
   }
   if (health?.state === HEALTH.offline) return OFFLINE_STATUS;
   return health?.state === HEALTH.ok ? ONLINE_STATUS : STARTING_STATUS;
@@ -142,6 +152,13 @@ export function formatHealthWidget(summary, health, summaryOk = true) {
  * the footer chip reports it. Failures render the offline form and flip the
  * chip; they never throw. `/doctor` is never fetched here.
  *
+ * The chip also pulses (F2): `activity()` paints the green dot while the daemon
+ * is online and re-arms one revert timer, so any interaction blinks green for
+ * ~0.7 s and a problem state never does. The surface owns every chip write,
+ * the pulse included, so a refresh landing inside the window cannot eat it.
+ * Its own snapshot probes are not interactions — the pill reports what the
+ * session did, not that it just looked at itself — so they never pulse.
+ *
  * @param {{ client: { status: () => Promise<import("./types.d.ts").DaemonResult>, summary: () => Promise<import("./types.d.ts").DaemonResult<SummaryPayload>>, health: () => { state: string, reasons: string[], lastError: { at: number } | null } }, ui: import("./types.d.ts").UiApi, debounceMs?: number, widgetId?: string, statusId?: string }} options
  */
 export function createSummarySurface(options) {
@@ -151,29 +168,46 @@ export function createSummarySurface(options) {
   const statusId = options.statusId ?? STATUS_ID;
 
   let timer = null;
+  let pulseTimer = null;
+  /** Requests the surface itself has in flight right now: its own probes. */
+  let rendering = 0;
   let disposed = false;
   let lastHash = null;
 
+  /**
+   * The chip text for one health snapshot: the plain state, except that the
+   * pulsing form replaces the online one while a pulse is live.
+   */
+  function chipText(health) {
+    const plain = formatStatus(health);
+    return pulseTimer !== null && plain === ONLINE_STATUS ? PULSE_STATUS : plain;
+  }
+
   async function render() {
-    // Routine health probe: `/status` only. `/doctor` is heavier and stays on
-    // demand (the panel, or a write while already degraded in main.js).
-    await client.status();
-    if (disposed) return;
-    const response = await client.summary();
-    if (disposed) return;
-    const health = client.health();
-    // The widget only reports a problem: offline or degraded. A healthy daemon
-    // clears it, and the unchanged hidden state never repeats the call.
-    const lines =
-      health.state === HEALTH.offline || health.state === HEALTH.degraded
-        ? formatHealthWidget(response.data, health, response.ok)
-        : null;
-    const hash = lines === null ? HIDDEN_HASH : lines.join("\n");
-    if (hash !== lastHash) {
-      ui.setWidget(widgetId, lines ?? undefined);
-      lastHash = hash;
+    rendering += 1;
+    try {
+      // Routine health probe: `/status` only. `/doctor` is heavier and stays on
+      // demand (the panel, or a write while already degraded in main.js).
+      await client.status();
+      if (disposed) return;
+      const response = await client.summary();
+      if (disposed) return;
+      const health = client.health();
+      // The widget only reports a problem: offline or degraded. A healthy daemon
+      // clears it, and the unchanged hidden state never repeats the call.
+      const lines =
+        health.state === HEALTH.offline || health.state === HEALTH.degraded
+          ? formatHealthWidget(response.data, health, response.ok)
+          : null;
+      const hash = lines === null ? HIDDEN_HASH : lines.join("\n");
+      if (hash !== lastHash) {
+        ui.setWidget(widgetId, lines ?? undefined);
+        lastHash = hash;
+      }
+      ui.setStatus(statusId, chipText(health));
+    } finally {
+      rendering -= 1;
     }
-    ui.setStatus(statusId, formatStatus(health));
   }
 
   return {
@@ -188,12 +222,35 @@ export function createSummarySurface(options) {
       // must not keep the process alive on its own.
       if (typeof timer.unref === "function") timer.unref();
     },
+    /**
+     * One completed interaction (F3): pulse the chip green, then revert. Only
+     * the online state pulses — a starting, offline or degraded chip states a
+     * problem and must not blink green. A second interaction inside the window
+     * re-arms the single timer instead of stacking another one.
+     */
+    activity() {
+      if (disposed || rendering > 0 || formatStatus(client.health()) !== ONLINE_STATUS) return;
+      ui.setStatus(statusId, PULSE_STATUS);
+      if (pulseTimer !== null) clearTimeout(pulseTimer);
+      pulseTimer = setTimeout(() => {
+        pulseTimer = null;
+        if (disposed) return;
+        // Repaint from the current health, so a state that broke during the
+        // window is never overwritten with a stale green online chip.
+        ui.setStatus(statusId, chipText(client.health()));
+      }, PULSE_MS);
+      if (typeof pulseTimer.unref === "function") pulseTimer.unref();
+    },
     /** Stop future refreshes (session_shutdown, D27-PA11). */
     dispose() {
       disposed = true;
       if (timer !== null) {
         clearTimeout(timer);
         timer = null;
+      }
+      if (pulseTimer !== null) {
+        clearTimeout(pulseTimer);
+        pulseTimer = null;
       }
     },
     get disposed() {

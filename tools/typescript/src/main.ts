@@ -13,9 +13,11 @@
  *     quipu_sync · quipu_status · quipu_lifecycle.
  *   • TUI: per-call chrome on tool rows (🧠 / ↳), a totals-only sidebar widget
  *     that appears only while the daemon is degraded or offline, plus a
- *     health-aware footer chip (`mnemora quipu · online`, `mnemora quipu ·
- *     degraded: <check>`, `mnemora quipu · offline`, setWidget/setStatus, D21),
- *     and the `/quipu` panel (also `ctrl+q`) with keys ↑↓ / ↵ / e / s / q (D23).
+ *     health-aware footer chip (`🧠 Mnemora Quipu · Online`, `🧠 Mnemora Quipu ·
+ *     degraded: <check>`, `🧠 Mnemora Quipu · offline`, setWidget/setStatus, D21)
+ *     that turns into `🧠 🟢 Mnemora Quipu · Online` for ~0.7 s after every
+ *     interaction the daemon answered. Also the
+ *     `/quipu` panel (also `ctrl+q`) with keys ↑↓ / ↵ / e / s / q (D23).
  *     `/quipu doctor` renders the daemon's eight `/doctor` checks on demand
  *     (↑↓ / q); it is never polled on a routine refresh.
  *   • MCP for external agents: `mnemora-quipu-mcp` (dist/mcp.js) speaks stdio
