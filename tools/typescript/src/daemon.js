@@ -206,7 +206,22 @@ export function createDaemonClient(options = {}) {
         }
       }
       if (!response.ok) {
-        return { ok: false, offline: false, status: response.status, error: `HTTP ${response.status} ${path}`, data };
+        // The daemon's own errors are written for a caller ("link needs a kind;
+        // got a number"), so a non-2xx body `error` IS the failure the result
+        // carries. The old form is appended in parentheses rather than dropped:
+        // `error` is the single field chrome, the review panel and `failureText`
+        // render, and keeping the status+path there leaves no surface losing
+        // them. A body with no non-empty string `error` — empty, or silent —
+        // keeps that form alone, exactly as before.
+        const bodyError = typeof data?.error === "string" ? data.error.trim() : "";
+        const form = `HTTP ${response.status} ${path}`;
+        return {
+          ok: false,
+          offline: false,
+          status: response.status,
+          error: bodyError.length > 0 ? `${bodyError} (${form})` : form,
+          data,
+        };
       }
       return { ok: true, data };
     } catch (error) {

@@ -707,7 +707,9 @@ test("(21) code_map sends the path prefix for a symbol listing and keeps the pat
   assert.equal(pathLess.details.ok, false);
   assert.equal(pathLess.details.status, 400);
   assert.equal(pathLess.details.data.error, "kind=code needs a path prefix");
-  assert.equal(pathLess.content[0].text, "offline: HTTP 400 /graph/query");
+  // A1: the daemon's own message is the error, with the old status+path form
+  // kept in parentheses so no reader loses which call failed.
+  assert.equal(pathLess.content[0].text, "offline: kind=code needs a path prefix (HTTP 400 /graph/query)");
 });
 
 test("(22) quipu_link sends a mixed id+symbol end pair as the flat per-end keys", async (t) => {
@@ -1146,4 +1148,60 @@ test("(35) the brief and status descriptions name the queue composition and the 
   const status = host.tools.get("quipu_status");
   assert.match(status.description, /origin/i, "quipu_status presents the scope origin");
   assert.match(status.description, /named|daemon default/i, "the origin says which of the two it was");
+});
+
+// A1 (S17): a non-2xx answer is still the daemon talking, so the legible body
+// message it sends (`crates/daemon/src/api.rs` errors are written for a caller)
+// is what the result says. Before this contract the body survived only in
+// `details.data` and this pair read "offline: HTTP 400 /graph/query" — a status,
+// never a fix. The `(HTTP <status> <path>)` tail keeps the form the chrome, the
+// review panel and the MCP surface already render legible.
+test("(36) a non-2xx body's message is the error a tool result shows, status and path kept", async (t) => {
+  const { host } = boot(t, (url, init) =>
+    new URL(url).pathname === "/graph/query"
+      ? jsonResponse({ error: "link needs a kind; got a number; expected kind: fact|statement|decision" }, 400)
+      : routes(url, init),
+  );
+  const graphQuery = host.tools.get("quipu_graph_query");
+
+  const result = await graphQuery.execute("call-body-error", { node_id: 7 }, undefined, undefined, host.ctx);
+
+  assert.equal(result.details.ok, false);
+  assert.equal(result.details.status, 400);
+  assert.equal(
+    result.details.data.error,
+    "link needs a kind; got a number; expected kind: fact|statement|decision",
+    "the raw body stays in data",
+  );
+  assert.equal(
+    result.details.error,
+    "link needs a kind; got a number; expected kind: fact|statement|decision (HTTP 400 /graph/query)",
+  );
+  assert.equal(
+    result.content[0].text,
+    "offline: link needs a kind; got a number; expected kind: fact|statement|decision (HTTP 400 /graph/query)",
+  );
+});
+
+// A1 reverse: only a non-empty string `error` in the body replaces the form.
+// An empty body, a body without one, and an empty string all keep the old
+// "HTTP <status> <path>" text byte for byte.
+test("(37) a non-2xx answer whose body carries no message keeps the old HTTP form", async (t) => {
+  const bodies = [
+    ["empty body", new Response("", { status: 400 })],
+    ["no error field", jsonResponse({ ok: false }, 400)],
+    ["empty error string", jsonResponse({ error: "" }, 400)],
+  ];
+
+  for (const [label, response] of bodies) {
+    const { host } = boot(t, () => response);
+    const result = await host.tools
+      .get("quipu_graph_query")
+      .execute("call-quiet-error", { node_id: 7 }, undefined, undefined, host.ctx);
+
+    assert.equal(result.details.ok, false, label);
+    assert.equal(result.details.status, 400, label);
+    assert.equal(result.details.error, "HTTP 400 /graph/query", label);
+    assert.equal(result.content[0].text, "offline: HTTP 400 /graph/query", label);
+  }
 });

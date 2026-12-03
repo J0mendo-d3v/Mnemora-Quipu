@@ -69,6 +69,8 @@ export interface Totals {
   edges: number;
   sources?: number;
   pending_reviews?: number;
+  /** S13 queue composition: pending candidates counted by kind; `{}` when nothing waits, never absent. */
+  pending_reviews_by_kind?: Record<string, number>;
 }
 
 /** GET /summary — widget/brief snapshot (totals only, H1). */
@@ -157,12 +159,38 @@ export interface DecisionsPayload {
   truncated: boolean;
 }
 
+/**
+ * `timings` of one `/sync` (crates/daemon/src/pipeline.rs `PhaseTimings::json`):
+ * integer milliseconds per phase, additive, existing keys untouched.
+ */
+export interface SyncTimings {
+  scan_ms?: number;
+  parse_ms?: number;
+  persist_ms?: number;
+  drift_ms?: number;
+  manifests_ms?: number;
+  git_ms?: number;
+  engram_sweep_ms?: number;
+  /** Wall time of the post-sync Engram promotion trigger (S15); `0` when it did not run. */
+  engram_promote_ms?: number;
+  jobs_ms?: number;
+  total_ms?: number;
+}
+
 /** POST /sync — `SyncSummary` from crates/engine/src/codegraph.rs. */
 export interface SyncPayload {
   files_persisted?: number;
   files_skipped?: number;
   symbols?: number;
   unresolved?: number;
+  timings?: SyncTimings;
+  /**
+   * S15 promotion report, a sibling of `timings` (its duration is
+   * `timings.engram_promote_ms`). Refs only: `promoted` counts upserted episode
+   * refs, never observation bodies (D24-H3). `note` says how the run ended —
+   * including "skipped" when Engram was unreachable, which is not a sync failure.
+   */
+  engram_promote?: { candidates: number; promoted: number; note?: string };
 }
 
 /** POST /review — typed candidates (identity_merge|dedup|observed_in|fact_revalidation|rename_merge). */
@@ -178,6 +206,12 @@ export interface StatusPayload {
   db_path?: string;
   /** The scope the request was served for: the requested one, or the daemon's own when unnamed. */
   scope?: string;
+  /**
+   * Where that scope came from (S14): `"named"` when the request carried a
+   * `scope`, `"daemon_default"` when it named none. Not `scope_kind` — that is
+   * the frozen `mq_scope_bindings` vocabulary, a different question.
+   */
+  scope_origin?: "named" | "daemon_default";
   healthy?: boolean;
   [key: string]: unknown;
 }
