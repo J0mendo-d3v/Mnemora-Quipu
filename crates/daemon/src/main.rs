@@ -12,6 +12,19 @@
 //!   daemon; the daemon also handles SIGTERM/SIGINT and removes its pidfile).
 //! - `logs [-f] [--data-dir DIR]` — print the log (`-f` follows, including
 //!   across a size-based rotation).
+//! - `backup <path> [--force] [--data-dir DIR]` — write a `VACUUM INTO` copy of
+//!   the data directory's database and print the bytes written; `--force`
+//!   replaces an existing backup file.
+//! - `restore <path> [--verify-only] [--yes] [--data-dir DIR]` — verify a
+//!   backup read-only (integrity + canonical tables; `--verify-only` stops at
+//!   the report), then install it over the database and drop the journal
+//!   sidecars of the file it replaced. Refused when the data directory holds no
+//!   database, without `--yes`, and while the daemon recorded in that data
+//!   directory's pidfile answers (`stop` it first). The refusal is scoped to
+//!   that pidfile, not to the contract port: the pidfile names exactly the
+//!   process that owns this data directory's database, which is the file a
+//!   restore replaces, so a daemon serving another data dir on any port never
+//!   blocks a restore and one on another port is never missed.
 //! - `doctor [--data-dir DIR] [--json]` — the same diagnostic payload as
 //!   `GET /doctor`; exit 0 when no check fails, 1 otherwise.
 //! - `service [--port N] [--bind ADDR] [--data-dir DIR] [--log-level L]
@@ -69,7 +82,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use engine::scope::ConfigBindings;
-use engine::store::Store;
+use engine::store::{Store, backup as store_backup};
 use serde_json::{Value, json};
 
 /// Contract default port (PA10).
@@ -421,6 +434,8 @@ fn usage() -> &'static str {
      \x20 mnemora ps [--data-dir DIR]\n\
      \x20 mnemora stop [--data-dir DIR]\n\
      \x20 mnemora logs [-f] [--data-dir DIR]\n\
+     \x20 mnemora backup <path> [--force] [--data-dir DIR]\n\
+     \x20 mnemora restore <path> [--verify-only] [--yes] [--data-dir DIR]\n\
      \x20 mnemora doctor [--data-dir DIR] [--json]\n\
      \x20 mnemora service [--port N] [--bind ADDR] [--data-dir DIR] [--log-level LEVEL] [--unit-path FILE]\n\
      \x20 mnemora service start|stop [--port N] [--bind ADDR] [--data-dir DIR] [--log-level LEVEL]\n\
@@ -434,6 +449,10 @@ fn usage() -> &'static str {
      \x20 --log-level L   error|warn|info|debug (default info; env MNEMORA_LOG_LEVEL)\n\
      logs flags:\n\
      \x20 -f              follow the log file\n\
+     backup/restore flags:\n\
+     \x20 --force         replace an existing backup file (backup)\n\
+     \x20 --verify-only   print the verification report and install nothing (restore)\n\
+     \x20 --yes           replace the installed database (restore)\n\
      doctor flags:\n\
      \x20 --json          print the raw `GET /doctor` payload instead of a summary\n\
      service (systemd --user):\n\
@@ -454,11 +473,28 @@ fn parse_port(raw: Option<&str>) -> Result<Option<u16>, String> {
     }
 }
 
+/// Flags of a command that takes no positional argument.
 fn parse_flags(args: &[String]) -> Result<BTreeMap<String, String>, String> {
+    let (flags, positionals) = parse_args(args)?;
+    match positionals.first() {
+        Some(extra) => Err(format!("unknown argument {extra:?} (see mnemora --help)")),
+        None => Ok(flags),
+    }
+}
+
+/// `--flag value` / `--flag=value` pairs plus boolean switches, and the bare
+/// arguments in the order they appeared (`backup`/`restore` take one path).
+fn parse_args(args: &[String]) -> Result<(BTreeMap<String, String>, Vec<String>), String> {
     let mut flags = BTreeMap::new();
+    let mut positionals = Vec::new();
     let mut index = 0;
     while index < args.len() {
         let arg = &args[index];
+        if !arg.starts_with('-') {
+            positionals.push(arg.clone());
+            index += 1;
+            continue;
+        }
         let (name, inline) = match arg.split_once('=') {
             Some((name, value)) => (name.to_owned(), Some(value.to_owned())),
             None => (arg.clone(), None),
@@ -483,11 +519,14 @@ fn parse_flags(args: &[String]) -> Result<BTreeMap<String, String>, String> {
             "--json" => {
                 flags.insert("json".to_owned(), "1".to_owned());
             }
+            "--force" | "--yes" | "--verify-only" => {
+                flags.insert(name.trim_start_matches("--").to_owned(), "1".to_owned());
+            }
             other => return Err(format!("unknown argument {other:?} (see mnemora --help)")),
         }
         index += 1;
     }
-    Ok(flags)
+    Ok((flags, positionals))
 }
 
 fn main() {
@@ -507,6 +546,8 @@ fn dispatch(args: Vec<String>) -> Result<i32, String> {
         Some("ps") => cmd_ps(parse_flags(&args[1..])?),
         Some("stop") => cmd_stop(parse_flags(&args[1..])?),
         Some("logs") => cmd_logs(parse_flags(&args[1..])?),
+        Some("backup") => cmd_backup(&args[1..]),
+        Some("restore") => cmd_restore(&args[1..]),
         Some("doctor") => cmd_doctor(parse_flags(&args[1..])?),
         Some("service") => cmd_service(&args[1..]),
         Some("--version") | Some("-V") | Some("version") => {
@@ -887,6 +928,186 @@ fn cmd_logs(flags: BTreeMap<String, String>) -> Result<i32, String> {
                 .map_err(|error| format!("cannot print log: {error}"))?;
         }
     }
+}
+
+/// The one positional argument of `backup` / `restore`: the backup file.
+fn positional_path(positionals: &[String], command: &str) -> Result<PathBuf, String> {
+    match positionals {
+        [path] => Ok(PathBuf::from(path)),
+        [] => Err(format!(
+            "{command} needs a backup file path (see mnemora --help)"
+        )),
+        [_, extra, ..] => Err(format!(
+            "unexpected extra argument {extra:?} (see mnemora --help)"
+        )),
+    }
+}
+
+/// Refuse a data directory that holds no database: `backup` / `restore` name an
+/// existing installation (`mnemora run` creates it); they never invent one.
+fn require_installed_db(db_path: &Path, action: &str) -> Result<(), String> {
+    if db_path.exists() {
+        return Ok(());
+    }
+    Err(format!(
+        "cannot {action} {}: no mnemora database there (check --data-dir; `mnemora run` creates it)",
+        db_path.display()
+    ))
+}
+
+/// `<db>-wal` / `<db>-shm`: the journal sidecars SQLite keeps beside a database.
+fn db_sidecar(db_path: &Path, suffix: &str) -> PathBuf {
+    let mut name = db_path.as_os_str().to_os_string();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+/// Dot-prefixed staging copy beside the database (the naming habit of the
+/// store's own `.…migrate.lock`): the backup lands here and is renamed into
+/// place once it is complete.
+fn restore_staging_path(db_path: &Path) -> PathBuf {
+    let mut name = std::ffi::OsString::from(".");
+    name.push(db_path.file_name().unwrap_or_default());
+    name.push(".restore-tmp");
+    db_path
+        .parent()
+        .unwrap_or_else(|| Path::new(""))
+        .join(name)
+}
+
+/// Refuse a restore while the daemon that owns this data directory answers.
+///
+/// The probe is the `ps`/`stop` primitive over `paths.pid_path`: that pidfile
+/// records the process serving this data directory together with its self URL,
+/// so the check follows the daemon that actually holds the database a restore
+/// replaces — a daemon on another port is still seen, and a daemon serving
+/// another data dir never blocks this one. A missing or malformed pidfile names
+/// no daemon, so nothing is refused.
+fn refuse_while_running(paths: &Paths) -> Result<(), String> {
+    let Some(info) = read_pidfile(&paths.pid_path) else {
+        return Ok(());
+    };
+    if probe_health(&info.url) {
+        return Err(format!(
+            "stop the daemon first: the daemon recorded in {} is answering at {} (mnemora stop)",
+            paths.pid_path.display(),
+            info.url
+        ));
+    }
+    Ok(())
+}
+
+/// The `--verify-only` report: one `key: value` line per verified fact.
+fn format_verify_report(report: &store_backup::VerifyReport) -> String {
+    format!(
+        "backup: {}\nbytes: {}\nintegrity: {}\nschema_version: {}\ntables: {}/{}\n",
+        report.path.display(),
+        report.bytes,
+        report.integrity,
+        report.schema_version,
+        report.tables.len(),
+        store_backup::CANONICAL_TABLES.len(),
+    )
+}
+
+/// `mnemora backup <path> [--force]`: a `VACUUM INTO` copy of the data
+/// directory's database.
+///
+/// `VACUUM INTO` refuses an existing target, so the overwrite is explicit:
+/// without `--force` an existing file is a refusal (and stays untouched), with
+/// it the old copy is removed first and the new one is written by SQLite.
+fn cmd_backup(args: &[String]) -> Result<i32, String> {
+    let (flags, positionals) = parse_args(args)?;
+    let target = positional_path(&positionals, "backup")?;
+    let paths = paths_for(data_dir_flag(&flags)?);
+    // Before the overwrite check: `--force` against a wrong `--data-dir` must
+    // not delete a good backup and then refuse to write a new one.
+    require_installed_db(&paths.db_path, "back up")?;
+    if target.exists() {
+        if !flags.contains_key("force") {
+            return Err(format!(
+                "backup file {} already exists; pass --force to overwrite it",
+                target.display()
+            ));
+        }
+        fs::remove_file(&target)
+            .map_err(|error| format!("cannot replace backup {}: {error}", target.display()))?;
+    }
+    // A plain connection, not `Store::open`: a backup must not migrate, lock or
+    // otherwise write the database it copies (`VACUUM INTO` reads its own
+    // snapshot, so a running daemon is not a hazard), and the store's typed
+    // channels cannot carry the backup error.
+    let conn = rusqlite::Connection::open(&paths.db_path)
+        .map_err(|error| format!("cannot open {}: {error}", paths.db_path.display()))?;
+    let bytes = store_backup::backup(&conn, &target)
+        .map_err(|error| format!("cannot back up {}: {error}", paths.db_path.display()))?;
+    println!("backup: {bytes} bytes written to {}", target.display());
+    Ok(0)
+}
+
+/// `mnemora restore <path> [--verify-only] [--yes]`: verify a backup, then
+/// install it over the data directory's database.
+///
+/// Order matters: the copy is judged first (a corrupt backup never gets as far
+/// as a refusal about the install), `--verify-only` stops there, and the
+/// install itself needs an existing installation, an explicit `--yes` and no
+/// daemon answering for this data directory.
+fn cmd_restore(args: &[String]) -> Result<i32, String> {
+    let (flags, positionals) = parse_args(args)?;
+    let source = positional_path(&positionals, "restore")?;
+    let paths = paths_for(data_dir_flag(&flags)?);
+    let report = store_backup::verify(&source).map_err(|error| error.to_string())?;
+    if flags.contains_key("verify-only") {
+        print!("{}", format_verify_report(&report));
+        return Ok(0);
+    }
+    require_installed_db(&paths.db_path, "restore into")?;
+    if !flags.contains_key("yes") {
+        return Err(format!(
+            "refusing to overwrite {} without --yes (the database is replaced, not merged)",
+            paths.db_path.display()
+        ));
+    }
+    refuse_while_running(&paths)?;
+    // Staged, then renamed: an interrupted copy leaves the working database
+    // exactly as it was instead of replacing it with half a file.
+    let staging = restore_staging_path(&paths.db_path);
+    fs::copy(&source, &staging).map_err(|error| {
+        format!(
+            "cannot stage {} at {}: {error}",
+            source.display(),
+            staging.display()
+        )
+    })?;
+    // Privacy (JD-B-002): the installed database takes the owner-only mode the
+    // store keeps on its own file, not whatever mode the backup file carried.
+    restrict_runtime_file(&staging)
+        .map_err(|error| format!("cannot restrict {}: {error}", staging.display()))?;
+    fs::rename(&staging, &paths.db_path).map_err(|error| {
+        format!(
+            "cannot install {} over {}: {error}",
+            source.display(),
+            paths.db_path.display()
+        )
+    })?;
+    // Sidecars of the database just replaced: a killed daemon leaves them
+    // behind, and the installed file must never be paired with a foreign
+    // journal (SQLite would replay it onto a database it does not describe).
+    for suffix in ["-wal", "-shm"] {
+        let sidecar = db_sidecar(&paths.db_path, suffix);
+        if sidecar.exists() {
+            fs::remove_file(&sidecar).map_err(|error| {
+                format!("cannot remove stale journal {}: {error}", sidecar.display())
+            })?;
+        }
+    }
+    println!(
+        "restored {} into {} ({} bytes)",
+        source.display(),
+        paths.db_path.display(),
+        report.bytes
+    );
+    Ok(0)
 }
 
 /// Which `systemctl --user` block `mnemora service start|stop` prints.

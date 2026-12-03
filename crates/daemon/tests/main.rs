@@ -5,9 +5,13 @@
 mod common;
 
 use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::time::Duration;
 
 use common::{Daemon, expect_ok};
+use engine::store::Store;
+use rusqlite::params;
 use serde_json::Value;
 
 /// (1) `/health` answers 200 with the contract shape and the applied schema
@@ -303,6 +307,286 @@ fn doctor_cli_exits_nonzero_when_a_check_fails() {
         .expect("migrations check")
         .clone();
     assert_eq!(migrations["status"], "fail", "{migrations}");
+}
+
+/// One scope row through the store's write channel.
+fn seed_scope(store: &Store) -> i64 {
+    store
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO mq_scopes (owner_user_id, visibility_policy, sync_policy)
+                 VALUES (?1, ?2, ?3)",
+                params!["user-a", "private", "local"],
+            )?;
+            tx.query_row("SELECT last_insert_rowid()", [], |row| row.get::<_, i64>(0))
+        })
+        .expect("seed a scope")
+}
+
+/// `mnemora <args> --data-dir <dir>`: the CLI form these tests drive.
+fn mnemora(data_dir: &Path, args: &[&str]) -> std::process::Output {
+    let mut command = Command::new(common::BIN);
+    for arg in args {
+        command.arg(arg);
+    }
+    command
+        .arg("--data-dir")
+        .arg(data_dir)
+        .output()
+        .expect("run mnemora")
+}
+
+/// `<db>-wal` / `<db>-shm`: the journal sidecars SQLite keeps beside the file.
+fn sidecar(db_path: &Path, suffix: &str) -> PathBuf {
+    let mut name = db_path.as_os_str().to_os_string();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+/// A backup fixture: one scope row in its own data dir, copied to `target`.
+fn backup_fixture(root: &Path, target: &Path) {
+    let source_dir = root.join("source-data");
+    let store = Store::open(source_dir.join("mnemora.db")).expect("open the fixture store");
+    seed_scope(&store);
+    store.close().expect("close the fixture store");
+    let output = mnemora(&source_dir, &["backup", target.to_str().expect("utf8 temp path")]);
+    assert!(output.status.success(), "backup fixture: {output:?}");
+}
+
+/// R4 (S12) `mnemora backup`: the `VACUUM INTO` copy is verifiable and carries
+/// the source content; an existing file is refused unless `--force` says to
+/// replace it.
+#[test]
+fn backup_writes_a_verified_copy_and_refuses_an_existing_file_without_force() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let data_dir = temp.path().join("data");
+    let store = Store::open(data_dir.join("mnemora.db")).expect("open the fixture store");
+    let scope_id = seed_scope(&store);
+    store.close().expect("close the fixture store");
+
+    let target = temp.path().join("backups").join("mnemora-backup.db");
+    fs::create_dir_all(target.parent().expect("backup parent")).expect("create the backup dir");
+    let path = target.to_str().expect("utf8 temp path");
+
+    let output = mnemora(&data_dir, &["backup", path]);
+    assert!(output.status.success(), "backup: {output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("backup:"), "the command reports the copy: {stdout}");
+    let report = engine::store::backup::verify(&target).expect("the written copy verifies");
+    assert_eq!(report.integrity, "ok", "{report:?}");
+
+    // The copy is a real database with the source row (not just a valid file).
+    let copy = Store::open(&target).expect("open the copy");
+    let copied: i64 = copy
+        .read(|conn| {
+            conn.query_row(
+                "SELECT COUNT(*) FROM mq_scopes WHERE id = ?1",
+                [scope_id],
+                |row| row.get(0),
+            )
+        })
+        .expect("count the copied scope");
+    assert_eq!(copied, 1, "the copy holds the seeded scope {scope_id}");
+    copy.close().expect("close the copy");
+    let before = fs::read(&target).expect("read the copy");
+
+    let refused = mnemora(&data_dir, &["backup", path]);
+    assert!(!refused.status.success(), "an existing file is refused: {refused:?}");
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        stderr.contains("already exists") && stderr.contains("--force"),
+        "the refusal names the file and the flag: {stderr}"
+    );
+    assert_eq!(
+        fs::read(&target).expect("read the copy"),
+        before,
+        "the refusal left the existing backup alone"
+    );
+
+    let forced = mnemora(&data_dir, &["backup", path, "--force"]);
+    assert!(forced.status.success(), "backup --force: {forced:?}");
+    engine::store::backup::verify(&target).expect("the forced copy verifies");
+}
+
+/// R4 (S12) `mnemora restore`: the database of a running daemon is refused —
+/// the pidfile names the daemon that owns that data directory — and the refusal
+/// installs nothing. The daemon binds an ephemeral port, so the rule follows the
+/// pidfile rather than any fixed port.
+#[test]
+fn restore_refuses_while_the_data_dir_daemon_answers() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let target = temp.path().join("backup.db");
+    backup_fixture(temp.path(), &target);
+
+    // A real daemon serving (and owning) the install the restore would replace.
+    let daemon = Daemon::spawn_at(&temp.path().join("runtime"));
+    assert!(
+        daemon.home.join("mnemora.pid").exists(),
+        "the daemon records itself in the pidfile the refusal follows"
+    );
+    let db_path = daemon.data_dir.join("mnemora.db");
+    let before = fs::read(&db_path).expect("read the live database");
+
+    let output = mnemora(
+        &daemon.data_dir,
+        &["restore", target.to_str().expect("utf8 temp path"), "--yes"],
+    );
+    assert!(
+        !output.status.success(),
+        "a running daemon refuses the restore: {output:?}"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("stop the daemon first"),
+        "the refusal says what to do: {stderr}"
+    );
+    assert!(
+        stderr.contains(&daemon.home.join("mnemora.pid").display().to_string()),
+        "the refusal names the pidfile it followed: {stderr}"
+    );
+    assert_eq!(
+        fs::read(&db_path).expect("read the live database"),
+        before,
+        "the refusal installed nothing"
+    );
+}
+
+/// R4 (S12) `mnemora restore --verify-only`: the report lines, and no write to
+/// the install it would have replaced.
+#[test]
+fn restore_verify_only_reports_the_backup_and_leaves_the_install_alone() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let target = temp.path().join("backup.db");
+    backup_fixture(temp.path(), &target);
+
+    let data_dir = temp.path().join("data");
+    let db_path = data_dir.join("mnemora.db");
+    let store = Store::open(&db_path).expect("open the install");
+    seed_scope(&store);
+    seed_scope(&store);
+    store.close().expect("close the install");
+    let before = fs::read(&db_path).expect("read the install");
+
+    let output = mnemora(
+        &data_dir,
+        &["restore", target.to_str().expect("utf8 temp path"), "--verify-only"],
+    );
+    assert!(output.status.success(), "verify-only: {output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let report = engine::store::backup::verify(&target).expect("the backup verifies");
+    for line in [
+        format!("backup: {}", target.display()),
+        format!("bytes: {}", report.bytes),
+        "integrity: ok".to_owned(),
+        format!("schema_version: {}", report.schema_version),
+        format!("tables: {}/{}", report.tables.len(), report.tables.len()),
+    ] {
+        assert!(stdout.contains(&line), "report line {line:?} in: {stdout}");
+    }
+    assert_eq!(
+        fs::read(&db_path).expect("read the install"),
+        before,
+        "--verify-only never writes to the install"
+    );
+}
+
+/// R4 (S12) `mnemora restore`: a data dir with no database is the wrong
+/// install, and the refusal names the file it looked for.
+#[test]
+fn restore_refuses_a_wrong_install() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let target = temp.path().join("backup.db");
+    backup_fixture(temp.path(), &target);
+
+    let data_dir = temp.path().join("not-a-mnemora-install");
+    let output = mnemora(
+        &data_dir,
+        &["restore", target.to_str().expect("utf8 temp path"), "--yes"],
+    );
+    assert!(!output.status.success(), "a wrong install is refused: {output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("no mnemora database"),
+        "the refusal names the missing database: {stderr}"
+    );
+    assert!(
+        stderr.contains(&data_dir.join("mnemora.db").display().to_string()),
+        "the refusal names the path it checked: {stderr}"
+    );
+    assert!(
+        !data_dir.join("mnemora.db").exists(),
+        "the refusal created nothing"
+    );
+}
+
+/// R4 (S12) `mnemora restore`: the overwrite needs an explicit `--yes`, and an
+/// accepted restore installs the backup, dropping the stale journal sidecars of
+/// the database it replaced.
+#[test]
+fn restore_requires_yes_and_then_installs_the_backup() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let target = temp.path().join("backup.db");
+    backup_fixture(temp.path(), &target);
+    let path = target.to_str().expect("utf8 temp path");
+
+    let data_dir = temp.path().join("data");
+    let db_path = data_dir.join("mnemora.db");
+    let store = Store::open(&db_path).expect("open the install");
+    seed_scope(&store);
+    seed_scope(&store);
+    store.close().expect("close the install");
+    let before = fs::read(&db_path).expect("read the install");
+
+    let refused = mnemora(&data_dir, &["restore", path]);
+    assert!(!refused.status.success(), "without --yes nothing is replaced: {refused:?}");
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(stderr.contains("--yes"), "the refusal names the flag: {stderr}");
+    assert_eq!(
+        fs::read(&db_path).expect("read the install"),
+        before,
+        "the refusal installed nothing"
+    );
+
+    // A killed daemon can leave its journal sidecars behind; installing a fresh
+    // database next to them would pair the backup with a foreign journal.
+    for suffix in ["-wal", "-shm"] {
+        fs::write(sidecar(&db_path, suffix), b"stale journal").expect("plant a stale sidecar");
+    }
+
+    let installed = mnemora(&data_dir, &["restore", path, "--yes"]);
+    assert!(installed.status.success(), "restore --yes: {installed:?}");
+    assert!(
+        String::from_utf8_lossy(&installed.stdout).contains("restored"),
+        "the command reports the install: {installed:?}"
+    );
+    for suffix in ["-wal", "-shm"] {
+        assert!(
+            !sidecar(&db_path, suffix).exists(),
+            "the stale {suffix} sidecar is removed on install"
+        );
+    }
+
+    // Privacy (JD-B-002): the installed database is owner-only, exactly like the
+    // one the store creates — not whatever mode the backup file carried.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let mode = fs::metadata(&db_path)
+            .expect("installed database metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "the installed database is owner-only");
+    }
+
+    // The installed database is the backup's content, not the two scopes it had.
+    let restored = Store::open(&db_path).expect("the installed database opens");
+    let scopes: i64 = restored
+        .read(|conn| conn.query_row("SELECT COUNT(*) FROM mq_scopes", [], |row| row.get(0)))
+        .expect("count the installed scopes");
+    assert_eq!(scopes, 1, "the install carries the backup's single scope");
+    restored.close().expect("close the installed store");
 }
 
 /// (19) The level knob is real: an unknown `MNEMORA_LOG_LEVEL` fails before any

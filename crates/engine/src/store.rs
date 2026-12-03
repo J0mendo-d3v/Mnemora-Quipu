@@ -64,9 +64,12 @@ use rusqlite::{TransactionBehavior, params};
 
 use crate::knowledge::KnowledgeError;
 
+pub mod backup;
 pub mod freshness;
 pub(crate) mod migrations;
 pub mod scope_bindings;
+
+pub use backup::{BackupError, CANONICAL_TABLES, VerifyReport};
 
 /// DSN: busy handler window for serialized writers (Engram RE §2.2).
 const BUSY_TIMEOUT_MS: i64 = 5000;
