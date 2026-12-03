@@ -611,3 +611,134 @@ fn sync_survives_offline_engram_and_keeps_last_run_at_unset() {
         "one log line records the degrade: {log}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// U4: the orphan warning only counts refs that are in neither live class
+// ---------------------------------------------------------------------------
+
+/// `mnemora doctor` payload for `daemon`'s store, resolved from `cwd` (the CLI
+/// mirrors the daemon's scope resolution, and `/doctor` describes the daemon's
+/// own cwd scope — so the fixture scope is resolved from the fixture root).
+fn doctor_json(daemon: &Daemon, cwd: &Path) -> Value {
+    let output = std::process::Command::new(common::BIN)
+        .arg("doctor")
+        .arg("--data-dir")
+        .arg(&daemon.data_dir)
+        .arg("--json")
+        .current_dir(cwd)
+        .output()
+        .expect("run mnemora doctor --json");
+    assert!(
+        output.status.success(),
+        "doctor exits 0 when no check fails: status={} stderr={}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).expect("doctor payload is JSON")
+}
+
+fn doctor_check<'a>(payload: &'a Value, name: &str) -> &'a Value {
+    payload["checks"]
+        .as_array()
+        .expect("checks array")
+        .iter()
+        .find(|check| check["name"] == name)
+        .unwrap_or_else(|| panic!("check {name} present: {payload}"))
+}
+
+/// U4 rule: a promoted episode ref guarded by a pending review candidate is
+/// *in review*, not a system orphan — `orphan_refs` counts only refs that are
+/// neither cited by a live fact nor waiting on a decision (class (c)), so the
+/// promoted observations become visible, curable material instead of a
+/// `evidence_orphan` warning. Nothing is deleted: the ref, its candidate and
+/// the true orphan all stay.
+#[test]
+fn doctor_orphan_refs_counts_only_refs_that_are_neither_cited_nor_in_review() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let repo = MiniRepo::new(temp.path());
+    let scope = engine::scope::resolve(
+        &repo.root,
+        &engine::scope::ConfigBindings::empty(),
+        None,
+    )
+    .expect("resolve the fixture scope");
+    let project = scope.project().to_owned();
+    let mock_port = start_json_mock(200, engram_search_body(&project));
+    let daemon = Daemon::spawn_with_engram(temp.path(), &format!("http://127.0.0.1:{mock_port}"));
+    bind_engram_project(&daemon, &scope.to_string(), &project);
+
+    let report = expect_ok(daemon.post(
+        "/sync",
+        json!({"root": repo.root.to_string_lossy(), "scope": scope.to_string()}),
+    ));
+    assert_eq!(report["engram_promote"]["promoted"], 1, "{report}");
+
+    // The promotion put the ref in review (U4), and no fact was written.
+    let conn = store(&daemon);
+    let (kind, status, proposed_a): (String, String, String) = conn
+        .query_row(
+            "SELECT kind, status, proposed_a FROM mq_review_candidates WHERE scope_id = ?1",
+            [scope.to_string()],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .expect("the promotion candidate");
+    assert_eq!(kind, "fact_revalidation");
+    assert_eq!(status, "pending");
+    assert_eq!(proposed_a, "obs-4");
+    let facts: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM mq_facts WHERE scope_id = (SELECT id FROM mq_scopes WHERE scope_id = ?1)",
+            [scope.to_string()],
+            |row| row.get(0),
+        )
+        .expect("count facts");
+    assert_eq!(facts, 0, "candidates only: no auto fact (D8/D25)");
+
+    // One more ref nobody cites and nothing proposes: the real evidence orphan.
+    conn.execute(
+        "INSERT INTO mq_episode_refs (scope_id, engram_observation_id, engram_sync_id, engram_project)
+         VALUES (?1, 99, 'obs-99', ?2)",
+        rusqlite::params![scope.to_string(), project],
+    )
+    .expect("seed an uncited, unproposed ref");
+
+    let payload = doctor_json(&daemon, &repo.root);
+    let orphan = doctor_check(&payload, "orphan_refs");
+    assert_eq!(orphan["status"], "warn", "{payload}");
+    let detail = orphan["detail"].as_str().expect("orphan detail");
+    assert!(
+        detail.starts_with("1 "),
+        "only the ref with no candidate is an orphan (2 refs, 1 in review): {detail}"
+    );
+
+    // A second sync neither duplicates the candidate nor moves the count.
+    expect_ok(daemon.post(
+        "/sync",
+        json!({"root": repo.root.to_string_lossy(), "scope": scope.to_string()}),
+    ));
+    let candidates: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM mq_review_candidates WHERE scope_id = ?1",
+            [scope.to_string()],
+            |row| row.get(0),
+        )
+        .expect("count candidates");
+    assert_eq!(candidates, 1, "idempotent on the same engram_sync_id");
+    assert_eq!(count_episode_refs(&conn, &scope), 2, "nothing is deleted");
+    let again = doctor_json(&daemon, &repo.root);
+    assert!(
+        doctor_check(&again, "orphan_refs")["detail"]
+            .as_str()
+            .is_some_and(|detail| detail.starts_with("1 ")),
+        "{again}"
+    );
+}
+
+fn count_episode_refs(conn: &Connection, scope: &ScopeId) -> i64 {
+    conn.query_row(
+        "SELECT COUNT(*) FROM mq_episode_refs WHERE scope_id = ?1",
+        [scope.to_string()],
+        |row| row.get(0),
+    )
+    .expect("count episode refs")
+}

@@ -17,7 +17,12 @@
 //! - D25 evidence_orphan sweep: only a confirmed 404 marks a fact orphaned
 //!   (+ derived fact_revalidation candidate), a live observation is untouched,
 //!   an offline run is skipped (no invented obsolescence), the batch is capped
-//!   at 50 and no history row is deleted.
+//!   at 50 and no history row is deleted;
+//! - U4 D25 chain: a promoted ref of a live observation becomes ONE review
+//!   candidate (suggested fact text from the compact preview, no fact written,
+//!   idempotent per ref), and the sweep classification separates cited refs
+//!   (ok) from refs in review (a pending/approved candidate) and from
+//!   `evidence_orphan`s — the last class only is the orphan warning.
 //!
 //! ZERO-NETWORK DISCIPLINE: every HTTP test talks to a LOCAL tiny_http mock
 //! bound to `127.0.0.1:0`; the real Engram daemon is never contacted.
@@ -33,13 +38,16 @@ use rusqlite::{Connection, params};
 use tempfile::{TempDir, tempdir};
 
 use engine::engram_reader::{
-    DEFAULT_SEARCH_LIMIT, EngramReaderError, MatchMode, OrphanReport, PromotePolicy, ReaderConfig,
-    ReaderCursor, SearchFilter, promote_candidate, search_candidates, sweep_orphans,
-    update_reader_state,
+    DEFAULT_SEARCH_LIMIT, EngramReaderError, MatchMode, OrphanRefClasses, OrphanReport,
+    PromotePolicy, ReaderConfig, ReaderCursor, SearchFilter, classify_orphan_refs,
+    promote_candidate, search_candidates, sweep_orphans, update_reader_state,
 };
 use engine::scope::ScopeId;
 use engine::store::Store;
-use engine::store::freshness::{EpisodeRef, upsert_episode_ref};
+use engine::store::freshness::{
+    CandidateKind, CandidateProvenance, Decision, EpisodeRef, NewCandidate, decide_candidate,
+    propose_review_candidate, upsert_episode_ref,
+};
 use engine::store::scope_bindings::ensure_scope;
 
 /// Compact two-hit search preview (documented HTTP shape).
@@ -73,6 +81,14 @@ const NO_PROJECT_SEARCH_BODY: &str = r#"{"results":[
   {"id":4,"sync_id":"obs-4","title":"SQLite WAL decided","type":"decision",
    "state":"active","scope":"project","pinned":true,
    "preview":"WAL mode chosen for the store"}
+]}"#;
+
+/// One-hit preview whose observation Engram already superseded (U4 scope rule:
+/// replaced knowledge keeps its episode ref but is no promotion material).
+const SUPERSEDED_SEARCH_BODY: &str = r#"{"results":[
+  {"id":5,"sync_id":"obs-5","title":"WAL mode chosen","type":"decision",
+   "state":"superseded","scope":"project","project":"mnemora-quipu","pinned":false,
+   "preview":"WAL mode was replaced by the plain rollback journal"}
 ]}"#;
 
 /// Observation detail (`GET /observations/{id}`) carrying the extended body
@@ -864,6 +880,197 @@ fn reader_state_upserts_cursor_per_scope_and_key() {
     assert_eq!(cursor.as_deref(), Some("obs-9"), "last write wins per (scope, key)");
     assert_eq!(run_at.as_deref(), Some("2026-12-01T13:00:00.000Z"));
     assert_eq!(notes.as_deref(), Some("second pull"));
+}
+
+// ---------------------------------------------------------------------------
+// 12. U4: promoted refs become reviewable fact material (D25 chain)
+// ---------------------------------------------------------------------------
+
+/// One stored review-queue row as the tests read it back.
+#[derive(Debug)]
+struct CandidateRow {
+    kind: String,
+    status: String,
+    provenance: String,
+    reason: Option<String>,
+    proposed_a: Option<String>,
+    payload: ureq::serde_json::Value,
+}
+
+fn read_candidates(store: &Store) -> Vec<CandidateRow> {
+    store
+        .with_connection(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT kind, status, provenance, reason, proposed_a, payload_json
+                 FROM mq_review_candidates ORDER BY id",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                let payload_json: String = row.get(5)?;
+                Ok(CandidateRow {
+                    kind: row.get(0)?,
+                    status: row.get(1)?,
+                    provenance: row.get(2)?,
+                    reason: row.get(3)?,
+                    proposed_a: row.get(4)?,
+                    payload: ureq::serde_json::from_str(&payload_json)
+                        .expect("candidate payload is JSON"),
+                })
+            })?;
+            rows.collect()
+        })
+        .expect("read review candidates")
+}
+
+/// U4 rule: promoting a live observation queues exactly ONE derived
+/// `fact_revalidation` candidate that names the episode ref and carries the
+/// compact preview as suggested fact text — and writes NO fact (D8/D25:
+/// candidates only). A second sync of the same ref stays at one candidate
+/// (identity: scope + kind + sync id), and a superseded observation keeps its
+/// ref without becoming promotion material.
+#[test]
+fn promotion_queues_one_fact_candidate_per_ref_idempotently() {
+    let mock = start_mock(vec![
+        (200, SINGLE_SEARCH_BODY.to_string()),
+        (200, SINGLE_SEARCH_BODY.to_string()),
+        (200, SUPERSEDED_SEARCH_BODY.to_string()),
+    ]);
+    let (_dir, store) = open_store();
+    let scope = acme();
+    bind_active(&store, &scope, "mnemora-quipu");
+    let policy = PromotePolicy {
+        filter: project_filter("sqlite"),
+        promote_full_text: false,
+    };
+
+    let first = promote_candidate(&store, &config(mock.port), &scope, &policy)
+        .expect("first promotion");
+    let ref_id = first.promoted[0];
+
+    let candidates = read_candidates(&store);
+    assert_eq!(candidates.len(), 1, "one candidate per promoted ref");
+    let candidate = &candidates[0];
+    assert_eq!(candidate.kind, "fact_revalidation", "canonical migration-003 kind");
+    assert_eq!(candidate.provenance, "derived", "the preview is a proposal, not a verdict");
+    assert_eq!(candidate.status, "pending");
+    assert_eq!(candidate.reason.as_deref(), Some("episode_promotion"));
+    assert_eq!(candidate.proposed_a.as_deref(), Some("obs-4"), "ref identity is the sync id");
+    assert_eq!(candidate.payload["episode_ref_id"].as_i64(), Some(ref_id));
+    assert_eq!(candidate.payload["engram_sync_id"].as_str(), Some("obs-4"));
+    assert_eq!(candidate.payload["engram_observation_id"].as_i64(), Some(4));
+    assert_eq!(
+        candidate.payload["suggested_fact_text"].as_str(),
+        Some("WAL mode chosen for the store"),
+        "the suggested fact text is the compact preview"
+    );
+    assert!(
+        candidate.payload.get("fact_id").is_none(),
+        "no fact is named, so deciding the candidate writes no fact: {candidate:?}"
+    );
+    assert_eq!(count(&store, "mq_facts"), 0, "candidates only, never auto facts (D8/D25)");
+
+    // Second run over the same observation: same ref, still one candidate.
+    promote_candidate(&store, &config(mock.port), &scope, &policy).expect("re-promotion");
+    assert_eq!(count(&store, "mq_episode_refs"), 1, "identity sync id + scope");
+    assert_eq!(count(&store, "mq_review_candidates"), 1, "idempotent on the same sync id");
+
+    // A superseded observation is still an episode ref, but no fact material.
+    let superseded = promote_candidate(&store, &config(mock.port), &scope, &policy)
+        .expect("superseded promotion");
+    assert_eq!(superseded.promoted.len(), 1, "the ref is kept (history-first)");
+    assert_eq!(count(&store, "mq_episode_refs"), 2);
+    assert_eq!(
+        count(&store, "mq_review_candidates"),
+        1,
+        "a superseded observation is not proposed as fact material"
+    );
+}
+
+/// U4 rule (sweep classification): a ref is (a) cited by a live fact → ok,
+/// (b) in review through a non-superseded candidate → not an orphan, or
+/// (c) neither → `evidence_orphan`, the only class the orphan warning counts.
+/// A dismissed candidate is a withdrawn proposal, so its ref falls back to (c)
+/// (no fact was written, and the classification never pretends otherwise).
+#[test]
+fn sweep_classification_separates_cited_in_review_and_evidence_orphans() {
+    let mock = start_mock(vec![(200, SINGLE_SEARCH_BODY.to_string())]);
+    let (_dir, store) = open_store();
+    let scope = acme();
+    bind_active(&store, &scope, "mnemora-quipu");
+    let policy = PromotePolicy {
+        filter: project_filter("sqlite"),
+        promote_full_text: false,
+    };
+
+    // (a) a fact cites the ref.
+    seed_orphan_fixture(&store, &scope, 100, "sync-100");
+    // (b) the promotion queued its pending candidate.
+    promote_candidate(&store, &config(mock.port), &scope, &policy).expect("promotion");
+    // (c) a bare ref nobody cites and nothing proposes.
+    let bare_ref = store
+        .write(|tx| {
+            upsert_episode_ref(
+                tx,
+                &scope,
+                &EpisodeRef {
+                    engram_observation_id: 55,
+                    engram_sync_id: "obs-55",
+                    engram_project: "mnemora-quipu",
+                    captured_at: None,
+                    what: Some("bare ref"),
+                    why: None,
+                    where_text: None,
+                },
+            )
+        })
+        .expect("bare ref");
+    assert!(bare_ref > 0);
+    // (c) again: a proposal the reviewer dismissed names no surviving review.
+    let dismissed_candidate = store
+        .write(|tx| {
+            upsert_episode_ref(
+                tx,
+                &scope,
+                &EpisodeRef {
+                    engram_observation_id: 77,
+                    engram_sync_id: "obs-77",
+                    engram_project: "mnemora-quipu",
+                    captured_at: None,
+                    what: Some("dismissed ref"),
+                    why: None,
+                    where_text: None,
+                },
+            )?;
+            let candidate = propose_review_candidate(
+                tx,
+                &scope,
+                &NewCandidate {
+                    kind: CandidateKind::FactRevalidation,
+                    provenance: CandidateProvenance::Derived,
+                    payload_json: "{\"reason\":\"episode_promotion\"}",
+                    proposed_a: Some("obs-77"),
+                    proposed_b: None,
+                    reason: Some("episode_promotion"),
+                },
+            )?;
+            decide_candidate(tx, candidate.id, Decision::Dismiss, "reviewer")
+        })
+        .expect("dismissed proposal");
+    assert_eq!(dismissed_candidate.status, "dismissed");
+
+    let classes = store
+        .with_connection(|conn| classify_orphan_refs(conn, &scope))
+        .expect("classify episode refs");
+    assert_eq!(
+        classes,
+        OrphanRefClasses { cited: 1, in_review: 1, evidence_orphan: 2 },
+        "(a) cited ok, (b) in review is not an orphan, (c) neither is"
+    );
+    assert_eq!(
+        classes.cited + classes.in_review + classes.evidence_orphan,
+        count(&store, "mq_episode_refs") as usize,
+        "the three classes cover every ref of the scope"
+    );
+    assert_eq!(count(&store, "mq_facts"), 1, "the classification writes nothing");
 }
 
 /// The reader never persists the bearer token: it is config-only state, so a

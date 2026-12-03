@@ -26,6 +26,20 @@
 //!   `derived_freshness = 'orphaned'` + a derived `fact_revalidation` review
 //!   candidate), and skips the whole run on transport trouble — a network
 //!   failure never invents obsolescence. Nothing is deleted (history-first).
+//! - **U4 promotion candidates (D25 chain)**: promoting a ref of a *live*
+//!   observation also queues ONE derived `fact_revalidation` candidate whose
+//!   payload names the ref and Engram's bounded compact preview as the
+//!   suggested fact text, so the curated review queue SHOWS the promoted
+//!   episode as material to promote into a fact or dismiss — instead of
+//!   leaving it a silent orphan. Identity is `(scope, kind, sync id)` and the
+//!   payload carries no `fact_id`, so a second sync adds nothing and a
+//!   decision writes no fact: candidates only (D8/D24-H3/D25).
+//! - **U4 sweep classification**: [`classify_orphan_refs`] splits a scope's
+//!   refs into three exclusive classes — (a) cited by a live fact (ok), (b) in
+//!   review through a non-superseded candidate, (c) neither, the
+//!   `evidence_orphan` class. The orphan warning counts only class (c): a ref
+//!   waiting on a review decision is not a system orphan, and the sweep never
+//!   loosens the check by writing citations it does not have.
 //! - **No network inside a transaction**: every remote call happens before
 //!   the writer transaction (D27-PA3), so a slow daemon never holds the
 //!   single writer lock.
@@ -46,8 +60,7 @@ use crate::store::StoreError;
 use crate::store::freshness::{
     CandidateKind, CandidateProvenance, EpisodeRef, NewCandidate, propose_review_candidate,
     upsert_episode_ref,
-};
-use crate::store::scope_bindings::{ensure_scope, find_binding};
+};use crate::store::scope_bindings::{ensure_scope, find_binding};
 
 /// Default Engram daemon address (installed Engram 3.7.2 local HTTP port).
 pub const DEFAULT_BASE_URL: &str = "http://127.0.0.1:7437";
@@ -70,6 +83,14 @@ pub const MAX_SCHEMA_EXCERPT_BYTES: usize = 1024;
 const ENGRAM_SCOPE_KIND: &str = "engram";
 /// D25 reason carried by evidence-orphan revalidation candidates.
 const ORPHAN_REASON: &str = "evidence_orphan";
+/// U4 reason carried by the candidates that make a promoted episode ref
+/// reviewable fact material.
+const PROMOTION_REASON: &str = "episode_promotion";
+/// Candidate statuses that keep a ref "in review" (U4 class (b)): a proposal
+/// waiting for a decision, and one a reviewer sanctioned. A rejected or
+/// dismissed candidate is the reviewer withdrawing the proposal, so its ref
+/// falls back to class (c) — honest, because no fact was written either way.
+const IN_REVIEW_CANDIDATE_STATUSES: &str = "'pending','approved'";
 
 /// Caller/env supplied reader configuration. The bearer is never persisted.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -271,6 +292,69 @@ pub struct OrphanReport {
     pub skipped_offline_or_schema: usize,
 }
 
+/// U4 sweep classification of one scope's episode refs. The three classes are
+/// exclusive and cover every ref of the scope.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct OrphanRefClasses {
+    /// Class (a): a live fact of this scope cites the ref — ok.
+    pub cited: usize,
+    /// Class (b): a non-superseded review candidate we queued for the ref is
+    /// still open, so the ref is in review, not a system orphan.
+    pub in_review: usize,
+    /// Class (c): neither — the `evidence_orphan` the sweep warns about.
+    pub evidence_orphan: usize,
+}
+
+/// Classify every episode ref of `scope` into [`OrphanRefClasses`] (U4): a ref
+/// either a stored fact cites (class (a)), or a candidate the promotion queued
+/// keeps in review (class (b)), or neither — the `evidence_orphan` class (c)
+/// the orphan warning counts. Every ref lands in exactly one class, and nothing
+/// is written: this is a read, so the warn can never become a mutation.
+pub fn classify_orphan_refs(
+    conn: &Connection,
+    scope: &ScopeId,
+) -> rusqlite::Result<OrphanRefClasses> {
+    let canonical = scope.to_string();
+    // One row per ref of the scope, with the two predicates the classes need.
+    // The citation join is the orphan check's own (`mq_fact_evidence` is the
+    // citation); the review join reads the `proposed_a` ref identity the
+    // promotion candidates carry, so both class (b) and the promotion's
+    // idempotency key read one column.
+    let sql = format!(
+        "SELECT COALESCE(SUM(cited), 0),
+                COALESCE(SUM(in_review), 0),
+                COALESCE(SUM(1 - cited - in_review), 0)
+         FROM (
+             SELECT
+                 EXISTS(SELECT 1
+                        FROM mq_fact_evidence e
+                        JOIN mq_facts f ON f.id = e.fact_id
+                        JOIN mq_scopes s ON s.id = f.scope_id
+                        WHERE e.episode_ref_id = CAST(r.id AS TEXT)
+                          AND s.scope_id = ?1) AS cited,
+                 EXISTS(SELECT 1
+                        FROM mq_review_candidates c
+                        WHERE c.scope_id = ?1
+                          AND c.kind = ?2
+                          AND c.proposed_a = r.engram_sync_id
+                          AND c.status IN ({IN_REVIEW_CANDIDATE_STATUSES})) AS in_review
+             FROM mq_episode_refs r
+             WHERE r.scope_id = ?1
+         )"
+    );
+    conn.query_row(
+        &sql,
+        params![canonical, CandidateKind::FactRevalidation.as_str()],
+        |row| {
+            Ok(OrphanRefClasses {
+                cited: row.get::<_, i64>(0)? as usize,
+                in_review: row.get::<_, i64>(1)? as usize,
+                evidence_orphan: row.get::<_, i64>(2)? as usize,
+            })
+        },
+    )
+}
+
 /// Incremental cursor update for one reader stream (migration 007).
 #[derive(Debug, Clone)]
 pub struct ReaderCursor<'a> {
@@ -344,8 +428,11 @@ pub fn get_observation(
 }
 
 /// Two-stage promotion: search previews, validate the D15 binding per
-/// candidate project, then upsert one episode ref per hit. The reader never
-/// writes facts and never mutates Engram (D24-H3).
+/// candidate project, then upsert one episode ref per hit — plus, for every
+/// ref of a live (non-`superseded`) observation, one idempotent derived
+/// `fact_revalidation` candidate carrying the compact preview as suggested
+/// fact text (U4). The reader never writes facts and never mutates Engram
+/// (D24-H3).
 pub fn promote_candidate(
     store: &Store,
     cfg: &ReaderConfig,
@@ -413,7 +500,7 @@ pub fn promote_candidate(
                 Some(detail) => detail.created_at.as_str(),
                 None => run_at.as_str(),
             };
-            ids.push(upsert_episode_ref(
+            let ref_id = upsert_episode_ref(
                 tx,
                 scope,
                 &EpisodeRef {
@@ -425,7 +512,15 @@ pub fn promote_candidate(
                     why: None,
                     where_text: None,
                 },
-            )?);
+            )?;
+            // U4 (D25 evidence chain): the ref of a LIVE observation is
+            // reviewable fact material, so the review queue shows it instead of
+            // leaving it a silent orphan. A candidate is a proposal, never a
+            // fact (D8/D24-H3/D25).
+            if promotable_observation(&hit.state) {
+                propose_promotion_candidate(tx, scope, ref_id, hit)?;
+            }
+            ids.push(ref_id);
         }
         Ok(ids)
     })?;
@@ -434,6 +529,75 @@ pub fn promote_candidate(
         candidates: hits.len(),
         promoted,
     })
+}
+
+/// U4 scope rule: promotion material is a live observation. Engram's
+/// `superseded` state means the observation was replaced, so it keeps its
+/// episode ref (history-first) and is never proposed as fact material.
+fn promotable_observation(state: &str) -> bool {
+    !state.trim().eq_ignore_ascii_case("superseded")
+}
+
+/// Queue the one promotion candidate of an episode ref (U4). Identity is
+/// `(scope, kind, proposed_a = sync id)`: a second sync of the same
+/// observation, or a ref already decided once, never adds a second row — a
+/// reviewer's decision stands instead of being re-proposed on every sync.
+///
+/// The payload names the ref and carries Engram's bounded compact preview as
+/// the suggested fact text (D28-P1/P5: Engram's own words, nothing invented);
+/// it deliberately carries NO `fact_id`, so a decision on this candidate writes
+/// no fact at all — promotion stays a proposal the human curates
+/// (`quipu_capture`), which is the D8/D24-H3/D25 boundary.
+fn propose_promotion_candidate(
+    conn: &Connection,
+    scope: &ScopeId,
+    episode_ref_id: i64,
+    hit: &EngramSearchHit,
+) -> rusqlite::Result<()> {
+    let already_queued: bool = conn.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM mq_review_candidates
+             WHERE scope_id = ?1 AND kind = ?2 AND proposed_a = ?3
+         )",
+        params![
+            scope.to_string(),
+            CandidateKind::FactRevalidation.as_str(),
+            hit.sync_id
+        ],
+        |row| row.get(0),
+    )?;
+    if already_queued {
+        return Ok(());
+    }
+    // The title stands in when the preview is empty; an empty suggestion would
+    // give the reviewer nothing to curate.
+    let suggested = if hit.preview.trim().is_empty() {
+        hit.title.as_str()
+    } else {
+        hit.preview.as_str()
+    };
+    let payload = json!({
+        "reason": PROMOTION_REASON,
+        "episode_ref_id": episode_ref_id,
+        "engram_sync_id": hit.sync_id,
+        "engram_observation_id": hit.observation_id,
+        "title": hit.title,
+        "suggested_fact_text": suggested,
+    })
+    .to_string();
+    propose_review_candidate(
+        conn,
+        scope,
+        &NewCandidate {
+            kind: CandidateKind::FactRevalidation,
+            provenance: CandidateProvenance::Derived,
+            payload_json: &payload,
+            proposed_a: Some(hit.sync_id.as_str()),
+            proposed_b: None,
+            reason: Some(PROMOTION_REASON),
+        },
+    )?;
+    Ok(())
 }
 
 /// Upsert the incremental cursor row for `(scope, key)` (migration 007) and
