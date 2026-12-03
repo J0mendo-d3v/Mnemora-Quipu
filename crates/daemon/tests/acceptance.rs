@@ -2151,3 +2151,120 @@ fn review_decision_moves_the_fact_it_is_about() {
     assert_eq!(promoted_again["derived_freshness"], json!("active"), "{promoted_again}");
     assert_eq!(promoted_again["verdict"], json!("active"), "{promoted_again}");
 }
+
+// ---------------------------------------------------------------------------
+// 400 bodies a non-code-reader can act on (unit R2, S10)
+//
+// Every refusal names the value it got and the shape it wants, so the caller
+// fixes the request without reading the handler. The pinned messages above are
+// contracts and stay byte for byte; these pin the class that only said which
+// key was wrong.
+// ---------------------------------------------------------------------------
+
+/// R2/S10: `/link` with no kind names the frozen vocabulary it accepts instead
+/// of only saying a kind is needed.
+#[test]
+fn bad_request_names_the_valid_kinds_when_link_has_no_kind() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let daemon = Daemon::spawn(temp.path());
+
+    let (status, error) = daemon.post(
+        "/link",
+        json!({"from_node": "R2 Source", "to_node": "R2 Target"}),
+    );
+    assert_eq!(status, 400, "{error}");
+    let message = error["error"].as_str().expect("error message");
+    assert!(
+        message.contains("justifies") && message.contains("observed_in"),
+        "the body names a valid kind: {error}"
+    );
+    assert!(message.contains("kind"), "the body names the parameter: {error}");
+}
+
+/// R2/S10: a numeric anchor object that is not a node id names the number it
+/// got, so the caller sees which value was rejected.
+#[test]
+fn bad_request_names_the_numeric_object_it_rejected() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let daemon = Daemon::spawn(temp.path());
+
+    let (status, error) = daemon.post(
+        "/capture",
+        json!({"anchors": [{"node": "R2 Subject", "predicate": "affects", "object": -5}]}),
+    );
+    assert_eq!(status, 400, "{error}");
+    let message = error["error"].as_str().expect("error message");
+    assert!(
+        message.contains("-5"),
+        "the body names the offending value: {error}"
+    );
+    assert!(
+        message.contains("positive node id"),
+        "the body names the expected shape: {error}"
+    );
+}
+
+/// R2/S10: a bridge end of the wrong type names the type it got and the two
+/// forms it accepts, so the caller knows what to send instead.
+#[test]
+fn bad_request_names_the_type_a_bridge_end_got() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let daemon = Daemon::spawn(temp.path());
+
+    let (status, error) = daemon.post(
+        "/link",
+        json!({"from_node": true, "to_node": "R2 Target", "kind": "affects"}),
+    );
+    assert_eq!(status, 400, "{error}");
+    let message = error["error"].as_str().expect("error message");
+    assert!(
+        message.contains("true"),
+        "the body names the offending value: {error}"
+    );
+    assert!(
+        message.contains("node id") && message.contains("name"),
+        "the body names the expected forms: {error}"
+    );
+}
+
+/// R2/S10: the same rule on the container-typed keys — a scalar is echoed and a
+/// container is counted, and every refusal also names the shape it wants.
+#[test]
+fn bad_request_describes_the_value_a_container_typed_key_got() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let daemon = Daemon::spawn(temp.path());
+
+    let cases = [
+        (
+            "/capture",
+            json!({"evidence": "file:///src/a.ts"}),
+            "\"file:///src/a.ts\"",
+            "array of strings or evidence objects",
+        ),
+        (
+            "/capture",
+            json!({"anchors": true}),
+            "true",
+            "{node_id|node, predicate, object}",
+        ),
+        (
+            "/capture",
+            json!({"anchors": [{"node": "R2 Subject", "predicate": "affects", "object": false}]}),
+            "false",
+            "node reference",
+        ),
+        (
+            "/sync",
+            json!({"paths": "crates"}),
+            "\"crates\"",
+            "JSON array of repo-relative strings",
+        ),
+    ];
+    for (path, body, value, shape) in cases {
+        let (status, error) = daemon.post(path, body);
+        assert_eq!(status, 400, "{path}: {error}");
+        let message = error["error"].as_str().expect("error message");
+        assert!(message.contains(value), "{path}: names the value it got: {error}");
+        assert!(message.contains(shape), "{path}: names the expected shape: {error}");
+    }
+}

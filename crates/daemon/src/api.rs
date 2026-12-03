@@ -349,6 +349,20 @@ fn string_field(value: &Value, key: &str) -> Option<String> {
     value.get(key).and_then(Value::as_str).map(str::to_owned)
 }
 
+/// The value a `400` rejected, described in bounded form: a scalar is echoed,
+/// a container is counted instead of dumped, so every refusal can name what it
+/// got without repeating an arbitrarily large body.
+fn describe_json(value: &Value) -> String {
+    match value {
+        Value::Null => "null".to_owned(),
+        Value::Bool(flag) => flag.to_string(),
+        Value::Number(number) => number.to_string(),
+        Value::String(text) => format!("{text:?}"),
+        Value::Array(items) => format!("an array of {} item(s)", items.len()),
+        Value::Object(map) => format!("an object with {} key(s)", map.len()),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // GET /health, /summary, /status
 // ---------------------------------------------------------------------------
@@ -1102,7 +1116,11 @@ fn parse_object(value: &Value) -> Result<OwnedObject, ApiError> {
             .as_i64()
             .filter(|id| *id > 0)
             .map(OwnedObject::Node)
-            .ok_or_else(|| ApiError::BadRequest("numeric objects must be positive node ids".to_owned())),
+            .ok_or_else(|| {
+                ApiError::BadRequest(format!(
+                    "numeric object {number} must be a positive node id (e.g. 42)"
+                ))
+            }),
         Value::Object(map) => {
             if let Some(id) = map.get("node_id").and_then(Value::as_i64) {
                 return Ok(OwnedObject::Node(id));
@@ -1110,27 +1128,35 @@ fn parse_object(value: &Value) -> Result<OwnedObject, ApiError> {
             if let Some(name) = map.get("node").and_then(Value::as_str) {
                 return Ok(OwnedObject::NodeName(name.to_owned()));
             }
-            Err(ApiError::BadRequest(
-                "object needs a string value, a node id, or {\"node_id\":N}/{\"node\":\"name\"}"
-                    .to_owned(),
-            ))
+            Err(ApiError::BadRequest(format!(
+                "object needs a string value, a node id, or {{\"node_id\":N}}/{{\"node\":\"name\"}}, got {}",
+                describe_json(value)
+            )))
         }
-        _ => Err(ApiError::BadRequest(
-            "object needs a string value or a node reference".to_owned(),
-        )),
+        other => Err(ApiError::BadRequest(format!(
+            "object needs a string value or a node reference (a node id or {{\"node_id\":N}}), got {}",
+            describe_json(other)
+        ))),
     }
 }
 
 fn parse_anchor(item: &Value) -> Result<OwnedAnchor, ApiError> {
     let object = item
         .get("object")
-        .ok_or_else(|| ApiError::BadRequest("anchor needs an object".to_owned()))?;
+        .ok_or_else(|| {
+            ApiError::BadRequest(
+                "anchor needs an object (a string value, a node id, or {\"node_id\":N}/{\"node\":\"name\"})"
+                    .to_owned(),
+            )
+        })?;
     let predicate = item
         .get("predicate")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|predicate| !predicate.is_empty())
-        .ok_or_else(|| ApiError::BadRequest("anchor needs a predicate".to_owned()))?;
+        .ok_or_else(|| {
+            ApiError::BadRequest("anchor needs a predicate (e.g. \"stated_as\")".to_owned())
+        })?;
     let node_id = item
         .get("node_id")
         .and_then(Value::as_i64)
@@ -1164,7 +1190,12 @@ fn parse_evidence(item: &Value) -> Result<OwnedEvidence, ApiError> {
                 .get("uri")
                 .and_then(Value::as_str)
                 .filter(|uri| !uri.is_empty())
-                .ok_or_else(|| ApiError::BadRequest("evidence object needs a uri".to_owned()))?;
+                .ok_or_else(|| {
+                    ApiError::BadRequest(
+                        "evidence object needs a uri (a non-empty string, e.g. \"file:///src/a.ts\")"
+                            .to_owned(),
+                    )
+                })?;
             Ok(OwnedEvidence {
                 source_type: map
                     .get("source_type")
@@ -1181,10 +1212,10 @@ fn parse_evidence(item: &Value) -> Result<OwnedEvidence, ApiError> {
                 episode_ref_id: map.get("episode_ref_id").and_then(Value::as_i64),
             })
         }
-        _ => Err(ApiError::BadRequest(
-            "evidence entries are strings or {source_type, uri, locator?, excerpt?, content_hash?}"
-                .to_owned(),
-        )),
+        other => Err(ApiError::BadRequest(format!(
+            "evidence entries are strings or {{source_type, uri, locator?, excerpt?, content_hash?}}, got {}",
+            describe_json(other)
+        ))),
     }
 }
 
@@ -1195,10 +1226,11 @@ fn parse_capture(body: &Value) -> Result<CaptureRequest, ApiError> {
             .iter()
             .map(parse_evidence)
             .collect::<Result<Vec<_>, _>>()?,
-        Some(_) => {
-            return Err(ApiError::BadRequest(
-                "evidence must be an array".to_owned(),
-            ));
+        Some(other) => {
+            return Err(ApiError::BadRequest(format!(
+                "evidence must be an array of strings or evidence objects, got {}",
+                describe_json(other)
+            )));
         }
     };
 
@@ -1212,7 +1244,12 @@ fn parse_capture(body: &Value) -> Result<CaptureRequest, ApiError> {
                 .map(parse_anchor)
                 .collect::<Result<Vec<_>, _>>()?
         }
-        Some(_) => return Err(ApiError::BadRequest("anchors must be an array".to_owned())),
+        Some(other) => {
+            return Err(ApiError::BadRequest(format!(
+                "anchors must be an array of {{node_id|node, predicate, object}}, got {}",
+                describe_json(other)
+            )));
+        }
         // T9 flat capture shape: {text, why, where, evidence, operation_id}.
         // A text-only capture has no explicit entity/predicate pair, so it maps
         // to the scope's project node with the documented `stated_as` predicate
@@ -1466,22 +1503,26 @@ fn node_ref(body: &Value, keys: &[(&str, RefKind)]) -> Result<NodeRef, ApiError>
                 if let Some(id) = number.as_i64() {
                     return Ok(NodeRef::Id(id));
                 }
-                return Err(ApiError::BadRequest(format!("{key} must be a node id or name")));
+                return Err(ApiError::BadRequest(format!(
+                    "{key} must be a node id or name, got {number}"
+                )));
             }
             (RefKind::Node, Some(Value::String(name))) if !name.trim().is_empty() => {
                 return Ok(NodeRef::Name(name.clone()));
             }
-            (RefKind::Node, Some(_)) => {
+            (RefKind::Node, Some(other)) => {
                 return Err(ApiError::BadRequest(format!(
-                    "{key} must be a node id or a non-empty name"
+                    "{key} must be a node id or a non-empty name, got {}",
+                    describe_json(other)
                 )));
             }
             (RefKind::SymbolName, Some(Value::String(name))) if !name.trim().is_empty() => {
                 return Ok(NodeRef::SymbolName(name.clone()));
             }
-            (RefKind::SymbolName, Some(_)) => {
+            (RefKind::SymbolName, Some(other)) => {
                 return Err(ApiError::BadRequest(format!(
-                    "{key} must be a non-empty code symbol qualified name"
+                    "{key} must be a non-empty code symbol qualified name, got {}",
+                    describe_json(other)
                 )));
             }
         }
@@ -1637,7 +1678,9 @@ fn link(request: &Request, state: &DaemonState) -> Result<Value, ApiError> {
     let to = node_ref(&body, TO_REF_KEYS)?;
     let kind = string_field(&body, "kind")
         .or_else(|| string_field(&body, "relation"))
-        .ok_or_else(|| ApiError::BadRequest("link needs a kind".to_owned()))?;
+        .ok_or_else(|| {
+            ApiError::BadRequest(format!("link needs a kind, one of {BRIDGE_RELATIONS:?}"))
+        })?;
     if !BRIDGE_RELATIONS.contains(&kind.as_str()) {
         return Err(ApiError::BadRequest(format!(
             "bridge kind {kind:?} is not in the frozen vocabulary {BRIDGE_RELATIONS:?}"
@@ -1716,7 +1759,9 @@ fn search(request: &Request, state: &DaemonState) -> Result<Value, ApiError> {
     let term = request
         .query("q")
         .or_else(|| request.query("query"))
-        .ok_or_else(|| ApiError::BadRequest("q is required".to_owned()))?
+        .ok_or_else(|| {
+            ApiError::BadRequest("q is required (the text to search for)".to_owned())
+        })?
         .to_owned();
     let max_bytes = usizefield(request, &["max_bytes"], query::consts::DEFAULT_MAX_BYTES)?;
     let max_rows = usizefield(
@@ -2118,9 +2163,10 @@ fn sync_paths(body: &Value) -> Result<Option<Vec<String>>, ApiError> {
         return Ok(None);
     };
     let Some(entries) = value.as_array() else {
-        return Err(ApiError::BadRequest(
-            "paths must be a JSON array of repo-relative strings".to_owned(),
-        ));
+        return Err(ApiError::BadRequest(format!(
+            "paths must be a JSON array of repo-relative strings, got {}",
+            describe_json(value)
+        )));
     };
     if entries.is_empty() {
         return Ok(None);
@@ -2302,7 +2348,7 @@ fn lifecycle(
     note: Option<&str>,
 ) -> Result<Value, ApiError> {
     let fact_id = fact_id.ok_or_else(|| {
-        ApiError::BadRequest("lifecycle needs fact_id".to_owned())
+        ApiError::BadRequest("lifecycle needs fact_id (the id a capture returned)".to_owned())
     })?;
     let action = action
         .filter(|action| matches!(*action, "expire" | "revalidate" | "supersede"))
@@ -2314,7 +2360,7 @@ fn lifecycle(
         .to_owned();
     if action == "supersede" && superseded_by.is_none() {
         return Err(ApiError::BadRequest(
-            "supersede needs superseded_by".to_owned(),
+            "supersede needs superseded_by (the replacement fact id)".to_owned(),
         ));
     }
     let target = scope.clone();
