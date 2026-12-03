@@ -853,7 +853,7 @@ pub fn doctor_report(context: &DoctorContext<'_>) -> Value {
         db_integrity_check(context.store),
         migrations_check(context.store),
         stale_lock_check(context.db_path),
-        orphan_refs_check(context.store, &canonical),
+        orphan_refs_check(context.store, context.scope),
         stuck_jobs_check(context.store, &canonical),
         dependency_check("engram", context.engram_base_url),
         dependency_check("context7", context.context7_base_url),
@@ -947,29 +947,31 @@ fn stale_lock_check(db_path: &Path) -> Check {
     Check::ok("stale_lock", format!("{} is held by a live migrator", path.display()))
 }
 
-/// Episode refs no surviving fact cites (the observable form of "its facts are
-/// all gone": the citation is the `mq_fact_evidence` row).
-fn orphan_refs_check(store: &Store, canonical: &str) -> Check {
-    let counted = store.read(|conn| {
-        conn.query_row(
-            "SELECT COUNT(*) FROM mq_episode_refs r
-             WHERE r.scope_id = ?1
-               AND NOT EXISTS (
-                   SELECT 1
-                   FROM mq_fact_evidence e
-                   JOIN mq_facts f ON f.id = e.fact_id
-                   JOIN mq_scopes s ON s.id = f.scope_id
-                   WHERE e.episode_ref_id = CAST(r.id AS TEXT) AND s.scope_id = ?1
-               )",
-            params![canonical],
-            |row| row.get::<_, i64>(0),
-        )
-    });
+/// Episode refs in the `evidence_orphan` class: neither cited by a live fact
+/// (the citation is the `mq_fact_evidence` row) nor waiting on a review
+/// decision. The classification is the engine's U4 rule, so this warning and
+/// the sweep that queues promotion candidates cannot disagree about what an
+/// orphan is (D25).
+fn orphan_refs_check(store: &Store, scope: &ScopeId) -> Check {
+    let counted = store.read(|conn| engine::engram_reader::classify_orphan_refs(conn, scope));
     match counted {
-        Ok(0) => Check::ok("orphan_refs", "every episode ref is cited by a live fact"),
-        Ok(count) => Check::warn(
+        Ok(classes) if classes.evidence_orphan == 0 => Check::ok(
             "orphan_refs",
-            format!("{count} episode ref(s) are not cited by any live fact"),
+            "every episode ref is cited by a live fact or in review",
+        ),
+        Ok(classes) if classes.in_review > 0 => Check::warn(
+            "orphan_refs",
+            format!(
+                "{} episode ref(s) are not cited by any live fact; {} in review",
+                classes.evidence_orphan, classes.in_review
+            ),
+        ),
+        Ok(classes) => Check::warn(
+            "orphan_refs",
+            format!(
+                "{} episode ref(s) are not cited by any live fact",
+                classes.evidence_orphan
+            ),
         ),
         Err(error) => Check::warn("orphan_refs", format!("cannot count orphan refs: {error}")),
     }
@@ -2528,7 +2530,7 @@ mod tests {
         assert_eq!(db_integrity_check(&store).status, "ok");
         assert_eq!(migrations_check(&store).status, "ok");
         assert_eq!(stale_lock_check(&db_path).status, "ok");
-        assert_eq!(orphan_refs_check(&store, &canonical).status, "ok");
+        assert_eq!(orphan_refs_check(&store, &scope).status, "ok");
         assert_eq!(stuck_jobs_check(&store, &canonical).status, "ok");
 
         // An episode ref no surviving fact cites: the observable orphan shape.
@@ -2542,7 +2544,7 @@ mod tests {
                 )
             })
             .expect("seed an uncited episode ref");
-        let orphans = orphan_refs_check(&store, &canonical);
+        let orphans = orphan_refs_check(&store, &scope);
         assert_eq!(orphans.status, "warn", "{orphans:?}");
         assert!(orphans.detail.contains('1'), "{}", orphans.detail);
 
