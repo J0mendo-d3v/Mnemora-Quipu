@@ -97,6 +97,9 @@ Run the daemon in the repo to index, then let the agent drive the tools (`quipu_
   proposal and leaves the fact exactly as it was. Re-deciding is allowed and the latest decision wins, so a fact
   follows whichever verdict came last.
 
+  A `fact_revalidation` candidate can also be queued from a promoted Engram episode ref (§10): it names the ref and
+  Engram's preview as suggested text, carries no `fact_id`, and deciding it writes no fact.
+
 ## 5. Reading the three extension states
 
 The footer chip always names the state; the widget only appears when something is wrong, so a healthy session
@@ -242,3 +245,21 @@ resolves its own cwd this way once at session start and names that scope on ever
 (`/summary`) and `quipu_status` (`/status`) included: their payloads echo the scope they counted, so the widget and
 the briefing describe your project instead of the service daemon's cwd. `/doctor` keeps answering for the daemon
 itself, and an unnamed request still gets the daemon's own scope (that is what `mnemora run` from a repo does).
+
+## 10. Second-brain sources
+
+**(a) Bind once.** `./target/debug/mnemora bind-scope Mnemora-Quipu@318b177d --project mnemora-quipu` is the only
+writer of `mq_scope_bindings`; `--show <scope>` reads one scope's active bindings, `--force` rebinds a project that
+already points at another scope, and like `restore` it refuses while the daemon in that data dir answers.
+
+**(b) Every successful `/sync`** pulls one bounded page of Engram previews for the bound project and stores episode
+refs — metadata only, the observation bodies stay in Engram (`promote_full_text` stays off). The response adds
+`engram_promote {candidates,promoted}` and `timings.engram_promote_ms`.
+
+**(c) Every promoted ref** of an active observation also enters the review queue as a `fact_revalidation`
+candidate: nothing becomes a fact without the human verdict (D25).
+
+**(d) `doctor`'s `orphan_refs`** counts only refs that are neither cited by a fact nor in review.
+
+**(e) Endpoint.** `ENGRAM_URL` (full base URL) or `ENGRAM_PORT` override the default `http://127.0.0.1:7437`;
+Engram offline is not a sync failure: `/sync` still answers 200, logs one line and promotes no refs.
