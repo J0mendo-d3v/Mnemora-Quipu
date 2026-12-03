@@ -124,6 +124,12 @@ leaves your screen untouched.
 `/quipu doctor` opens the panel with the eight checks (`↑↓` move, `q` close); `/quipu` alone (or `ctrl+q`) opens
 the review queue. Routine refreshes never call `/doctor`.
 
+Back up and restore: `mnemora backup ~/mnemora-backup.db` writes a `VACUUM INTO` copy and prints the bytes written
+(`--force` replaces an existing file); `mnemora restore ~/mnemora-backup.db --verify-only` prints the integrity,
+schema-version and canonical-table report without touching anything. `restore <path> --yes` replaces `--data-dir`'s
+`mnemora.db` (dropping stale `-wal`/`-shm`, installed owner-only); it refuses without `--yes`, on a data dir that
+holds no database, and while the daemon recorded in that data dir's pidfile answers — stop that daemon first.
+
 ## 6. Uninstall / reset
 
 ```bash
