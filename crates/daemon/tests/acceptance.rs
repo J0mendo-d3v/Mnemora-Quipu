@@ -2049,3 +2049,105 @@ fn ps_ignores_the_value_flags_it_does_not_read() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// A review decision moves the fact it is about (unit P3)
+// ---------------------------------------------------------------------------
+
+/// Capture one claim `Review Marker listens_on <object>` in `scope`: the second
+/// capture of a different object is contradictory, so the engine queues a
+/// derived `fact_revalidation` candidate naming that fact (knowledge capture).
+fn capture_claim(daemon: &Daemon, scope: &str, object: &str) -> Value {
+    expect_ok(daemon.post(
+        "/capture",
+        json!({
+            "scope": scope,
+            "text": format!("Review Marker listens on {object}"),
+            "node": "Review Marker",
+            "predicate": "listens_on",
+            "object": object,
+            "evidence": [{"source_type": "file", "uri": "src/review.rs", "locator": "L1"}],
+        }),
+    ))
+}
+
+/// `GET /trace/{id}` for one fact of `scope`.
+fn trace_in(daemon: &Daemon, fact_id: i64, scope: &str) -> Value {
+    expect_ok(daemon.get(&format!(
+        "/trace/{fact_id}?scope={}",
+        urlencode(scope)
+    )))
+}
+
+/// P3 (live evidence: accepted candidate left its fact `candidate` forever):
+/// deciding a `fact_revalidation` candidate through the HTTP path a reviewer
+/// uses moves the fact it names — approve promotes it (`validated`+`active`),
+/// reject expires it softly, and `revalidate` recovers it. Each assertion reads
+/// the fact back through `/trace`, the surface the reviewer sees.
+#[test]
+fn review_decision_moves_the_fact_it_is_about() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let daemon = Daemon::spawn(temp.path());
+    let scope = named_scope("review");
+
+    let supporting = capture_claim(&daemon, &scope, "8080");
+    assert_eq!(supporting["class"], json!("complementary"), "{supporting}");
+    let contradictory = capture_claim(&daemon, &scope, "9090");
+    assert_eq!(contradictory["class"], json!("contradictory"), "{contradictory}");
+    let fact = contradictory["fact_id"].as_i64().expect("fact id");
+    let candidate = contradictory["review_candidate_id"]
+        .as_i64()
+        .expect("a contradictory capture queues a candidate");
+
+    // Before the decision: the stored fact waits for review.
+    let waiting = trace_in(&daemon, fact, &scope);
+    assert_eq!(waiting["lifecycle_state"], json!("disputed"), "{waiting}");
+    assert_eq!(waiting["derived_freshness"], json!("needs_review"), "{waiting}");
+    assert_eq!(waiting["verdict"], json!("needs_review"), "{waiting}");
+
+    // Approve → promoted, exactly like the lifecycle `revalidate` arm.
+    let approved = expect_ok(daemon.post(
+        "/review",
+        json!({"scope": scope, "kind": "fact_revalidation", "id": candidate, "decision": "approve"}),
+    ));
+    assert_eq!(approved["candidate"]["status"], json!("approved"), "{approved}");
+    let promoted = trace_in(&daemon, fact, &scope);
+    assert_eq!(promoted["lifecycle_state"], json!("validated"), "{promoted}");
+    assert_eq!(promoted["derived_freshness"], json!("active"), "{promoted}");
+    assert_eq!(promoted["verdict"], json!("active"), "{promoted}");
+    let queue = expect_ok(daemon.post("/review", json!({"scope": scope, "action": "list"})));
+    assert!(
+        queue["candidates"]
+            .as_array()
+            .expect("candidates")
+            .iter()
+            .all(|row| row["id"].as_i64() != Some(candidate)),
+        "the decided candidate leaves the pending queue: {queue}"
+    );
+
+    // Reject (latest decision wins) → expired softly: the row survives.
+    let rejected = expect_ok(daemon.post(
+        "/review",
+        json!({"scope": scope, "id": candidate, "decision": "reject"}),
+    ));
+    assert_eq!(rejected["candidate"]["status"], json!("rejected"), "{rejected}");
+    let expired = trace_in(&daemon, fact, &scope);
+    assert_eq!(expired["derived_freshness"], json!("expired"), "{expired}");
+    assert_eq!(expired["verdict"], json!("needs_review"), "{expired}");
+    assert_eq!(expired["reason"], json!("expired"), "{expired}");
+    assert!(
+        expired["fact_text"].as_str().is_some_and(|text| !text.is_empty()),
+        "an expiry keeps the fact row and its text (D25): {expired}"
+    );
+
+    // `revalidate` recovers it: same fact, promoted again.
+    let recovered = expect_ok(daemon.post(
+        "/review",
+        json!({"scope": scope, "kind": "lifecycle", "fact_id": fact, "action": "revalidate"}),
+    ));
+    assert_eq!(recovered["fact"]["lifecycle_state"], json!("validated"), "{recovered}");
+    let promoted_again = trace_in(&daemon, fact, &scope);
+    assert_eq!(promoted_again["lifecycle_state"], json!("validated"), "{promoted_again}");
+    assert_eq!(promoted_again["derived_freshness"], json!("active"), "{promoted_again}");
+    assert_eq!(promoted_again["verdict"], json!("active"), "{promoted_again}");
+}

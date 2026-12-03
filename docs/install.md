@@ -88,6 +88,15 @@ Run the daemon in the repo to index, then let the agent drive the tools (`quipu_
 - `quipu_review` — the queue (`POST /review`): `{"action":"list"}` → `{candidates:[…]}`; decide with
   `{"action":"accept","candidate_id":1}` or `"reject"` (it never auto-merges).
 
+  A `fact_revalidation` candidate is about the fact named in its payload, so the decision moves that fact
+  (never deletes it, D25): **approve** promotes it like `quipu_lifecycle` `revalidate` — `lifecycle_state`
+  `validated` (a `superseded` fact keeps its state) and `derived_freshness` `active`, so `/trace` reads
+  `verdict: active`; **reject** expires it softly — `derived_freshness` `expired`, `/trace` reads
+  `verdict: needs_review` and the row, its text and its evidence stay, recoverable with
+  `{"kind":"lifecycle","fact_id":N,"action":"revalidate"}`; **dismiss** records the reviewer's note about the
+  proposal and leaves the fact exactly as it was. Re-deciding is allowed and the latest decision wins, so a fact
+  follows whichever verdict came last.
+
 ## 5. Reading the three extension states
 
 The footer chip always names the state; the widget only appears when something is wrong, so a healthy session

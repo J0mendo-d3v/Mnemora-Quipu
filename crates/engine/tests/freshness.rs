@@ -20,8 +20,8 @@ use tempfile::{tempdir, TempDir};
 use engine::scope::ScopeId;
 use engine::store::freshness::{
     ACCESS_LOG_CAP, CandidateKind, CandidateProvenance, Decision, EpisodeRef, NewCandidate,
-    decide_candidate, increment_occurrence, propose_review_candidate, record_access,
-    upsert_episode_ref,
+    ReviewCandidate, decide_candidate, increment_occurrence, propose_review_candidate,
+    record_access, upsert_episode_ref,
 };
 use engine::store::scope_bindings::ensure_scope;
 use engine::store::{Store, StoreError};
@@ -358,6 +358,149 @@ fn episode_ref_identity_is_sync_and_scope() {
 // mq_review_candidates (D27-PA7, D24-H3)
 // ---------------------------------------------------------------------------
 
+/// Lifecycle-follow rule (P3): a `fact_revalidation` decision is about the fact
+/// it names, so it must move that fact exactly as the `lifecycle` transitions
+/// do — approve promotes it (`validated` unless already `superseded`),
+/// reject expires it softly, dismiss leaves it alone — and re-deciding moves it
+/// to the latest decision's state (one row, no decision history in v1).
+#[test]
+fn deciding_a_fact_revalidation_candidate_moves_the_fact_it_is_about() {
+    let (_dir, store) = open_store();
+    let scope = acme();
+    let fact = seed_fact(&store, &scope);
+    // The live evidence shape: the fact waits as `candidate`/`needs_review`
+    // while its candidate sits in the queue.
+    set_fact_state(&store, fact, "candidate", "needs_review");
+    let candidate = propose_fact_candidate(&store, &scope, &format!("{{\"fact_id\":{fact}}}"));
+
+    let approved = store
+        .write(|tx| decide_candidate(tx, candidate.id, Decision::Approve, "user-a"))
+        .expect("approve the fact candidate");
+    assert_eq!(approved.status, "approved");
+    assert_eq!(
+        fact_state(&store, fact),
+        ("validated".to_owned(), "active".to_owned()),
+        "an approval promotes the fact like the lifecycle revalidate arm"
+    );
+
+    // Re-decision, latest wins: approving then rejecting expires the fact.
+    store
+        .write(|tx| decide_candidate(tx, candidate.id, Decision::Reject, "user-b"))
+        .expect("reject the fact candidate");
+    assert_eq!(
+        fact_state(&store, fact),
+        ("validated".to_owned(), "expired".to_owned()),
+        "a rejection expires the fact softly: the row survives, its freshness does not"
+    );
+    assert_eq!(count(&store, "mq_facts"), 1, "expiry never deletes a fact (D25)");
+
+    // And the round-trip back: rejecting then approving promotes it again.
+    store
+        .write(|tx| decide_candidate(tx, candidate.id, Decision::Approve, "user-c"))
+        .expect("approve after reject");
+    assert_eq!(
+        fact_state(&store, fact),
+        ("validated".to_owned(), "active".to_owned()),
+        "the latest decision wins, in both directions"
+    );
+
+    // Dismiss is an audit note about the proposal, never a change to the fact.
+    let before = fact_state(&store, fact);
+    store
+        .write(|tx| decide_candidate(tx, candidate.id, Decision::Dismiss, "user-d"))
+        .expect("dismiss the fact candidate");
+    assert_eq!(fact_state(&store, fact), before, "dismiss changes nothing about the fact");
+
+    // A superseded fact keeps its lineage: approval restores freshness, never
+    // the `superseded` lifecycle state (the revalidate arm's CASE).
+    let superseded = seed_fact(&store, &beta());
+    set_fact_state(&store, superseded, "superseded", "needs_review");
+    let candidate =
+        propose_fact_candidate(&store, &beta(), &format!("{{\"fact_id\":{superseded}}}"));
+    store
+        .write(|tx| decide_candidate(tx, candidate.id, Decision::Approve, "user-a"))
+        .expect("approve a superseded fact's candidate");
+    assert_eq!(
+        fact_state(&store, superseded),
+        ("superseded".to_owned(), "active".to_owned()),
+        "a superseded fact stays superseded"
+    );
+    store.close().expect("close");
+}
+
+/// Untouched rule (P3): a decision only moves a fact it can positively
+/// identify — a payload without an integer `fact_id`, a candidate of another
+/// kind, or a fact of another scope leaves every fact exactly as it was.
+#[test]
+fn a_decision_leaves_a_fact_it_cannot_identify_untouched() {
+    let (_dir, store) = open_store();
+    let scope = acme();
+    let acme_fact = seed_fact(&store, &scope);
+    set_fact_state(&store, acme_fact, "candidate", "needs_review");
+    let beta_fact = seed_fact(&store, &beta());
+    set_fact_state(&store, beta_fact, "candidate", "needs_review");
+    let acme_state = fact_state(&store, acme_fact);
+    let beta_state = fact_state(&store, beta_fact);
+
+    // No usable fact_id in the payload (a drift candidate names a library).
+    let no_fact_id = propose_fact_candidate(
+        &store,
+        &scope,
+        "{\"library\":\"react\",\"affected_fact_ids\":[3]}",
+    );
+    store
+        .write(|tx| decide_candidate(tx, no_fact_id.id, Decision::Approve, "user-a"))
+        .expect("approve a candidate without a fact_id");
+    assert_eq!(fact_state(&store, acme_fact), acme_state);
+
+    // A non-numeric fact_id is not usable either.
+    let string_fact_id =
+        propose_fact_candidate(&store, &scope, &format!("{{\"fact_id\":\"{acme_fact}\"}}"));
+    store
+        .write(|tx| decide_candidate(tx, string_fact_id.id, Decision::Approve, "user-a"))
+        .expect("approve a candidate with a non-numeric fact_id");
+    assert_eq!(fact_state(&store, acme_fact), acme_state, "a string id identifies nothing");
+
+    // Another candidate kind is not about a fact's lifecycle.
+    let dedup = store
+        .write(|tx| {
+            propose_review_candidate(
+                tx,
+                &scope,
+                &NewCandidate {
+                    kind: CandidateKind::Dedup,
+                    provenance: CandidateProvenance::Derived,
+                    payload_json: &format!("{{\"fact_id\":{acme_fact}}}"),
+                    proposed_a: None,
+                    proposed_b: None,
+                    reason: Some("same knowledge captured twice"),
+                },
+            )
+        })
+        .expect("propose a dedup candidate");
+    store
+        .write(|tx| decide_candidate(tx, dedup.id, Decision::Approve, "user-a"))
+        .expect("approve a dedup candidate");
+    assert_eq!(fact_state(&store, acme_fact), acme_state, "a dedup decision merges nothing");
+
+    // A fact of another scope: the candidate's scope owns what it may move.
+    let foreign =
+        propose_fact_candidate(&store, &scope, &format!("{{\"fact_id\":{beta_fact}}}"));
+    store
+        .write(|tx| decide_candidate(tx, foreign.id, Decision::Reject, "user-a"))
+        .expect("reject a candidate naming another scope's fact");
+    assert_eq!(fact_state(&store, beta_fact), beta_state, "cross-scope decisions move nothing");
+
+    // A fact id that names no row: stamping it no-ops instead of failing, so a
+    // candidate row is never left undecided because its fact is gone.
+    let missing = propose_fact_candidate(&store, &scope, "{\"fact_id\":999999}");
+    let decided = store
+        .write(|tx| decide_candidate(tx, missing.id, Decision::Reject, "user-a"))
+        .expect("reject a candidate naming a missing fact");
+    assert_eq!(decided.status, "rejected");
+    store.close().expect("close");
+}
+
 /// Typed-enum rule (D27-PA7): every frozen v1 kind is accepted and stored
 /// verbatim, a new candidate starts `pending` with its JSON payload intact,
 /// and the CHECK vocabulary rejects unknown kind / provenance / status values.
@@ -507,6 +650,56 @@ fn decide_candidate_sets_status_and_audit_fields_last_wins() {
         "unexpected error for a missing candidate: {missing:?}"
     );
     store.close().expect("close");
+}
+
+/// Stored `(lifecycle_state, derived_freshness)` of one fact — the two columns
+/// a review decision about a headless fact moves (P3).
+fn fact_state(store: &Store, fact_id: i64) -> (String, String) {
+    store
+        .with_connection(|conn| {
+            conn.query_row(
+                "SELECT lifecycle_state, derived_freshness FROM mq_facts WHERE id = ?1",
+                params![fact_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+        })
+        .expect("read fact state")
+}
+
+/// Seed the stored lifecycle/freshness of one fact, the state a checker
+/// (acquire drift, fire-and-forget contradicting capture) leaves behind.
+fn set_fact_state(store: &Store, fact_id: i64, lifecycle: &str, freshness: &str) {
+    let updated = store
+        .write(|tx| {
+            tx.execute(
+                "UPDATE mq_facts SET lifecycle_state = ?1, derived_freshness = ?2
+                 WHERE id = ?3",
+                params![lifecycle, freshness, fact_id],
+            )
+        })
+        .expect("seed fact state");
+    assert_eq!(updated, 1, "exactly one stored row for fact {fact_id}");
+}
+
+/// Queue one `fact_revalidation` candidate whose payload names `fact_id` (the
+/// payload shape every producer writes: orphan sweep, registry drift, conflict).
+fn propose_fact_candidate(store: &Store, scope: &ScopeId, payload: &str) -> ReviewCandidate {
+    store
+        .write(|tx| {
+            propose_review_candidate(
+                tx,
+                scope,
+                &NewCandidate {
+                    kind: CandidateKind::FactRevalidation,
+                    provenance: CandidateProvenance::Derived,
+                    payload_json: payload,
+                    proposed_a: None,
+                    proposed_b: None,
+                    reason: Some("the stored fact needs re-validation"),
+                },
+            )
+        })
+        .expect("propose the fact candidate")
 }
 
 // ---------------------------------------------------------------------------
