@@ -10,6 +10,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use common::{Daemon, MiniRepo, expect_ok, start_json_mock};
+use engine::scope::ScopeId;
 use rusqlite::Connection;
 use serde_json::{Value, json};
 
@@ -247,6 +248,7 @@ const PHASE_TIMING_KEYS: &[&str] = &[
     "manifests_ms",
     "git_ms",
     "engram_sweep_ms",
+    "engram_promote_ms",
     "jobs_ms",
 ];
 
@@ -305,6 +307,7 @@ fn sync_records_phase_duration_metrics() {
         "manifests",
         "git",
         "engram_sweep",
+        "engram_promote",
         "jobs",
     ] {
         let name = format!("sync.phase.{phase}.duration_ms");
@@ -471,5 +474,140 @@ fn queued_jobs_survive_a_daemon_restart() {
     assert!(
         summary["totals"]["symbols_total"].as_i64().is_some_and(|symbols| symbols > 0),
         "{summary}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// S15: the Engram reader trigger runs after each successful sync
+// ---------------------------------------------------------------------------
+
+/// Compact Engram search preview (the local mock's body), scoped to `project`.
+fn engram_search_body(project: &str) -> String {
+    format!(
+        r#"{{"results":[
+  {{"id":4,"sync_id":"obs-4","title":"SQLite WAL decided","type":"decision",
+   "state":"active","scope":"project","project":"{project}","pinned":true,
+   "preview":"WAL mode chosen for the store","truncated":false}}
+]}}"#
+    )
+}
+
+/// Seed the D15 active Engram binding promotion requires (`engram` project ↔
+/// canonical scope). The table is fail-closed, so a promotion without it is
+/// refused.
+fn bind_engram_project(daemon: &Daemon, scope: &str, project: &str) {
+    let conn = store(daemon);
+    conn.execute(
+        "INSERT OR IGNORE INTO mq_scopes (scope_id, owner_user_id, visibility_policy, sync_policy)
+         VALUES (?1, 'local-user', 'scope-local', 'none')",
+        [scope],
+    )
+    .expect("insert the scope row");
+    conn.execute(
+        "INSERT INTO mq_scope_bindings (scope_id, scope_kind, external_project, binding_state)
+         VALUES (?1, 'engram', ?2, 'active')",
+        rusqlite::params![scope, project],
+    )
+    .expect("insert the active engram binding");
+}
+
+/// S15 rule: `/sync` runs the promotion after the orphan sweep, so one compact
+/// search hit lands in `mq_episode_refs` (identity sync id + scope), the
+/// response reports the run (`timings.engram_promote_ms` + promoted count) and
+/// `/status` sees `last_run_at`. A second sync re-promotes the same row.
+#[test]
+fn sync_triggers_engram_promotion_and_records_the_run() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let repo = MiniRepo::new(temp.path());
+    let scope = ScopeId::from_identity("fixture", "/work/fixture");
+    let project = scope.project().to_owned();
+    let mock_port = start_json_mock(200, engram_search_body(&project));
+    let daemon = Daemon::spawn_with_engram(temp.path(), &format!("http://127.0.0.1:{mock_port}"));
+    bind_engram_project(&daemon, &scope.to_string(), &project);
+
+    let report = expect_ok(daemon.post(
+        "/sync",
+        json!({"root": repo.root.to_string_lossy(), "scope": scope.to_string()}),
+    ));
+    assert_eq!(report["engram_promote"]["candidates"], 1, "{report}");
+    assert_eq!(report["engram_promote"]["promoted"], 1, "{report}");
+    assert!(
+        report["timings"]["engram_promote_ms"].as_f64().is_some(),
+        "the promotion phase is timed: {report}"
+    );
+
+    let conn = store(&daemon);
+    let row: (String, String, String) = conn
+        .query_row(
+            "SELECT engram_sync_id, engram_project, what FROM mq_episode_refs WHERE scope_id = ?1",
+            [scope.to_string()],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .expect("the promoted episode ref");
+    assert_eq!(row.0, "obs-4");
+    assert_eq!(row.1, "fixture");
+    assert_eq!(row.2, "SQLite WAL decided");
+
+    let status = expect_ok(daemon.get(&format!("/status?scope={scope}")));
+    assert!(
+        status["engram"]["last_run_at"].as_str().is_some_and(|at| !at.is_empty()),
+        "a successful run advances last_run_at: {status}"
+    );
+
+    // Idempotent: the table's own identity (sync id + scope) keeps one row.
+    let again = expect_ok(daemon.post(
+        "/sync",
+        json!({"root": repo.root.to_string_lossy(), "scope": scope.to_string()}),
+    ));
+    assert_eq!(again["engram_promote"]["promoted"], 1, "{again}");
+    let rows: i64 = store(&daemon)
+        .query_row(
+            "SELECT COUNT(*) FROM mq_episode_refs WHERE scope_id = ?1",
+            [scope.to_string()],
+            |row| row.get(0),
+        )
+        .expect("count episode refs");
+    assert_eq!(rows, 1, "one row after two runs");
+}
+
+/// S15 rule (offline-safe): with Engram unreachable the sync still answers 200
+/// with its sweep + promotion fields, the promotion reports no hits and logs one
+/// line, and `last_run_at` does not advance past the failed attempt.
+#[test]
+fn sync_survives_offline_engram_and_keeps_last_run_at_unset() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let repo = MiniRepo::new(temp.path());
+    let scope = ScopeId::from_identity("fixture", "/work/fixture");
+    let daemon = Daemon::spawn_with_engram(temp.path(), "http://127.0.0.1:1");
+
+    let report = expect_ok(daemon.post(
+        "/sync",
+        json!({"root": repo.root.to_string_lossy(), "scope": scope.to_string()}),
+    ));
+    assert_eq!(report["engram_promote"]["candidates"], 0, "{report}");
+    assert_eq!(report["engram_promote"]["promoted"], 0, "{report}");
+    assert!(
+        report["engram_promote"]["note"]
+            .as_str()
+            .is_some_and(|note| note.contains("offline")),
+        "the degrade is reported: {report}"
+    );
+    assert!(report["orphan_sweep"].is_object(), "the sweep still runs: {report}");
+    assert!(
+        report["timings"]["engram_promote_ms"].as_f64().is_some(),
+        "{report}"
+    );
+
+    let status = expect_ok(daemon.get(&format!("/status?scope={scope}")));
+    assert!(
+        status["engram"]["last_run_at"].is_null(),
+        "a failed run never advances last_run_at: {status}"
+    );
+
+    let log = std::fs::read_to_string(temp.path().join("mnemora.log")).expect("read the daemon log");
+    assert!(
+        log.lines()
+            .any(|line| line.contains("engram promotion skipped") && line.contains("offline")),
+        "one log line records the degrade: {log}"
     );
 }

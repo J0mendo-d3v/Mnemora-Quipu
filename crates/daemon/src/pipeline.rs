@@ -23,10 +23,16 @@
 //!    degrades to a reported note (never a failed sync).
 //! 6. [`engram_reader::sweep_orphans`] refreshes the evidence chain; an offline
 //!    reader is fail-open (reported note, nothing marked).
+//! 7. [`engram_reader::promote_candidate`] (S15) pulls one bounded compact
+//!    search page for the scope's Engram project and upserts one episode ref
+//!    per hit — refs only (`promote_full_text` stays false, D24-H3), and
+//!    offline-safe exactly like the sweep: transport trouble logs one line,
+//!    the sync continues and `last_run_at` does not advance.
 //!
 //! Every `/sync` answer carries `timings`, one wall-clock measurement per
 //! sequential phase (`scan_ms`, `parse_ms`, `persist_ms`, `drift_ms`,
-//! `manifests_ms`, `git_ms`, `engram_sweep_ms`, `jobs_ms`) plus `total_ms`.
+//! `manifests_ms`, `git_ms`, `engram_sweep_ms`, `engram_promote_ms`,
+//! `jobs_ms`) plus `total_ms`.
 //! `scan_ms` covers the plan (stored-row read + stat-gated scan), `parse_ms`
 //! the files this run actually parsed — a warm sync that skips every unchanged
 //! file reports `0`, which is what makes the saving visible — and `drift_ms`
@@ -68,6 +74,9 @@ use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
 
 use crate::api::{ApiError, DaemonState};
+
+/// `mq_reader_state` stream name of the post-sync promotion cursor (S15).
+const PROMOTE_STATE_KEY: &str = "engram-promote";
 
 /// Manifest file names the registry knows (D26 list; mirrors
 /// `registry::parse_manifest`). Discovery never guesses by extension.
@@ -141,6 +150,7 @@ struct PhaseTimings {
     manifests: Duration,
     git: Duration,
     engram_sweep: Duration,
+    engram_promote: Duration,
     jobs: Duration,
 }
 
@@ -160,6 +170,7 @@ impl PhaseTimings {
             "manifests_ms": Self::millis(self.manifests) as u64,
             "git_ms": Self::millis(self.git) as u64,
             "engram_sweep_ms": Self::millis(self.engram_sweep) as u64,
+            "engram_promote_ms": Self::millis(self.engram_promote) as u64,
             "jobs_ms": Self::millis(self.jobs) as u64,
             "total_ms": Self::millis(total) as u64,
         })
@@ -365,6 +376,71 @@ pub fn run_sync(
         }
     };
 
+    // 7. Engram reader promotion (S15): one bounded compact search pull for
+    // this scope's Engram project, then one `mq_episode_refs` row per hit
+    // (identity: sync id + scope). Reaching this point proves the code-graph
+    // half succeeded (every earlier `?` returned). The pull is offline-safe
+    // like the sweep: transport trouble logs one line and the sync continues,
+    // while `last_run_at` advances only on a run that actually happened, so
+    // /status never reports a pull nobody made. Refs only (D24-H3):
+    // `promote_full_text` stays false, so no detail GET is issued.
+    let promote_started = Instant::now();
+    let mut policy = engram_reader::PromotePolicy::default();
+    policy.filter.project = Some(scope.project().to_owned());
+    let mut engram_promote_failed = false;
+    let mut promoted_total = 0usize;
+    let engram_promote = match engram_reader::promote_candidate(
+        &state.store,
+        &state.engram,
+        scope,
+        &policy,
+    ) {
+        Ok(report) => {
+            promoted_total = report.promoted.len();
+            let note = format!(
+                "promoted {promoted_total} of {} candidates",
+                report.candidates
+            );
+            // Bookkeeping is best-effort: a failed cursor write must not turn
+            // an ingested run into a failed sync, and the note says so.
+            let recorded = state.store.write(|tx| {
+                let run_at: String = tx.query_row(
+                    "SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now')",
+                    [],
+                    |row| row.get(0),
+                )?;
+                engram_reader::update_reader_state(
+                    tx,
+                    scope,
+                    &engram_reader::ReaderCursor {
+                        key: PROMOTE_STATE_KEY,
+                        last_cursor: None,
+                        last_run_at: Some(&run_at),
+                        notes: Some(&note),
+                    },
+                )?;
+                Ok(())
+            });
+            let note = match recorded {
+                Ok(()) => note,
+                Err(error) => format!("{note}; last_run_at not recorded: {error}"),
+            };
+            json!({
+                "candidates": report.candidates,
+                "promoted": promoted_total,
+                "note": note,
+            })
+        }
+        Err(error) => {
+            engram_promote_failed = true;
+            let note = format!("engram promotion skipped: {error}");
+            state.logger.log(&note);
+            notes.push(note.clone());
+            json!({"candidates": 0, "promoted": 0, "note": note})
+        }
+    };
+    timings.engram_promote = promote_started.elapsed();
+
     // `/sync` only enqueues `evidence_fetch` rows (D27-PA3); execution belongs
     // to `/jobs/run`, so this request spends no wall time in a jobs phase.
     timings.jobs = Duration::ZERO;
@@ -390,14 +466,22 @@ pub fn run_sync(
         "sync.phase.engram_sweep.duration_ms",
         PhaseTimings::millis(timings.engram_sweep),
     );
+    state.record_metric(
+        "sync.phase.engram_promote.duration_ms",
+        PhaseTimings::millis(timings.engram_promote),
+    );
     state.record_metric("sync.phase.jobs.duration_ms", PhaseTimings::millis(timings.jobs));
     state.record_metric("sync.files", summary.files_persisted as f64);
     state.record_metric("sync.symbols", summary.symbols as f64);
     state.record_metric("sync.adoptions", adoptions as f64);
     state.record_metric("sync.jobs_enqueued", jobs_enqueued as f64);
     state.record_metric("engram.call_ms", engram_call_ms);
+    state.record_metric("engram.promoted", promoted_total as f64);
     if engram_failed {
         state.record_metric("engram.error", 1.0);
+    }
+    if engram_promote_failed {
+        state.record_metric("engram.promote_error", 1.0);
     }
 
     Ok(json!({
@@ -423,6 +507,7 @@ pub fn run_sync(
         "jobs_enqueued": jobs_enqueued,
         "git": git,
         "orphan_sweep": orphan_sweep,
+        "engram_promote": engram_promote,
         "notes": notes,
     }))
 }

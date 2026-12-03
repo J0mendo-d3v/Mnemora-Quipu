@@ -51,6 +51,12 @@ use crate::store::scope_bindings::{ensure_scope, find_binding};
 
 /// Default Engram daemon address (installed Engram 3.7.2 local HTTP port).
 pub const DEFAULT_BASE_URL: &str = "http://127.0.0.1:7437";
+/// Environment override of the Engram base URL (`ENGRAM_URL`, e.g.
+/// `http://127.0.0.1:7438`). Test harnesses and operators point the reader at
+/// another Engram without a rebuild.
+pub const ENGRAM_URL_ENV: &str = "ENGRAM_URL";
+/// Environment override of the Engram port (`ENGRAM_PORT`, loopback host).
+pub const ENGRAM_PORT_ENV: &str = "ENGRAM_PORT";
 /// Per-request overall timeout (connect+read) in seconds: degrade, never hang.
 pub const DEFAULT_TIMEOUT_SECS: u64 = 30;
 /// Default page size of one search pull (candidates per run).
@@ -79,10 +85,30 @@ pub struct ReaderConfig {
 impl Default for ReaderConfig {
     fn default() -> Self {
         Self {
-            base_url: DEFAULT_BASE_URL.to_string(),
+            base_url: base_url_from_env(),
             bearer: None,
             timeout_secs: DEFAULT_TIMEOUT_SECS,
         }
+    }
+}
+
+/// Resolve the configured base URL: `ENGRAM_URL` wins, then `ENGRAM_PORT`,
+/// then the installed default. A malformed override is ignored (the reader
+/// degrades to the documented peer rather than inventing one).
+fn base_url_from_env() -> String {
+    let url = std::env::var(ENGRAM_URL_ENV)
+        .ok()
+        .map(|value| value.trim().trim_end_matches('/').to_owned())
+        .filter(|value| !value.is_empty());
+    if let Some(url) = url {
+        return url;
+    }
+    let port = std::env::var(ENGRAM_PORT_ENV)
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u16>().ok());
+    match port {
+        Some(port) => format!("http://127.0.0.1:{port}"),
+        None => DEFAULT_BASE_URL.to_string(),
     }
 }
 
@@ -208,6 +234,20 @@ pub struct PromotePolicy {
     /// When true, one detail GET per candidate enriches `captured_at`
     /// (the body itself is NOT stored — D28-P2). Default false.
     pub promote_full_text: bool,
+}
+
+impl Default for PromotePolicy {
+    /// The bounded policy the post-sync trigger runs (S15): one compact
+    /// wildcard search pull with the reader's documented page size, and no
+    /// detail GET (D24-H3: refs only, the observation body stays in Engram).
+    /// `q=*` is Engram's wildcard, so the pull returns the project's memories
+    /// instead of a keyword slice; the caller narrows the project.
+    fn default() -> Self {
+        Self {
+            filter: SearchFilter::new("*"),
+            promote_full_text: false,
+        }
+    }
 }
 
 /// Outcome of one promotion run.

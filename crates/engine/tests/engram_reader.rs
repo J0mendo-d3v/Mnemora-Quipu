@@ -33,8 +33,9 @@ use rusqlite::{Connection, params};
 use tempfile::{TempDir, tempdir};
 
 use engine::engram_reader::{
-    EngramReaderError, MatchMode, OrphanReport, PromotePolicy, ReaderConfig, ReaderCursor,
-    SearchFilter, promote_candidate, search_candidates, sweep_orphans, update_reader_state,
+    DEFAULT_SEARCH_LIMIT, EngramReaderError, MatchMode, OrphanReport, PromotePolicy, ReaderConfig,
+    ReaderCursor, SearchFilter, promote_candidate, search_candidates, sweep_orphans,
+    update_reader_state,
 };
 use engine::scope::ScopeId;
 use engine::store::Store;
@@ -573,6 +574,51 @@ fn re_promotion_is_idempotent_on_sync_id_and_scope() {
     assert_eq!(count(&store, "mq_episode_refs"), 1, "one row after two runs");
     let rows = read_episode_refs(&store);
     assert_eq!(rows[0].project, "mnemora-quipu", "filter project fills the gap");
+}
+
+// ---------------------------------------------------------------------------
+// 6b. The sync trigger's default policy (S15)
+// ---------------------------------------------------------------------------
+
+/// S15 rule: `PromotePolicy::default()` is the bounded post-sync policy — one
+/// compact wildcard search pull with the documented page size and NO detail
+/// GET (`promote_full_text == false`, D24-H3 refs-only) — and one run writes
+/// the episode ref while a second run stays idempotent on the table's own
+/// identity (sync id + scope).
+#[test]
+fn default_policy_promotes_once_and_repromotes_idempotently() {
+    let mock = start_mock(vec![
+        (200, SINGLE_SEARCH_BODY.to_string()),
+        (200, SINGLE_SEARCH_BODY.to_string()),
+    ]);
+    let (_dir, store) = open_store();
+    let scope = acme();
+    bind_active(&store, &scope, "mnemora-quipu");
+
+    let mut policy = PromotePolicy::default();
+    assert!(!policy.promote_full_text, "refs only (D24-H3)");
+    assert_eq!(policy.filter.query, "*", "the bounded default pull returns the project's memories");
+    assert_eq!(policy.filter.limit, DEFAULT_SEARCH_LIMIT);
+    assert_eq!(policy.filter.project, None, "the trigger narrows the project itself");
+    policy.filter.project = Some(scope.project().to_string());
+
+    let first = promote_candidate(&store, &config(mock.port), &scope, &policy)
+        .expect("first promotion");
+    assert_eq!(first.candidates, 1);
+    assert_eq!(first.promoted.len(), 1);
+    let rows = read_episode_refs(&store);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].id, first.promoted[0]);
+    assert_eq!(rows[0].sync_id, "obs-4");
+    assert_eq!(rows[0].project, "mnemora-quipu");
+    assert_eq!(rows[0].what.as_deref(), Some("SQLite WAL decided"));
+    assert_eq!(count(&store, "mq_facts"), 0, "the reader writes no facts (D24-H3)");
+
+    let second = promote_candidate(&store, &config(mock.port), &scope, &policy)
+        .expect("re-promotion");
+    assert_eq!(second.promoted, first.promoted, "same ref row id");
+    assert_eq!(count(&store, "mq_episode_refs"), 1, "identity sync_id+scope keeps one row");
+    assert_eq!(mock.captured().len(), 2, "one search per run, never a detail GET");
 }
 
 // ---------------------------------------------------------------------------

@@ -36,6 +36,15 @@ impl Daemon {
 
     /// Spawn with state files directly inside `home` (`home/data` holds the DB).
     pub fn spawn_at(home: &Path) -> Daemon {
+        // Zero real network: the Engram reader is pointed at a refusing local
+        // port unless a test injects its own mock through `spawn_with_engram`.
+        Daemon::spawn_with_engram(home, "http://127.0.0.1:1")
+    }
+
+    /// Spawn with an explicit Engram base URL (`ENGRAM_URL`), so the reader
+    /// trigger can be pinned against a local mock instead of the installed
+    /// daemon.
+    pub fn spawn_with_engram(home: &Path, engram_url: &str) -> Daemon {
         let data_dir = home.join("data");
         let mut child = Command::new(BIN)
             .arg("run")
@@ -45,6 +54,7 @@ impl Daemon {
             .arg("127.0.0.1")
             .arg("--data-dir")
             .arg(&data_dir)
+            .env("ENGRAM_URL", engram_url)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -213,7 +223,8 @@ pub fn urlencode(input: &str) -> String {
 }
 
 /// Local tiny_http mock serving one canned JSON body (never the real network).
-pub fn start_json_mock(status: u16, body: &'static str) -> u16 {
+pub fn start_json_mock(status: u16, body: impl Into<String>) -> u16 {
+    let body = body.into();
     let server = tiny_http::Server::http(("127.0.0.1", 0)).expect("bind the local mock");
     let port = server
         .server_addr()
@@ -222,7 +233,7 @@ pub fn start_json_mock(status: u16, body: &'static str) -> u16 {
         .port();
     thread::spawn(move || {
         for request in server.incoming_requests() {
-            let response = tiny_http::Response::from_string(body).with_status_code(status);
+            let response = tiny_http::Response::from_string(body.clone()).with_status_code(status);
             let _ = request.respond(response);
         }
     });
