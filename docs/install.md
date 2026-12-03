@@ -160,6 +160,9 @@ untouched: the reader in `crates/engine/src/engram_reader.rs` only issues HTTP G
   `<rfc3339> <LEVEL> <request_id> <message>`, rotated to `mnemora.log.1` past 8 MiB; `mnemora logs -f` follows it,
   `--log-level`/`MNEMORA_LOG_LEVEL` widen it.
 
+Day-two operations — is it up, which scope am I in, restart, follow the log, re-sync one scope, full reset — are in
+[`RUNBOOK.md`](RUNBOOK.md), one symptom per section.
+
 ## 8. Dogfood without touching your other projects
 
 The install above is **project-scoped**: `.pi/settings.json` in this repo declares the

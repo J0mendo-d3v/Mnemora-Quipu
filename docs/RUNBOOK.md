@@ -1,0 +1,102 @@
+# Runbook
+
+Day-two operations: one symptom, one command, the output that means it worked. Every command below is checked
+against `crates/daemon/src/main.rs` (CLI), `crates/daemon/src/api.rs` (routes) and the rendered
+`systemd --user` unit; install and unit rendering stay in [`install.md`](install.md) §2, §6, §9.
+
+Defaults: port **7461**, bind **127.0.0.1**, data dir **`~/.mnemora/data`** (`mnemora.db`, SQLite in WAL mode,
+~5 MB with three scopes), unit **`mnemora.service`**, log **`~/.mnemora/mnemora.log`** (+ `mnemora.log.1`, rotated
+past 8 MiB).
+
+## 1. Is it up?
+
+```bash
+systemctl --user is-active mnemora.service   # → active    (inactive / failed = not serving)
+curl -s http://127.0.0.1:7461/health         # → {"ok":true,"schema_version":10,"version":"0.1.0"}
+```
+
+`active` is the unit, `/health` is the daemon answering: `ok:true` plus a `schema_version` that matches your binary
+means the store and the build agree (an upgrade interrupted halfway shows the old number — restart, §4). This is
+liveness only; `/status` adds scope, uptime and jobs, `/doctor` the eight checks ([`install.md`](install.md) §2).
+
+## 2. Which scope am I in?
+
+```bash
+curl -s "http://127.0.0.1:7461/scope?root=$(pwd)"   # → {"root":"/abs/path","scope":"<project>@<rev>"}
+```
+
+Send that `scope` on every scoped request (`?scope=<id>`). A request that names none is answered for the **daemon's
+own** scope, and the rendered unit sets no `WorkingDirectory=`, so in a service deployment that unnamed scope is
+the service cwd's junk scope — never trust it. `/scope` is read-only (no scope row, no store read); a parent with
+several candidate repositories fails closed and lists them ([`install.md`](install.md) §9).
+
+## 3. Nothing matches a search I just captured
+
+```bash
+curl -s "http://127.0.0.1:7461/summary?scope=<id>"              # → {"totals":{"facts_total":14,…}}
+curl -s "http://127.0.0.1:7461/search?q=stale+lock&scope=<id>"  # → {"rows":[{"kind":"fact",…}],"bytes":1345}
+```
+
+Search is a **keyword bag**, not a phrase: every word must occur somewhere in the fact, in any order, and words
+shorter than 3 characters are dropped — the whole sentence only matches while every word of it is present, so
+search the two or three words that must appear. Check `totals.facts_total` first: zero means the capture landed in
+another scope (§2), not that search is broken.
+
+## 4. The service died, or I need it reloaded
+
+```bash
+systemctl --user restart mnemora.service && systemctl --user is-active mnemora.service   # → active
+```
+
+The unit is `Restart=on-failure` with `RestartSec=2`, so a crash restarts itself; `failed` surviving a restart is a
+start failure — read `systemctl --user status mnemora.service`, then the log (§5). `mnemora run` refuses to start
+while a healthy instance answers, and a second opener on the same data dir can hit "database is locked"
+([`install.md`](install.md) §7).
+
+## 5. Follow the logs
+
+```bash
+mnemora logs -f                       # prints the whole file, then follows it (there is no -n flag)
+tail -n 50 ~/.mnemora/mnemora.log     # just the last 50 lines
+journalctl --user -u mnemora.service  # systemd's view: start failures, `run`'s own stdout
+```
+
+Request lines are `<rfc3339> <LEVEL> <request_id> <message>` (startup lines carry no request id); rotation to
+`mnemora.log.1` happens past 8 MiB and the follower reopens the live file instead of stalling. Widen with
+`--log-level debug` (rendered as `Environment=` `MNEMORA_LOG_LEVEL=` in the unit), then restart (§4).
+
+## 6. One scope's data is wrong
+
+```bash
+curl -s -X POST http://127.0.0.1:7461/sync -H 'content-type: application/json' \
+  -d '{"root":"/abs/path/to/project","mode":"full"}'   # → {"root":"…","mode":"full","files_persisted":62,…}
+```
+
+`POST /sync` rebuilds the **code graph** for that root: files, symbols, drift, manifests, git attribution. It is
+the only rebuild step v1.1 gives you, and it is code-only — a sync never rewrites a fact, so a wrong fact is fixed
+with `quipu_capture` / `quipu_lifecycle` instead. `mode` is accepted (`incremental` is the default; both values run
+the same content-hash reconcile today). Read back `files_scanned|parsed|persisted|skipped`, `symbols`, `drift`.
+
+## 7. Manual daemon for debugging
+
+```bash
+cargo build -p daemon
+./target/debug/mnemora run --log-level debug --data-dir /tmp/mnemora-debug
+# → mnemora pid 12345 / mnemora listening on http://127.0.0.1:7461
+```
+
+Flags: `--port N`, `--bind ADDR`, `--data-dir DIR`, `--mnemora-url URL`, `--log-level error|warn|info|debug`. Keep
+it off the service's store with its own `--data-dir` (and `--port`): one SQLite writer per database — stop it with
+`mnemora stop --data-dir /tmp/mnemora-debug` or Ctrl-C. Its scope is the directory you launch it from.
+
+## 8. Full reset (destructive)
+
+```bash
+systemctl --user disable --now mnemora.service
+rm -rf ~/.mnemora    # every scope's facts, graph, log and pidfile — all of it is gone
+mnemora service > ~/.config/systemd/user/mnemora.service && systemctl --user daemon-reload && systemctl --user enable --now mnemora.service
+```
+
+`~/.mnemora` holds only this daemon's state (`data/mnemora.db`, `mnemora.pid`, `mnemora.log`); Engram is untouched.
+The unit's `ExecStart` embeds this binary's `current_exe()`, so re-render after the binary moves. Uninstall
+commands and the Engram note: [`install.md`](install.md) §6.
