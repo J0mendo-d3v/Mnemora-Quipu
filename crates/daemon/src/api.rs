@@ -451,6 +451,25 @@ fn summary(request: &Request, state: &DaemonState) -> Result<Value, ApiError> {
             }
         }
 
+        // S13 queue composition: the pending queue counted by kind, so a
+        // reviewer reads what waits without opening it. A scope with nothing
+        // waiting is `{}` (the map is never absent), never an empty count.
+        let mut pending_reviews_by_kind = serde_json::Map::new();
+        {
+            let mut statement = tx.prepare(
+                "SELECT kind, COUNT(*) FROM mq_review_candidates
+                 WHERE scope_id = ?1 AND status = 'pending' GROUP BY kind ORDER BY kind",
+            )?;
+            let rows = statement
+                .query_map(params![&canonical], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            for (kind, count) in rows {
+                pending_reviews_by_kind.insert(kind, json!(count));
+            }
+        }
+
         let files: i64 = tx.query_row(
             "SELECT COUNT(*) FROM mq_files WHERE scope_id = ?1",
             params![&canonical],
@@ -487,6 +506,7 @@ fn summary(request: &Request, state: &DaemonState) -> Result<Value, ApiError> {
                 "by_lang": by_lang,
                 "stale_count": stale_count,
                 "pending_review": pending_review,
+                "pending_reviews_by_kind": pending_reviews_by_kind,
                 // T9 widget aliases (tools/typescript/src/widget.js).
                 "facts": facts_total,
                 "nodes": nodes,
@@ -512,7 +532,19 @@ fn status(request: &Request, state: &DaemonState) -> Result<Value, ApiError> {
     // Per-request like `/summary`: the payload echoes the scope it counted, so a
     // caller reads back the project it named (and the daemon's own when it
     // named none).
+    //
+    // S14 (honest label): the echo also says where that scope came from, so the
+    // label never implies a provenance the request did not have.
+    // `scope_origin` is `"named"` when the request carried a `scope` and
+    // `"daemon_default"` when it named none (the daemon's own cwd scope). It is
+    // deliberately *not* `scope_kind`: that name is the frozen
+    // `mq_scope_bindings` column vocabulary (Engram bindings), and this field
+    // answers a different question.
     let scope = scope_for(request, None, state)?;
+    let origin = match named_scope(request, None) {
+        Some(_) => "named",
+        None => "daemon_default",
+    };
     let canonical = scope.to_string();
     let schema_version = state.store.schema_version()?;
     let (queued, running, failed, last_run_at) = state.store.with_connection(|conn| {
@@ -547,6 +579,7 @@ fn status(request: &Request, state: &DaemonState) -> Result<Value, ApiError> {
         "version": env!("CARGO_PKG_VERSION"),
         "db_path": state.db_path.to_string_lossy(),
         "scope": canonical,
+        "scope_origin": origin,
         "healthy": true,
         "port": state.port,
         "uptime": state.started.elapsed().as_secs(),

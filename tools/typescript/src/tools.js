@@ -74,7 +74,8 @@ export const TOOL_SPECS = [
   {
     name: "quipu_brief",
     label: "Quipu Brief",
-    description: "Scope brief: graph totals, freshness and pending reviews. No raw content.",
+    description:
+      "Scope brief: graph totals, freshness and pending reviews (count per kind). No raw content.",
     // `scope` needs no extra wiring: the args bag IS the `/summary` query, and
     // the client merges the session scope only when none was named.
     parameters: params({ scope: SCOPE, max_bytes: BUDGET }),
@@ -225,7 +226,8 @@ export const TOOL_SPECS = [
   {
     name: "quipu_status",
     label: "Quipu Status",
-    description: "Daemon health, canonical scope, database path and model version.",
+    description:
+      "Daemon health, canonical scope and its origin (named or daemon default), database path and model version.",
     // A named `scope` is what makes the answer this project's, not whichever
     // scope the daemon resolved for itself (unit P1).
     parameters: params({ scope: SCOPE, max_bytes: BUDGET }),

@@ -2419,3 +2419,96 @@ fn bad_request_describes_the_value_a_container_typed_key_got() {
         assert!(message.contains(shape), "{path}: names the expected shape: {error}");
     }
 }
+
+// ---------------------------------------------------------------------------
+// Queue composition and the honest scopeless label (unit R5, S13+S14)
+// ---------------------------------------------------------------------------
+
+/// S14: `/status` says where the scope it echoes came from. Unnamed is the
+/// daemon's own (`daemon_default`), a named request echoes the caller's scope
+/// and says so, so the label never implies a provenance the request lacked.
+/// The named half stays otherwise identical to the preserved S7 behavior
+/// (`summary_and_status_serve_the_caller_named_scope`).
+#[test]
+fn status_names_whether_the_scope_was_named_or_the_daemon_default() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let daemon = Daemon::spawn(temp.path());
+    let own = daemon_scope(&daemon);
+    let elsewhere = named_scope("elsewhere");
+
+    // Unnamed: the daemon default, still echoing the scope it counted.
+    let unnamed = expect_ok(daemon.get("/status"));
+    assert_eq!(unnamed["scope"], json!(own), "{unnamed}");
+    assert_eq!(unnamed["scope_origin"], json!("daemon_default"), "{unnamed}");
+
+    // Named: the echo is the caller's scope and the origin says it was named.
+    let named = expect_ok(daemon.get(&format!("/status?scope={}", urlencode(&elsewhere))));
+    assert_eq!(named["scope"], json!(elsewhere), "{named}");
+    assert_eq!(named["scope_origin"], json!("named"), "{named}");
+
+    // Naming another scope changes nothing about the daemon's own answer.
+    let own_again = expect_ok(daemon.get("/status"));
+    assert_eq!(own_again["scope_origin"], json!("daemon_default"), "{own_again}");
+}
+
+/// S13: the summary's queue composition counts the pending candidates of the
+/// scope it describes, by kind, so a reviewer knows what waits without opening
+/// the queue — and another scope's queue never leaks into it.
+#[test]
+fn summary_composes_the_pending_queue_by_kind() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let daemon = Daemon::spawn(temp.path());
+    let scope = named_scope("queue");
+    let elsewhere = named_scope("queue-elsewhere");
+
+    // One contradictory capture queues exactly one `fact_revalidation` row in
+    // the caller's scope; the other scope gets its own queue below.
+    contradictory_candidate(&daemon, &scope, "Queue Marker");
+
+    let summary = expect_ok(daemon.get(&format!("/summary?scope={}", urlencode(&scope))));
+    assert_eq!(summary["scope"], json!(scope), "{summary}");
+    assert_eq!(summary["totals"]["pending_review"], json!(1), "{summary}");
+    assert_eq!(summary["totals"]["pending_reviews"], json!(1), "{summary}");
+    assert_eq!(
+        summary["totals"]["pending_reviews_by_kind"],
+        json!({"fact_revalidation": 1}),
+        "the queue composition carries the kind that waits: {summary}"
+    );
+
+    // The composition is scope-keyed: another scope's queue does not appear.
+    contradictory_candidate(&daemon, &elsewhere, "Elsewhere Marker");
+    let unchanged = expect_ok(daemon.get(&format!("/summary?scope={}", urlencode(&scope))));
+    assert_eq!(
+        unchanged["totals"]["pending_reviews_by_kind"],
+        json!({"fact_revalidation": 1}),
+        "{unchanged}"
+    );
+    let other = expect_ok(daemon.get(&format!("/summary?scope={}", urlencode(&elsewhere))));
+    assert_eq!(
+        other["totals"]["pending_reviews_by_kind"],
+        json!({"fact_revalidation": 1}),
+        "{other}"
+    );
+}
+
+/// S13: an empty queue is an empty object — never a missing key and never
+/// `null` — so a reader can count it without a guard.
+#[test]
+fn summary_composes_an_empty_queue_as_an_empty_object() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let daemon = Daemon::spawn(temp.path());
+
+    // The daemon's own scope holds a fact and no contradiction waiting: the
+    // composition is empty although the scope is not.
+    let own = daemon_scope(&daemon);
+    capture_claim(&daemon, &own, "8082");
+    let summary = expect_ok(daemon.get("/summary"));
+    assert_eq!(summary["totals"]["facts_total"], json!(1), "{summary}");
+    assert_eq!(summary["totals"]["pending_review"], json!(0), "{summary}");
+    assert_eq!(summary["totals"]["pending_reviews"], json!(0), "{summary}");
+    assert_eq!(
+        summary["totals"]["pending_reviews_by_kind"],
+        json!({}),
+        "nothing waiting is an empty object: {summary}"
+    );
+}

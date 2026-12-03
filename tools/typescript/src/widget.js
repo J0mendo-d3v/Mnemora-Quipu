@@ -81,7 +81,18 @@ export function formatWidget(summary) {
   } else {
     lines.push(`facts ${facts} · nodes ${nodes} · edges ${edges}`);
     if (typeof totals.pending_reviews === "number") {
-      lines.push(`review ${totals.pending_reviews} pending`);
+      // S13 queue composition: the daemon counts the pending queue by kind, so
+      // the line names what waits. An older daemon sends no map and the plain
+      // count stays.
+      const byKind = totals.pending_reviews_by_kind ?? {};
+      const kinds = Object.keys(byKind)
+        .sort()
+        .map((kind) => `${kind} ${byKind[kind]}`);
+      lines.push(
+        kinds.length > 0
+          ? `review ${totals.pending_reviews} pending · ${kinds.join(", ")}`
+          : `review ${totals.pending_reviews} pending`,
+      );
     }
   }
   lines.push(`sync ${formatAge(summary?.last_sync?.age_seconds)}`);

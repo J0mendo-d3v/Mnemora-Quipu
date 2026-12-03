@@ -45,6 +45,7 @@ fn summary_totals_shape_matches_the_frozen_contract() {
         "by_lang",
         "stale_count",
         "pending_review",
+        "pending_reviews_by_kind",
         "facts",
         "nodes",
         "edges",

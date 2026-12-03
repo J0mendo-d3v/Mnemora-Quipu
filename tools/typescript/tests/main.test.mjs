@@ -1133,3 +1133,17 @@ test("(34) quipu_review forwards the status filter and leaves today's list body 
   );
   assert.deepEqual(JSON.parse(reviewCalls().at(-1).body), { action: "list", status: "approved" });
 });
+
+// R5/S13+S14: the daemon payload grew a queue composition and a scope origin,
+// so the two tool descriptions that present those payloads mention them — a
+// reader learns the field exists without opening the daemon's handler.
+test("(35) the brief and status descriptions name the queue composition and the scope origin", (t) => {
+  const { host } = boot(t);
+
+  const brief = host.tools.get("quipu_brief");
+  assert.match(brief.description, /per kind/i, "quipu_brief presents the pending queue by kind");
+
+  const status = host.tools.get("quipu_status");
+  assert.match(status.description, /origin/i, "quipu_status presents the scope origin");
+  assert.match(status.description, /named|daemon default/i, "the origin says which of the two it was");
+});

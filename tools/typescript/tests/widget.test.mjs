@@ -192,3 +192,19 @@ test("the chip never pulses outside the online state", (t) => {
     assert.deepEqual(statuses, [], `${state} paints no pulse`);
   }
 });
+
+// R5/S13: the review line carries the queue composition when the payload has it
+// (`/summary` totals `pending_reviews_by_kind`), and stays the plain count when
+// it does not — the daemon and the widget ship separately.
+test("the review line names the queue composition when the payload carries it", () => {
+  const composed = {
+    ...SUMMARY,
+    totals: { ...SUMMARY.totals, pending_reviews_by_kind: { fact_revalidation: 2 } },
+  };
+  assert.deepEqual(formatHealthWidget(composed, { state: HEALTH.ok, lastError: null }), [
+    "Mnemora Quipu · mnemora-quipu",
+    "facts 12 · nodes 34 · edges 56",
+    "review 2 pending · fact_revalidation 2",
+    "sync 2m ago",
+  ]);
+});
