@@ -679,6 +679,263 @@ fn lexical_returns_ranked_rows_within_budget() {
     store.close().expect("close");
 }
 
+/// Dogfood P2 (S3/D8, T10): a caller's term is a *keyword bag*, not a sentence.
+/// Every word must be present, but the words may appear anywhere, in any order:
+/// `machine learning embeddings retrieval` finds the fact that says "uses no
+/// machine learning and no embeddings: retrieval is FTS5 ..." because all four
+/// words are in it.
+///
+/// The FTS5 index and the fact branch were never the break (`machine learning`
+/// matched that same fact); wrapping the whole term in ONE phrase turned every
+/// word after the first into a contiguity requirement, so a keyword bag found
+/// nothing. This test is the rule: all words required (never OR), no contiguity
+/// requirement, and the contiguous shape that already worked still works.
+#[test]
+fn search_matches_a_keyword_bag_that_is_not_one_contiguous_phrase() {
+    let (_dir, store) = open_store();
+    let scope_row = scope_row_id(&store, &acme());
+
+    let sentence = "Mnemora Quipu uses no machine learning and no embeddings: \
+                    retrieval is FTS5 plus graph traversal fused with RRF, entity \
+                    resolution is fully deterministic, and ambiguity goes to a \
+                    human-reviewed queue.";
+    let subject = insert_node(&store, scope_row, "Mnemora Quipu");
+    let fact = insert_fact(&store, scope_row, subject, None, Some(sentence), "active");
+    // Shares two of the four words and is missing two: an AND query finds the
+    // full sentence fact and never this one, so the shape cannot be an OR.
+    let partial = insert_fact(
+        &store,
+        scope_row,
+        subject,
+        None,
+        Some("Quipu keeps machine learning out of the ranking"),
+        "active",
+    );
+
+    let budget = Budget::default();
+    let keyword_bag = lexical(&store, scope_row, "machine learning embeddings retrieval", &budget);
+    assert_eq!(
+        ids(&keyword_bag),
+        vec![HitKey {
+            kind: HitKind::Fact,
+            id: fact
+        }],
+        "every keyword is present in the fact and none is contiguous with the next"
+    );
+
+    // Same words, opposite order: a keyword bag has no reading direction.
+    assert_eq!(
+        ids(&lexical(
+            &store,
+            scope_row,
+            "retrieval embeddings learning machine",
+            &budget
+        )),
+        vec![HitKey {
+            kind: HitKind::Fact,
+            id: fact
+        }],
+        "word order must not decide the result"
+    );
+
+    // The whole pipeline, not just the lexical stage: the fact is a result row
+    // with its stored sentence as the preview.
+    let report = store
+        .write(|tx| {
+            query::search(
+                tx,
+                scope_row,
+                &budget,
+                "machine learning embeddings retrieval",
+            )
+        })
+        .expect("search");
+    assert_eq!(
+        report.rows.iter().map(|row| row.key).collect::<Vec<_>>(),
+        vec![HitKey {
+            kind: HitKind::Fact,
+            id: fact
+        }],
+        "the daemon-visible page carries the fact: {:?}",
+        report.rows
+    );
+    assert_eq!(
+        report.rows[0].label,
+        sentence
+            .chars()
+            .take(query::consts::PREVIEW_CHARS)
+            .collect::<String>(),
+        "the row previews the stored sentence (D28-P1)"
+    );
+    assert!(
+        !report.rows.iter().any(|row| row.key
+            == HitKey {
+                kind: HitKind::Fact,
+                id: partial
+            }),
+        "a fact missing any keyword is not a result (AND, never OR)"
+    );
+
+    // PRESERVE: the contiguous shape that already matched still matches.
+    assert_eq!(
+        ids(&lexical(
+            &store,
+            scope_row,
+            "no machine learning and no embeddings",
+            &budget
+        )),
+        vec![HitKey {
+            kind: HitKind::Fact,
+            id: fact
+        }],
+        "a contiguous run of words is still one match"
+    );
+    store.close().expect("close");
+}
+
+/// The second dogfood case, same root cause and not a lifecycle filter: a fact
+/// captured a minute before the search carried every word of the term the
+/// caller then typed, scattered and in another order — `/summary and /status
+/// must honor a caller-named canonical scope ...` against the term
+/// `caller-named canonical scope summary status`. A `candidate` fact is
+/// retrievable by design: `LEXICAL_SQL` excludes only `expired` freshness and
+/// invalidated/superseded rows (D25 "no auto-delete"), so this was the phrase
+/// shape, not the fact's lifecycle state.
+#[test]
+fn search_matches_a_freshly_captured_fact_whose_words_are_scattered() {
+    let (_dir, store) = open_store();
+    let scope_row = scope_row_id(&store, &acme());
+
+    let subject = insert_node(&store, scope_row, "quipu_brief");
+    let fact = insert_fact(
+        &store,
+        scope_row,
+        subject,
+        None,
+        Some(
+            "Unit P1 decision: /summary and /status must honor a caller-named canonical \
+             scope (via existing scope_for); the extension merges the session scope into \
+             them; an unnamed call keeps the daemon's own scope.",
+        ),
+        "active",
+    );
+    // The capture default, asserted rather than assumed: a new fact is a
+    // candidate with active freshness, and retrieval serves it.
+    let (lifecycle, freshness): (String, String) = store
+        .with_connection(|conn| {
+            conn.query_row(
+                "SELECT lifecycle_state, derived_freshness FROM mq_facts WHERE id = ?1",
+                params![fact],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+        })
+        .expect("read fact state");
+    assert_eq!(
+        (lifecycle.as_str(), freshness.as_str()),
+        ("candidate", "active"),
+        "a fresh capture is a searchable candidate"
+    );
+
+    let budget = Budget::default();
+    assert_eq!(
+        ids(&lexical(
+            &store,
+            scope_row,
+            "caller-named canonical scope summary status",
+            &budget
+        )),
+        vec![HitKey {
+            kind: HitKind::Fact,
+            id: fact
+        }],
+        "the words exist in the fact, so the term must find it"
+    );
+    assert_eq!(
+        ids(&lexical(&store, scope_row, "caller-named canonical", &budget)),
+        vec![HitKey {
+            kind: HitKind::Fact,
+            id: fact
+        }],
+        "the contiguous pair is still one match"
+    );
+    store.close().expect("close");
+}
+
+/// The word rule behind the fix, asserted on its own: words shorter than 3
+/// characters have no trigrams at all, so they are dropped instead of zeroing
+/// the whole term, and FTS5 operator words in a term stay data — `auth OR node`
+/// is `auth AND node`, never a union (D28-P4: no `LIKE` widening, no syntax).
+#[test]
+fn search_ands_words_drops_sub_trigram_words_and_keeps_operators_as_data() {
+    let (_dir, store) = open_store();
+    let scope_row = scope_row_id(&store, &acme());
+    let subject = insert_node(&store, scope_row, "hub");
+
+    let auth_only = insert_fact(
+        &store,
+        scope_row,
+        subject,
+        None,
+        Some("auth service signs"),
+        "active",
+    );
+    let node_only = insert_fact(
+        &store,
+        scope_row,
+        subject,
+        None,
+        Some("node contract drifts"),
+        "active",
+    );
+    let both = insert_fact(&store, scope_row, subject, None, Some("auth node pair"), "active");
+    let budget = Budget::default();
+
+    // The operator word is a word: it neither widens the term into a union nor
+    // is it a matchable phrase, so only the row holding both words survives.
+    assert_eq!(
+        ids(&lexical(&store, scope_row, "auth OR node", &budget)),
+        vec![HitKey {
+            kind: HitKind::Fact,
+            id: both
+        }],
+        "OR in a term is data, so a single-word row is not returned"
+    );
+    let page = ids(&lexical(&store, scope_row, "auth OR node", &budget));
+    assert!(
+        !page.contains(&HitKey {
+            kind: HitKind::Fact,
+            id: auth_only
+        }) && !page.contains(&HitKey {
+            kind: HitKind::Fact,
+            id: node_only
+        }),
+        "neither single-word row leaks into the page: {page:?}"
+    );
+
+    // A 2-character word carries no trigrams: dropped, not fatal.
+    let mut found: Vec<i64> = lexical(&store, scope_row, "auth of", &budget)
+        .iter()
+        .filter(|hit| hit.key.kind == HitKind::Fact)
+        .map(|hit| hit.key.id)
+        .collect();
+    found.sort_unstable();
+    let mut expected = vec![auth_only, both];
+    expected.sort_unstable();
+    assert_eq!(
+        found, expected,
+        "a sub-trigram word is dropped instead of zeroing the term"
+    );
+
+    // A term made only of such words still matches nothing, never everything.
+    for short in ["of", "a b c", "  "] {
+        assert!(
+            lexical(&store, scope_row, short, &budget).is_empty(),
+            "term {short:?} has no trigram and matches nothing"
+        );
+    }
+    store.close().expect("close");
+}
+
 // ---------------------------------------------------------------------------
 // graph expansion
 // ---------------------------------------------------------------------------

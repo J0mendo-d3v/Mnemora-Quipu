@@ -22,6 +22,18 @@ const str = (description) => ({ type: "string", description });
 const int = (description) => ({ type: "integer", description });
 const strings = (description) => ({ type: "array", items: { type: "string" }, description });
 
+/**
+ * The standard scope argument (unit P1): a caller-named scope always wins, and
+ * an unnamed call is served for the session/project scope the client merges at
+ * its single choke point or — with nothing resolved — the daemon's own scope.
+ * The old text claimed the canonical scope outright, which stopped being true
+ * when brief and status started honouring a named one.
+ */
+const SCOPE = Object.freeze({
+  type: "string",
+  description: "Scope id; defaults to the session/project scope or the daemon's canonical scope.",
+});
+
 const params = (properties, required) => ({
   type: "object",
   properties,
@@ -63,7 +75,9 @@ export const TOOL_SPECS = [
     name: "quipu_brief",
     label: "Quipu Brief",
     description: "Scope brief: graph totals, freshness and pending reviews. No raw content.",
-    parameters: params({ max_bytes: BUDGET }),
+    // `scope` needs no extra wiring: the args bag IS the `/summary` query, and
+    // the client merges the session scope only when none was named.
+    parameters: params({ scope: SCOPE, max_bytes: BUDGET }),
     run: (client, args) => client.summary(args),
   },
   {
@@ -77,7 +91,7 @@ export const TOOL_SPECS = [
         where: str("Where it came from (path, doc section, session)."),
         evidence: strings("Evidence refs: source locators or Engram observation ids."),
         operation_id: str("Idempotency key; retrying the same id never duplicates."),
-        scope: str("Scope id; defaults to the daemon's canonical scope."),
+        scope: SCOPE,
       },
       ["text"],
     ),
@@ -100,7 +114,7 @@ export const TOOL_SPECS = [
         target_symbol: str("Target code symbol by qualified name (e.g. plan_sync or Request.query)."),
         relation: { type: "string", enum: BRIDGE_RELATIONS, description: "Frozen bridge vocabulary." },
         justification: str("Why the edge holds."),
-        scope: str("Scope id; defaults to the daemon's canonical scope."),
+        scope: SCOPE,
       },
       ["relation"],
     ),
@@ -120,6 +134,7 @@ export const TOOL_SPECS = [
           description: "Restrict to these kinds.",
         },
         limit: int("Max preview rows."),
+        scope: SCOPE,
         max_bytes: BUDGET,
       },
       ["query"],
@@ -147,7 +162,7 @@ export const TOOL_SPECS = [
     parameters: params(
       {
         fact_id: int("Fact id to trace."),
-        scope: str("Scope id; defaults to the daemon's canonical scope."),
+        scope: SCOPE,
         max_bytes: BUDGET,
       },
       ["fact_id"],
@@ -192,7 +207,7 @@ export const TOOL_SPECS = [
     label: "Quipu Sync",
     description: "Sync the code graph and external evidence (filesystem-first, D13).",
     parameters: params({
-      scope: str("Scope id; defaults to the daemon's canonical scope."),
+      scope: SCOPE,
       paths: strings("Only these paths."),
       mode: { type: "string", enum: ["incremental", "full"], default: "incremental", description: "Sync mode." },
     }),
@@ -203,7 +218,9 @@ export const TOOL_SPECS = [
     name: "quipu_status",
     label: "Quipu Status",
     description: "Daemon health, canonical scope, database path and model version.",
-    parameters: params({ max_bytes: BUDGET }),
+    // A named `scope` is what makes the answer this project's, not whichever
+    // scope the daemon resolved for itself (unit P1).
+    parameters: params({ scope: SCOPE, max_bytes: BUDGET }),
     run: (client, args) => client.status(args),
   },
   {

@@ -11,7 +11,9 @@
 //!
 //! 1. [`lexical`] — one FTS5 `MATCH` per indexed graph, unioned with a kind
 //!    label and ranked by `bm25()`. Migration 008 owns the three indexes and
-//!    their column-scoped triggers; this module only reads them.
+//!    their column-scoped triggers; this module only reads them. A caller's
+//!    term is a keyword bag: its words are ANDed, quoted one by one, and never
+//!    required to be contiguous (see [`match_pattern`]).
 //! 2. [`graph_neighbors`] — bounded breadth-first expansion from the strongest
 //!    lexical node hits over the fresh edges of `mq_edges` (depth guard plus
 //!    the D13 1000-row cap).
@@ -566,18 +568,37 @@ fn access_timestamps(conn: &Connection, fact_id: i64) -> rusqlite::Result<Vec<St
 
 /// The FTS5 `MATCH` pattern for a user term.
 ///
-/// The term is always a quoted phrase, so FTS5 operators in user text (`NOT`,
-/// `OR`, `*`, `:`, ...) can never change the query shape — a search term is data,
-/// never syntax. With the trigram tokenizer a phrase means "this substring", and
-/// a term shorter than 3 characters has no trigrams at all, so it matches
-/// nothing (rather than silently degrading into a `LIKE` scan, D28-P4).
+/// A term is a **keyword bag**: its words are ANDed, so every word must be
+/// present, but the words may appear anywhere and in any order. Each word is
+/// quoted on its own, so FTS5 operators in user text (`NOT`, `OR`, `*`, `:`, ...)
+/// can never change the query shape — a word is data, never syntax — while `AND`
+/// is the one shape this function adds. With the trigram tokenizer a quoted word
+/// means "this substring", so `caller-named` finds "the caller-named scope".
+///
+/// One phrase over the whole term is *not* the same query: it demands the words
+/// be contiguous, which a keyword search never asked for (`machine learning
+/// embeddings retrieval` then finds nothing in the fact that holds all four
+/// words). Every contiguous run is also a word-wise match, so the wordwise shape
+/// covers the phrase case as well.
+///
+/// A word shorter than 3 characters has no trigrams at all, so the index has
+/// nothing to say about it: it is dropped instead of zeroing the whole term
+/// (kept, it would make every such term match nothing — the false negative this
+/// rule exists to avoid). A term whose every word is that short matches nothing
+/// (rather than silently degrading into a `LIKE` scan, D28-P4).
 fn match_pattern(term: &str) -> Option<String> {
-    let cleaned: String = term.chars().filter(|ch| *ch != '"').collect();
-    let trimmed = cleaned.trim();
-    if trimmed.chars().count() < 3 {
+    let mut words: Vec<String> = Vec::new();
+    for word in term.split_whitespace() {
+        let cleaned: String = word.chars().filter(|ch| *ch != '"').collect();
+        if cleaned.chars().count() < 3 {
+            continue;
+        }
+        words.push(format!("\"{cleaned}\""));
+    }
+    if words.is_empty() {
         return None;
     }
-    Some(format!("\"{trimmed}\""))
+    Some(words.join(" AND "))
 }
 
 /// D28-P1/P5 preview: at most [`consts::PREVIEW_CHARS`] **characters** — never
