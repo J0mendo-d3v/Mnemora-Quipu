@@ -2153,6 +2153,157 @@ fn review_decision_moves_the_fact_it_is_about() {
 }
 
 // ---------------------------------------------------------------------------
+// The review list filters by status (unit R3, S11)
+// ---------------------------------------------------------------------------
+
+/// Capture two contradictory claims about `subject` in `scope` and return the
+/// id of the `fact_revalidation` candidate the contradiction queues. A fresh
+/// subject keeps each call independent of the candidates the others made.
+fn contradictory_candidate(daemon: &Daemon, scope: &str, subject: &str) -> i64 {
+    let claim = |object: &str| {
+        expect_ok(daemon.post(
+            "/capture",
+            json!({
+                "scope": scope,
+                "text": format!("{subject} listens on {object}"),
+                "node": subject,
+                "predicate": "listens_on",
+                "object": object,
+                "evidence": [{"source_type": "file", "uri": "src/review.rs", "locator": "L1"}],
+            }),
+        ))
+    };
+    let first = claim("8081");
+    assert_eq!(first["class"], json!("complementary"), "{first}");
+    let second = claim("9091");
+    assert_eq!(second["class"], json!("contradictory"), "{second}");
+    second["review_candidate_id"]
+        .as_i64()
+        .expect("a contradictory capture queues a candidate")
+}
+
+/// One `POST /review {action:list}` in `scope` with an optional filter: the
+/// `rows` it returns (the T9 panel array; `candidates` is its alias).
+fn review_list_rows(daemon: &Daemon, scope: &str, filter: Value) -> Vec<Value> {
+    let mut body = json!({"scope": scope, "action": "list"});
+    if let Value::Object(filter) = filter {
+        for (key, value) in filter {
+            body[key] = value;
+        }
+    }
+    let listed = expect_ok(daemon.post("/review", body));
+    assert_eq!(listed["candidates"], listed["rows"], "rows aliases candidates: {listed}");
+    listed["rows"].as_array().expect("rows array").clone()
+}
+
+fn row_ids(rows: &[Value]) -> Vec<i64> {
+    rows.iter()
+        .map(|row| row["id"].as_i64().expect("row id"))
+        .collect()
+}
+
+/// R3/S11: the review queue's `status` filter (cheap improvements 3+6) shows
+/// the reviewer past decisions. The default is untouched — a body with no
+/// `status` is the pending queue byte for byte — and a named status serves the
+/// decided rows in the same candidate shape, ANDed with an optional `kind`.
+#[test]
+fn review_list_filters_by_status_with_pending_as_the_default() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let daemon = Daemon::spawn(temp.path());
+    let scope = named_scope("review-status");
+
+    // Three contradictions queue three candidates; one is approved, one is
+    // dismissed, and the third stays pending, so every status has a row and
+    // no filter can pass by returning everything.
+    let approved = contradictory_candidate(&daemon, &scope, "Status Approved Marker");
+    let dismissed = contradictory_candidate(&daemon, &scope, "Status Dismissed Marker");
+    let pending = contradictory_candidate(&daemon, &scope, "Status Pending Marker");
+    for (id, decision, stored) in [
+        (approved, "approve", "approved"),
+        (dismissed, "dismiss", "dismissed"),
+    ] {
+        let decided = expect_ok(daemon.post(
+            "/review",
+            json!({"scope": scope, "kind": "fact_revalidation", "id": id, "decision": decision}),
+        ));
+        assert_eq!(decided["candidate"]["status"], json!(stored), "{decided}");
+    }
+
+    // Default (no `status`) is today's pending queue, unchanged.
+    let default_rows = review_list_rows(&daemon, &scope, json!({}));
+    assert_eq!(row_ids(&default_rows), vec![pending], "{default_rows:?}");
+    let pending_rows = review_list_rows(&daemon, &scope, json!({"status": "pending"}));
+    assert_eq!(pending_rows, default_rows, "an explicit pending is the default page");
+
+    // Decided rows come back with the same candidate shape; only the rows the
+    // filter names are added.
+    let approved_rows = review_list_rows(&daemon, &scope, json!({"status": "approved"}));
+    assert_eq!(row_ids(&approved_rows), vec![approved], "{approved_rows:?}");
+    assert_eq!(approved_rows[0]["status"], json!("approved"), "{approved_rows:?}");
+    assert!(
+        approved_rows[0]["decided_at"].as_str().is_some_and(|at| !at.is_empty()),
+        "a decided row keeps its decision: {approved_rows:?}"
+    );
+    let row_keys = |row: &Value| {
+        let mut keys: Vec<String> = row.as_object().expect("row object").keys().cloned().collect();
+        keys.sort();
+        keys
+    };
+    assert_eq!(
+        row_keys(&approved_rows[0]),
+        row_keys(&pending_rows[0]),
+        "a decided row carries the candidate fields a pending row does"
+    );
+
+    let dismissed_rows = review_list_rows(&daemon, &scope, json!({"status": "dismissed"}));
+    assert_eq!(row_ids(&dismissed_rows), vec![dismissed], "{dismissed_rows:?}");
+    // The approved candidate is not `rejected`: each stored status is its own page.
+    let rejected_rows = review_list_rows(&daemon, &scope, json!({"status": "rejected"}));
+    assert_eq!(rejected_rows, Vec::<Value>::new(), "{rejected_rows:?}");
+
+    // `kind` and `status` AND instead of replacing one another.
+    let both = review_list_rows(
+        &daemon,
+        &scope,
+        json!({"kind": "fact_revalidation", "status": "approved"}),
+    );
+    assert_eq!(row_ids(&both), vec![approved], "{both:?}");
+    let other_kind = review_list_rows(
+        &daemon,
+        &scope,
+        json!({"kind": "no_such_kind", "status": "approved"}),
+    );
+    assert_eq!(other_kind, Vec::<Value>::new(), "{other_kind:?}");
+}
+
+/// R3/S11 + S10: a `status` outside the four stored values is a `400` that
+/// names the value it got and the four it accepts, so the caller fixes the
+/// request without reading the handler.
+#[test]
+fn review_list_refuses_an_unknown_status_by_name() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let daemon = Daemon::spawn(temp.path());
+    let scope = named_scope("review-status-bad");
+
+    let (status, error) = daemon.post(
+        "/review",
+        json!({"scope": scope, "action": "list", "status": "archived"}),
+    );
+    assert_eq!(status, 400, "{error}");
+    let message = error["error"].as_str().expect("error message");
+    assert!(
+        message.contains("archived"),
+        "the body names the value it rejected: {error}"
+    );
+    for valid in ["pending", "approved", "rejected", "dismissed"] {
+        assert!(
+            message.contains(valid),
+            "the body names the valid option {valid}: {error}"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
 // 400 bodies a non-code-reader can act on (unit R2, S10)
 //
 // Every refusal names the value it got and the shape it wants, so the caller

@@ -1106,3 +1106,30 @@ test("(33) the chip never pulses while offline or degraded", async (t) => {
     assert.notEqual(host.status(STATUS_ID), PULSE_STATUS);
   }
 });
+
+test("(34) quipu_review forwards the status filter and leaves today's list body alone", async (t) => {
+  const { host, calls } = boot(t);
+  const review = host.tools.get("quipu_review");
+  const reviewCalls = () => calls.filter((call) => call.url.endsWith("/review"));
+
+  // R3/S11: the param is advertised, or the harness never offers it to a caller.
+  const status = review.parameters.properties.status;
+  assert.deepEqual(status?.enum, ["pending", "approved", "rejected", "dismissed"], "the four stored statuses");
+  assert.match(status.description, /pending/i, "the param says what the default is");
+  assert.match(review.description, /pending/i, "the tool description mentions the filter");
+
+  // PRESERVE: a filter-less list is today's request body, unchanged.
+  await review.execute("call-review-default", { action: "list" }, undefined, undefined, host.ctx);
+  assert.deepEqual(JSON.parse(reviewCalls().at(-1).body), { action: "list" });
+
+  // A named status travels to the daemon's list arm as its `status` field
+  // (crates/daemon/src/api.rs `requested_status`), next to any `kind`.
+  await review.execute(
+    "call-review-status",
+    { action: "list", status: "approved" },
+    undefined,
+    undefined,
+    host.ctx,
+  );
+  assert.deepEqual(JSON.parse(reviewCalls().at(-1).body), { action: "list", status: "approved" });
+});

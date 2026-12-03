@@ -174,13 +174,21 @@ export const TOOL_SPECS = [
   {
     name: "quipu_review",
     label: "Quipu Review",
-    description: "List, accept or reject typed review candidates (never auto-merges).",
+    description: "List typed review candidates (never auto-merges); status defaults to pending.",
+    // The args bag IS the `/review` body (`client.review(args)`), so `kind` and
+    // `status` travel to the daemon's list filter exactly as given (R3/S11).
     parameters: params({
       action: {
         type: "string",
         enum: ["list", "accept", "reject"],
         default: "list",
         description: "Queue action.",
+      },
+      status: {
+        type: "string",
+        enum: ["pending", "approved", "rejected", "dismissed"],
+        default: "pending",
+        description: "List filter: pending queue or past decisions.",
       },
       candidate_id: int("Candidate id for accept/reject."),
       note: str("Decision note."),

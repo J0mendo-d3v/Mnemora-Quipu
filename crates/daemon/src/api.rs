@@ -2206,6 +2206,25 @@ fn jobs_run(request: &Request, state: &DaemonState) -> Result<Value, ApiError> {
 // POST /review (typed candidates + T9 lifecycle routing)
 // ---------------------------------------------------------------------------
 
+/// The review list's `status` filter (R3/S11): `pending` when the body names
+/// none, so a filter-less list stays today's queue byte for byte. A value
+/// outside the four stored `mq_review_candidates.status` values is a `400`
+/// naming it and the options.
+fn requested_status(body: &Value) -> Result<String, ApiError> {
+    let Some(raw) = string_field(body, "status") else {
+        return Ok("pending".to_owned());
+    };
+    if matches!(
+        raw.as_str(),
+        "pending" | "approved" | "rejected" | "dismissed"
+    ) {
+        return Ok(raw);
+    }
+    Err(ApiError::BadRequest(format!(
+        "unknown status {raw:?} (pending|approved|rejected|dismissed)"
+    )))
+}
+
 fn review(request: &Request, state: &DaemonState) -> Result<Value, ApiError> {
     let body = request.json().map_err(ApiError::BadRequest)?;
     let scope = scope_for(request, Some(&body), state)?;
@@ -2278,20 +2297,24 @@ fn review(request: &Request, state: &DaemonState) -> Result<Value, ApiError> {
         }));
     }
 
-    // List the pending queue (optionally filtered by kind). This is the T9
+    // List the queue (optionally filtered by kind and status). This is the T9
     // panel/gateway shape; a typed kind other than "lifecycle" is accepted.
+    // `status` defaults to `pending`, which is the queue a reviewer works
+    // through; naming a decided status shows those past decisions instead
+    // (R3/S11), and kind+status AND.
+    let status = requested_status(&body)?;
     let canonical = scope.to_string();
     let candidates: Vec<Value> = state.store.with_connection(|conn| {
         let mut statement = conn.prepare(
             "SELECT id, kind, status, provenance, payload_json, proposed_a, proposed_b,
                     reason, created_at, decided_at, decided_by
              FROM mq_review_candidates
-             WHERE scope_id = ?1 AND status = 'pending'
-               AND (?2 IS NULL OR kind = ?2)
+             WHERE scope_id = ?1 AND status = ?2
+               AND (?3 IS NULL OR kind = ?3)
              ORDER BY id",
         )?;
         let rows = statement
-            .query_map(params![canonical, kind], |row| {
+            .query_map(params![canonical, status, kind], |row| {
                 let proposed_a: Option<String> = row.get(5)?;
                 let reason: Option<String> = row.get(7)?;
                 let kind: String = row.get(1)?;
