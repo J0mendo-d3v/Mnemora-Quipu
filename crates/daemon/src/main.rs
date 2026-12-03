@@ -25,6 +25,15 @@
 //!   process that owns this data directory's database, which is the file a
 //!   restore replaces, so a daemon serving another data dir on any port never
 //!   blocks a restore and one on another port is never missed.
+//! - `bind-scope <scope> --project <engram-project> [--force] [--data-dir DIR]
+//!   — the human-curated writer for `mq_scope_bindings` (D15/S17): it maps a
+//!   canonical scope id to the Engram project the promotion pipeline looks up,
+//!   so promotion stops returning nothing for a scope nobody bound. A project
+//!   already bound to another scope needs `--force` (an accidental second scope
+//!   would move every promoted ref), and the write is refused while the daemon
+//!   recorded in that data directory's pidfile answers (`stop` it first — the
+//!   store is single-writer SQLite). `--show <scope>` is the read half: it
+//!   prints the scope's active bindings and writes nothing.
 //! - `doctor [--data-dir DIR] [--json]` — the same diagnostic payload as
 //!   `GET /doctor`; exit 0 when no check fails, 1 otherwise.
 //! - `service [--port N] [--bind ADDR] [--data-dir DIR] [--log-level L]
@@ -82,7 +91,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use engine::scope::ConfigBindings;
-use engine::store::{Store, backup as store_backup};
+use engine::store::{Store, backup as store_backup, scope_bindings};
 use serde_json::{Value, json};
 
 /// Contract default port (PA10).
@@ -436,6 +445,8 @@ fn usage() -> &'static str {
      \x20 mnemora logs [-f] [--data-dir DIR]\n\
      \x20 mnemora backup <path> [--force] [--data-dir DIR]\n\
      \x20 mnemora restore <path> [--verify-only] [--yes] [--data-dir DIR]\n\
+     \x20 mnemora bind-scope <scope> --project <engram-project> [--force] [--data-dir DIR]\n\
+     \x20 mnemora bind-scope --show <scope> [--data-dir DIR]\n\
      \x20 mnemora doctor [--data-dir DIR] [--json]\n\
      \x20 mnemora service [--port N] [--bind ADDR] [--data-dir DIR] [--log-level LEVEL] [--unit-path FILE]\n\
      \x20 mnemora service start|stop [--port N] [--bind ADDR] [--data-dir DIR] [--log-level LEVEL]\n\
@@ -453,6 +464,10 @@ fn usage() -> &'static str {
      \x20 --force         replace an existing backup file (backup)\n\
      \x20 --verify-only   print the verification report and install nothing (restore)\n\
      \x20 --yes           replace the installed database (restore)\n\
+     bind-scope flags:\n\
+     \x20 --project P     Engram project this scope is bound to (required to write)\n\
+     \x20 --force         rebind a project that is already bound to another scope\n\
+     \x20 --show SCOPE    print the active bindings of SCOPE and write nothing\n\
      doctor flags:\n\
      \x20 --json          print the raw `GET /doctor` payload instead of a summary\n\
      service (systemd --user):\n\
@@ -501,7 +516,7 @@ fn parse_args(args: &[String]) -> Result<(BTreeMap<String, String>, Vec<String>)
         };
         match name.as_str() {
             "--port" | "--bind" | "--data-dir" | "--mnemora-url" | "--log-level"
-            | "--unit-path" => {
+            | "--unit-path" | "--project" | "--show" => {
                 let value = match inline {
                     Some(value) => value,
                     None => {
@@ -548,6 +563,7 @@ fn dispatch(args: Vec<String>) -> Result<i32, String> {
         Some("logs") => cmd_logs(parse_flags(&args[1..])?),
         Some("backup") => cmd_backup(&args[1..]),
         Some("restore") => cmd_restore(&args[1..]),
+        Some("bind-scope") => cmd_bind_scope(&args[1..]),
         Some("doctor") => cmd_doctor(parse_flags(&args[1..])?),
         Some("service") => cmd_service(&args[1..]),
         Some("--version") | Some("-V") | Some("version") => {
@@ -1107,6 +1123,96 @@ fn cmd_restore(args: &[String]) -> Result<i32, String> {
         paths.db_path.display(),
         report.bytes
     );
+    Ok(0)
+}
+
+/// One canonical scope id, or the S10 refusal: the rejected value plus the
+/// shape it expected (D10 fail-closed — nothing is normalized or guessed, so
+/// `bind-scope` can never write a scope no resolver would produce).
+fn parse_scope_id(raw: &str) -> Result<engine::scope::ScopeId, String> {
+    raw.parse()
+        .map_err(|error: engine::scope::ScopeParseError| error.to_string())
+}
+
+/// `mnemora bind-scope <scope> --project <engram-project> [--force]`: the
+/// human-curated writer for `mq_scope_bindings` (S17/D15).
+///
+/// `--show <scope>` is the read half: it prints that scope's active bindings and
+/// writes nothing. Everything the request itself decides (the scope id, the
+/// project name) is validated before the store is opened, so a bad request
+/// leaves no trace; the write then needs an existing installation and a data
+/// directory whose daemon is not answering (single-writer SQLite).
+fn cmd_bind_scope(args: &[String]) -> Result<i32, String> {
+    let (flags, positionals) = parse_args(args)?;
+    let paths = paths_for(data_dir_flag(&flags)?);
+    if let Some(raw) = flags.get("--show") {
+        if let Some(extra) = positionals.first() {
+            return Err(format!(
+                "unexpected extra argument {extra:?} (see mnemora --help)"
+            ));
+        }
+        let scope = parse_scope_id(raw)?;
+        require_installed_db(&paths.db_path, "read bindings from")?;
+        let store = Store::open(&paths.db_path)
+            .map_err(|error| format!("cannot open {}: {error}", paths.db_path.display()))?;
+        let projects = store
+            .with_connection(|conn| scope_bindings::active_bindings(conn, &scope))
+            .map_err(|error| format!("cannot read the bindings of {scope}: {error}"))?;
+        if projects.is_empty() {
+            println!("{scope}: no bindings");
+        }
+        for project in projects {
+            println!("{scope}: engram {project}");
+        }
+        return Ok(0);
+    }
+    let scope = match positionals.as_slice() {
+        [raw] => parse_scope_id(raw)?,
+        [] => return Err("bind-scope needs a scope id (see mnemora --help)".to_owned()),
+        [_, extra, ..] => {
+            return Err(format!(
+                "unexpected extra argument {extra:?} (see mnemora --help)"
+            ));
+        }
+    };
+    let Some(project) = flags.get("--project") else {
+        return Err(
+            "bind-scope needs --project <engram-project> (see mnemora --help)".to_owned(),
+        );
+    };
+    // D15 fail-closed: an empty name is not an Engram project, and binding it
+    // would be exactly the invented binding the table exists to prevent.
+    if project.trim().is_empty() {
+        return Err(
+            "bind-scope needs a non-empty --project <engram-project> (see mnemora --help)"
+                .to_owned(),
+        );
+    }
+    require_installed_db(&paths.db_path, "bind a scope in")?;
+    refuse_while_running(&paths)?;
+    let canonical = scope.to_string();
+    let store = Store::open(&paths.db_path)
+        .map_err(|error| format!("cannot open {}: {error}", paths.db_path.display()))?;
+    let current = store
+        .with_connection(|conn| {
+            scope_bindings::find_binding(conn, scope_bindings::ENGRAM_SCOPE_KIND, project)
+        })
+        .map_err(|error| format!("cannot read the current binding of {project:?}: {error}"))?;
+    // Re-binding the pair that is already active changes nothing, so it needs no
+    // consent; moving a live project to another scope overwrites a human
+    // decision and does.
+    if let Some(bound) = current
+        && bound != canonical
+        && !flags.contains_key("force")
+    {
+        return Err(format!(
+            "engram project {project:?} is already bound to {bound}; pass --force to rebind it to {canonical}"
+        ));
+    }
+    store
+        .write(|tx| scope_bindings::bind(tx, &scope, project))
+        .map_err(|error| format!("cannot bind {canonical} to {project:?}: {error}"))?;
+    println!("bound {canonical} to engram {project}");
     Ok(0)
 }
 

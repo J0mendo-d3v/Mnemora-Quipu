@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use common::{Daemon, expect_ok};
 use engine::store::Store;
+use engine::store::scope_bindings::find_binding;
 use rusqlite::params;
 use serde_json::Value;
 
@@ -309,6 +310,13 @@ fn doctor_cli_exits_nonzero_when_a_check_fails() {
     assert_eq!(migrations["status"], "fail", "{migrations}");
 }
 
+/// A canonical scope id for the binding tests (`<project>@<8 lowercase hex>`).
+const BIND_SCOPE: &str = "bindtest@0123abcd";
+/// A second canonical scope id, used for the `--force` rebind.
+const BIND_SCOPE_OTHER: &str = "otherscope@feedbeef";
+/// The Engram project both scopes fight over.
+const ENGRAM_PROJECT: &str = "engram-project";
+
 /// One scope row through the store's write channel.
 fn seed_scope(store: &Store) -> i64 {
     store
@@ -587,6 +595,217 @@ fn restore_requires_yes_and_then_installs_the_backup() {
         .expect("count the installed scopes");
     assert_eq!(scopes, 1, "the install carries the backup's single scope");
     restored.close().expect("close the installed store");
+}
+
+/// S17 `mnemora bind-scope`: the human-curated writer for `mq_scope_bindings`.
+///
+/// The refusals come in the documented order: an unusable request never touches
+/// the store (no `--project`, a non-canonical scope id in the S10 shape), and a
+/// write against a data directory whose daemon answers is refused by the same
+/// pidfile probe `restore` uses — the store is single-writer SQLite.
+#[test]
+fn bind_scope_refuses_a_missing_project_a_bad_scope_and_a_running_daemon() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let data_dir = temp.path().join("data");
+    Store::open(data_dir.join("mnemora.db"))
+        .expect("open the install")
+        .close()
+        .expect("close the install");
+
+    let missing = mnemora(&data_dir, &["bind-scope", BIND_SCOPE]);
+    assert!(
+        !missing.status.success(),
+        "`bind-scope` without --project is refused: {missing:?}"
+    );
+    let stderr = String::from_utf8_lossy(&missing.stderr);
+    assert!(
+        stderr.contains("--project") && stderr.contains("bind-scope"),
+        "the refusal names the command and the missing flag: {stderr}"
+    );
+
+    let empty_project = mnemora(&data_dir, &["bind-scope", BIND_SCOPE, "--project", ""]);
+    assert!(
+        !empty_project.status.success(),
+        "an empty Engram project name is refused (D15 fail-closed): {empty_project:?}"
+    );
+    assert!(
+        String::from_utf8_lossy(&empty_project.stderr).contains("--project"),
+        "the refusal names the flag: {empty_project:?}"
+    );
+
+    let bad_scope = mnemora(
+        &data_dir,
+        &["bind-scope", "Mnemora-Quipu@318b177d", "--project", ENGRAM_PROJECT],
+    );
+    assert!(
+        !bad_scope.status.success(),
+        "a non-canonical scope id is refused: {bad_scope:?}"
+    );
+    let stderr = String::from_utf8_lossy(&bad_scope.stderr);
+    assert!(
+        stderr.contains("Mnemora-Quipu@318b177d")
+            && stderr.contains("<project>@<8 lowercase hex>"),
+        "the S10 refusal names the value and the shape: {stderr}"
+    );
+    assert_eq!(
+        binding_count(&data_dir.join("mnemora.db")),
+        0,
+        "the refusals wrote no binding"
+    );
+
+    // No install, no binding: like `backup`/`restore`, a wrong `--data-dir` is
+    // refused instead of becoming a database this command invents.
+    let missing_install = mnemora(
+        &temp.path().join("not-an-install"),
+        &["bind-scope", BIND_SCOPE, "--project", ENGRAM_PROJECT],
+    );
+    assert!(
+        !missing_install.status.success(),
+        "a wrong --data-dir is refused: {missing_install:?}"
+    );
+    assert!(
+        String::from_utf8_lossy(&missing_install.stderr).contains("no mnemora database"),
+        "the refusal names the missing database: {missing_install:?}"
+    );
+    assert!(
+        !temp.path().join("not-an-install").join("mnemora.db").exists(),
+        "the refusal created nothing"
+    );
+
+    // A real daemon owning that data directory: its pidfile names the process
+    // holding the database, so the write is refused while it answers.
+    let daemon = Daemon::spawn_at(&temp.path().join("runtime"));
+    let refused = mnemora(
+        &daemon.data_dir,
+        &["bind-scope", BIND_SCOPE, "--project", ENGRAM_PROJECT],
+    );
+    assert!(
+        !refused.status.success(),
+        "a running daemon refuses the write: {refused:?}"
+    );
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        stderr.contains("stop the daemon first"),
+        "the refusal says what to do: {stderr}"
+    );
+    assert!(
+        stderr.contains(&daemon.home.join("mnemora.pid").display().to_string()),
+        "the refusal names the pidfile it followed: {stderr}"
+    );
+    assert_eq!(
+        binding_count(&daemon.data_dir.join("mnemora.db")),
+        0,
+        "the refusal wrote no binding"
+    );
+}
+
+/// S17 `mnemora bind-scope`: the happy path, the read half `--show`, and the
+/// `--force` gate in front of an overwrite (D15: a human decides which scope
+/// owns an Engram project).
+#[test]
+fn bind_scope_writes_the_binding_and_show_reflects_it() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let data_dir = temp.path().join("data");
+    let db_path = data_dir.join("mnemora.db");
+    Store::open(&db_path)
+        .expect("open the install")
+        .close()
+        .expect("close the install");
+
+    let bound = mnemora(&data_dir, &["bind-scope", BIND_SCOPE, "--project", ENGRAM_PROJECT]);
+    assert!(bound.status.success(), "bind-scope: {bound:?}");
+    let stdout = String::from_utf8_lossy(&bound.stdout);
+    assert!(
+        stdout.contains(BIND_SCOPE) && stdout.contains(ENGRAM_PROJECT),
+        "the command reports the binding it wrote: {stdout}"
+    );
+
+    // The promotion reader the daemon uses resolves the project to that scope.
+    let store = Store::open(&db_path).expect("open the install");
+    let found = store
+        .with_connection(|conn| find_binding(conn, "engram", ENGRAM_PROJECT))
+        .expect("read the binding the pipeline reads");
+    assert_eq!(found.as_deref(), Some(BIND_SCOPE));
+
+    // `--show` is the read half: it prints the binding and writes nothing.
+    let shown = mnemora(&data_dir, &["bind-scope", "--show", BIND_SCOPE]);
+    assert!(shown.status.success(), "bind-scope --show: {shown:?}");
+    let stdout = String::from_utf8_lossy(&shown.stdout);
+    assert!(
+        stdout.contains(BIND_SCOPE) && stdout.contains(ENGRAM_PROJECT),
+        "--show reflects the binding: {stdout}"
+    );
+    let unbound = mnemora(&data_dir, &["bind-scope", "--show", BIND_SCOPE_OTHER]);
+    assert!(unbound.status.success(), "bind-scope --show: {unbound:?}");
+    assert!(
+        String::from_utf8_lossy(&unbound.stdout).contains("no bindings"),
+        "an unbound scope reports that it is unbound: {unbound:?}"
+    );
+
+    // Rebinding the project the promotion pipeline resolves needs `--force`: an
+    // accidental second scope would silently move every promoted ref.
+    let refused = mnemora(
+        &data_dir,
+        &["bind-scope", BIND_SCOPE_OTHER, "--project", ENGRAM_PROJECT],
+    );
+    assert!(
+        !refused.status.success(),
+        "an overwrite without --force is refused: {refused:?}"
+    );
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        stderr.contains("--force") && stderr.contains(BIND_SCOPE),
+        "the refusal names the flag and the current binding: {stderr}"
+    );
+    assert_eq!(
+        store
+            .with_connection(|conn| find_binding(conn, "engram", ENGRAM_PROJECT))
+            .expect("read the unchanged binding"),
+        Some(BIND_SCOPE.to_owned()),
+        "the refusal changed nothing"
+    );
+
+    let forced = mnemora(
+        &data_dir,
+        &[
+            "bind-scope",
+            BIND_SCOPE_OTHER,
+            "--project",
+            ENGRAM_PROJECT,
+            "--force",
+        ],
+    );
+    assert!(forced.status.success(), "bind-scope --force: {forced:?}");
+    assert_eq!(
+        store
+            .with_connection(|conn| find_binding(conn, "engram", ENGRAM_PROJECT))
+            .expect("read the rebound project"),
+        Some(BIND_SCOPE_OTHER.to_owned()),
+        "--force moved the project to the new scope"
+    );
+    let rebound_show = mnemora(&data_dir, &["bind-scope", "--show", BIND_SCOPE_OTHER]);
+    let stdout = String::from_utf8_lossy(&rebound_show.stdout);
+    assert!(
+        stdout.contains(BIND_SCOPE_OTHER) && stdout.contains(ENGRAM_PROJECT),
+        "--show reflects the rebound scope: {stdout}"
+    );
+    let superseded_show = mnemora(&data_dir, &["bind-scope", "--show", BIND_SCOPE]);
+    let stdout = String::from_utf8_lossy(&superseded_show.stdout);
+    assert!(
+        stdout.contains("no bindings"),
+        "the superseded scope is no longer bound: {stdout}"
+    );
+    store.close().expect("close the install");
+}
+
+/// Number of `mq_scope_bindings` rows in the database at `db_path`.
+fn binding_count(db_path: &Path) -> i64 {
+    let store = Store::open(db_path).expect("open the database");
+    let count = store
+        .read(|conn| conn.query_row("SELECT COUNT(*) FROM mq_scope_bindings", [], |row| row.get(0)))
+        .expect("count bindings");
+    store.close().expect("close the database");
+    count
 }
 
 /// (19) The level knob is real: an unknown `MNEMORA_LOG_LEVEL` fails before any
