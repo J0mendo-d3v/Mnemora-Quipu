@@ -65,9 +65,9 @@ pi list          # confirm it is configured
 ```
 
 `pi install` records the declaration in `~/.pi/agent/settings.json` (a `packages` entry) and a local source loads
-from that path without being copied, so nothing is written inside pi's own installation tree. The published form,
-`pi install npm:mnemora-quipu@0.1.0`, works only once the package is on npm; this repo has no publish step, so use
-the path form. Default target `http://127.0.0.1:7461`; override it with `MNEMORA_QUIPU_URL`.
+from that path without being copied, so nothing is written inside pi's own installation tree. There is no npm
+registry path and there never will be one — npm is not part of this project's distribution; the path form above is
+the form. Default target `http://127.0.0.1:7461`; override it with `MNEMORA_QUIPU_URL`.
 
 ## 4. First real use
 
