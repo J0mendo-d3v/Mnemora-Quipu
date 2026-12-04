@@ -28,16 +28,33 @@
 //!     fusion: a trigram-weak single-word hit is dropped when the gate is on,
 //!     absent config leaves the pre-gate page byte for byte, the floor is a
 //!     graded threshold, and the P2 keyword-bag queries are unchanged.
+//! 14. HSI-001/002 (hindsight adoption round 1, S1) — the token budget is spent
+//!     in **rank order**, so truncation hits the tail; one oversized fact skips
+//!     itself only and never evicts the shorter facts behind it;
+//! 15. HSI-003/004 — floor of one (nothing fits ⇒ the top-ranked fact, reported
+//!     over budget) and `max_tokens = 0` meaning "no facts", never "no
+//!     results";
+//! 16. HSI-005 — `truncated` is a budget verdict: true exactly when something
+//!     was discarded by budget, false when every ranked id reached the page;
+//! 17. HSI-006 (S2) — the provenance map is filled to its own token budget, and
+//!     a reference that did not fit is distinguishable from one that does not
+//!     exist;
+//! 18. HSI-007/008 (S3) — `cap_per_source` bounds each arm *before* fusion and
+//!     `cap = 0` (the default) is the byte-identical pre-cap fusion;
+//! 19. S5 — the `[retrieval]` keys of `RetrievalLimits` (config-driven budgets)
+//!     resolve with the documented defaults and lenient parsing.
 //!
 //! Contracts: `docs/plan.md` §2 (D8, D12, D25, D28), §4; `odd/tasks/plan-v1.md`
-//! T10. Scratch state lives in the system temp dir, never inside the worktree.
+//! T10; hindsight RE doc §4.8 (`fact_budget.py` / `source_facts.py`), §4.3
+//! (`cap_per_source`), §9.2 candidates 1-3 and §11 HSI-001..008.
+//! Scratch state lives in the system temp dir, never inside the worktree.
 
 use std::path::PathBuf;
 
 use rusqlite::{Connection, OptionalExtension, params};
 use tempfile::{TempDir, tempdir};
 
-use engine::query::{self, Budget, HitKind, HitKey, LexicalGate, LexicalHit};
+use engine::query::{self, Budget, HitKind, HitKey, LexicalGate, LexicalHit, RetrievalLimits};
 use engine::scope::ScopeId;
 use engine::store::Store;
 use engine::store::scope_bindings::ensure_scope;
@@ -2072,4 +2089,664 @@ fn the_gate_resolves_from_config_and_env_with_the_kill_switch_winning() {
             "floor {bad:?} must not be a gate"
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// Hindsight adoption round 1 — token-ranked budget (S1), provenance budget
+// (S2) and `cap_per_source` (S3)
+//
+// Source anchors: `docs/research/MNEMORA_QUIPU_HINDSIGHT_REVERSE_ENGINEERING.md`
+// §4.8 (`fact_budget.py` five decisions, `source_facts.py` second application),
+// §4.3 (`cap_per_source`, disabled by default), §9.2 candidates 1-3 and the
+// §11 HSI-001..HSI-008 criteria. Every assertion below is made through the
+// engine's public interface; no test reads internal storage to decide a
+// budget verdict.
+// ---------------------------------------------------------------------------
+
+/// The query term every token-budget fixture matches on. Kept short (three
+/// characters, the smallest trigram) so a fixture can hold many words inside
+/// the `PREVIEW_CHARS` window the budget is measured on — a longer word would be
+/// preview-cut and the cost would no longer be the fixture's word count.
+const TOKEN_TERM: &str = "btk";
+
+/// One fact whose label is `copies` repetitions of [`TOKEN_TERM`] followed by
+/// `padding` filler words. Two independent knobs, which is what lets a fixture
+/// separate **rank** (driven by term frequency) from **cost** (driven by the
+/// word count the budget is estimated from): a fact can be expensive and
+/// best-ranked, or cheap and worst-ranked.
+fn sized_fact(store: &Store, scope_row: i64, hub: i64, copies: usize, padding: usize) -> i64 {
+    let mut text = String::new();
+    for _ in 0..copies {
+        text.push_str(TOKEN_TERM);
+        text.push(' ');
+    }
+    for _ in 0..padding {
+        text.push_str("p ");
+    }
+    let text = text.trim_end().to_owned();
+    insert_fact(store, scope_row, hub, None, Some(&text), "active")
+}
+
+/// Whole pipeline with explicit gate **and** explicit budgets, so no test reads
+/// the machine's `~/.mnemora/config.toml` to decide what it asserts.
+fn search_limited(
+    store: &Store,
+    scope_row: i64,
+    term: &str,
+    budget: &Budget,
+    limits: &RetrievalLimits,
+) -> query::SearchReport {
+    store
+        .write(|tx| {
+            query::search_with_limits(
+                tx,
+                scope_row,
+                budget,
+                term,
+                &LexicalGate::disabled(),
+                limits,
+            )
+        })
+        .expect("limited search")
+}
+
+/// The fact ids of one page, in page order.
+fn page_ids(report: &query::SearchReport) -> Vec<i64> {
+    report
+        .rows
+        .iter()
+        .filter(|row| row.key.kind == HitKind::Fact)
+        .map(|row| row.key.id)
+        .collect()
+}
+
+/// Limits with a token budget that admits everything a fixture holds, so the
+/// rank order can be read without a second mechanism in the way.
+fn unlimited_tokens() -> RetrievalLimits {
+    RetrievalLimits {
+        max_tokens: 100_000,
+        ..RetrievalLimits::default()
+    }
+}
+
+/// HSI-001 (§11; §9.2 candidate 1 — "the budget is spent in rank order"): with
+/// a budget that fits the top three of five, the page is the three **best
+/// ranked** facts, not the three shortest.
+///
+/// The fixture makes the two rules disagree by construction: term frequency
+/// orders the facts and the word count — the cost the budget is estimated from
+/// — *decreases* along that order, so the three best-ranked facts are the three
+/// most expensive ones. A size-first picker would return the tail.
+#[test]
+fn hsi_001_the_token_budget_spends_in_rank_order_not_size_order() {
+    let (_dir, store) = open_store();
+    let scope_row = scope_row_id(&store, &acme());
+    let hub = insert_node(&store, scope_row, "budget-hub");
+
+    // (copies of the term, padding words) → cost = ceil(words / 4) tokens.
+    let facts = [(11, 12), (9, 9), (7, 6), (5, 3), (3, 0)]
+        .map(|(copies, padding)| sized_fact(&store, scope_row, hub, copies, padding));
+    let costs: Vec<usize> = [23, 18, 13, 8, 3]
+        .iter()
+        .map(|words| query::estimate_tokens("x ".repeat(*words).as_str()))
+        .collect();
+    assert_eq!(costs, vec![6, 5, 4, 2, 1], "fixture costs");
+
+    let baseline = search_limited(
+        &store,
+        scope_row,
+        TOKEN_TERM,
+        &Budget::default(),
+        &unlimited_tokens(),
+    );
+    assert_eq!(
+        page_ids(&baseline),
+        facts.to_vec(),
+        "fixture precondition: rank order follows term frequency, best first"
+    );
+    assert!(!baseline.truncated, "fixture precondition: every id fitted");
+
+    // A budget of exactly the three best-ranked costs: 6 + 5 + 4 = 15 tokens.
+    let top_three = costs[0] + costs[1] + costs[2];
+    let report = search_limited(
+        &store,
+        scope_row,
+        TOKEN_TERM,
+        &Budget::default(),
+        &RetrievalLimits {
+            max_tokens: top_three,
+            ..RetrievalLimits::default()
+        },
+    );
+    assert_eq!(
+        page_ids(&report),
+        facts[..3].to_vec(),
+        "the page is the best-ranked prefix, not the three shortest"
+    );
+    assert_eq!(report.tokens, top_three, "the reported cost is what was spent");
+    assert!(report.truncated, "two ranked facts were discarded");
+    let mut cheapest = facts.to_vec();
+    cheapest.sort_by_key(|id| costs[facts.iter().position(|f| f == id).unwrap()]);
+    assert_ne!(
+        page_ids(&report),
+        cheapest[..3].to_vec(),
+        "fixture precondition: a size-first picker would answer differently"
+    );
+    store.close().expect("close");
+}
+
+/// HSI-002 (§11; §9.2 candidate 1 — "one oversized fact skips itself only"): an
+/// enormous fact in position 2 does not stop the three shorter facts behind it
+/// from being returned.
+///
+/// Exact count and the big fact absent: a `break`-on-first-miss budget would
+/// return one row, a size-ordered one would return the tail without the
+/// best-ranked fact.
+#[test]
+fn hsi_002_one_oversized_fact_skips_itself_without_evicting_shorter_ones() {
+    let (_dir, store) = open_store();
+    let scope_row = scope_row_id(&store, &acme());
+    let hub = insert_node(&store, scope_row, "budget-hub");
+
+    let top = sized_fact(&store, scope_row, hub, 12, 0); // 12 words → 3 tokens
+    let big = sized_fact(&store, scope_row, hub, 10, 30); // 40 words → 10 tokens
+    let small = [
+        sized_fact(&store, scope_row, hub, 1, 0),
+        sized_fact(&store, scope_row, hub, 1, 0),
+        sized_fact(&store, scope_row, hub, 1, 0),
+    ];
+
+    let baseline = search_limited(
+        &store,
+        scope_row,
+        TOKEN_TERM,
+        &Budget::default(),
+        &unlimited_tokens(),
+    );
+    let expected_order = vec![top, big, small[0], small[1], small[2]];
+    assert_eq!(
+        page_ids(&baseline),
+        expected_order,
+        "fixture precondition: the oversized fact is ranked second"
+    );
+
+    // 3 + 1 + 1 + 1 tokens: the two best-ranked short facts behind the big one
+    // and the top-ranked fact fit; the oversized fact never does.
+    let report = search_limited(
+        &store,
+        scope_row,
+        TOKEN_TERM,
+        &Budget::default(),
+        &RetrievalLimits {
+            max_tokens: 6,
+            ..RetrievalLimits::default()
+        },
+    );
+    assert_eq!(
+        page_ids(&report),
+        vec![top, small[0], small[1], small[2]],
+        "the big fact skips itself; the shorter facts behind it still fit"
+    );
+    assert!(
+        !page_ids(&report).contains(&big),
+        "the oversized fact is absent, not truncated mid-sentence"
+    );
+    assert_eq!(report.tokens, 6);
+    assert!(report.truncated);
+    store.close().expect("close");
+}
+
+/// HSI-003 (§11; §9.2 candidate 1 — floor of one): when no fact fits, the
+/// **single best-ranked** fact is returned whole and the reported cost is over
+/// the budget. An empty answer would read as "this scope knows nothing about
+/// that".
+#[test]
+fn hsi_003_floor_of_one_returns_the_top_fact_over_budget() {
+    let (_dir, store) = open_store();
+    let scope_row = scope_row_id(&store, &acme());
+    let hub = insert_node(&store, scope_row, "budget-hub");
+    // Identical labels: equal bm25, so the id tie-break fixes the rank order.
+    let facts = [
+        sized_fact(&store, scope_row, hub, 2, 6), // 8 words → 2 tokens
+        sized_fact(&store, scope_row, hub, 2, 6),
+        sized_fact(&store, scope_row, hub, 2, 6),
+    ];
+
+    let report = search_limited(
+        &store,
+        scope_row,
+        TOKEN_TERM,
+        &Budget::default(),
+        &RetrievalLimits {
+            max_tokens: 1,
+            ..RetrievalLimits::default()
+        },
+    );
+    assert_eq!(
+        page_ids(&report),
+        vec![facts[0]],
+        "exactly one fact, and it is the best-ranked one"
+    );
+    assert!(
+        report.tokens > 1,
+        "the floor reports its real cost, over the 1-token budget: {}",
+        report.tokens
+    );
+    assert!(report.truncated, "the other ranked facts were discarded");
+    store.close().expect("close");
+}
+
+/// HSI-004 (§11; §9.2 candidate 1 — `max_tokens = 0` is "no facts"): a zero
+/// token budget returns zero facts, applies no floor and is not an error.
+#[test]
+fn hsi_004_a_zero_token_budget_returns_no_facts_and_no_floor() {
+    let (_dir, store) = open_store();
+    let scope_row = scope_row_id(&store, &acme());
+    let hub = insert_node(&store, scope_row, "budget-hub");
+    sized_fact(&store, scope_row, hub, 4, 0);
+    sized_fact(&store, scope_row, hub, 3, 0);
+
+    let report = search_limited(
+        &store,
+        scope_row,
+        TOKEN_TERM,
+        &Budget::default(),
+        &RetrievalLimits {
+            max_tokens: 0,
+            ..RetrievalLimits::default()
+        },
+    );
+    assert!(report.rows.is_empty(), "zero budget means zero facts");
+    assert_eq!(report.tokens, 0, "nothing was spent");
+    assert!(
+        report.truncated,
+        "the query matched and nothing was shown: an explicit truncation"
+    );
+    store.close().expect("close");
+}
+
+/// HSI-005 (§11; §9.2 candidate 1 — `truncated` is a budget verdict): true
+/// exactly when something was discarded by budget, false when every ranked id
+/// reached the page.
+#[test]
+fn hsi_005_truncated_is_true_only_when_a_budget_discarded_something() {
+    let (_dir, store) = open_store();
+    let scope_row = scope_row_id(&store, &acme());
+    let hub = insert_node(&store, scope_row, "budget-hub");
+    let facts = [
+        sized_fact(&store, scope_row, hub, 1, 3), // 4 words → 1 token each
+        sized_fact(&store, scope_row, hub, 1, 3),
+        sized_fact(&store, scope_row, hub, 1, 3),
+    ];
+
+    let roomy = search_limited(
+        &store,
+        scope_row,
+        TOKEN_TERM,
+        &Budget::default(),
+        &RetrievalLimits {
+            max_tokens: 3,
+            ..RetrievalLimits::default()
+        },
+    );
+    assert_eq!(page_ids(&roomy), facts.to_vec(), "all three fit");
+    assert_eq!(roomy.tokens, 3);
+    assert!(!roomy.truncated, "nothing was discarded, so nothing is truncated");
+
+    let tight = search_limited(
+        &store,
+        scope_row,
+        TOKEN_TERM,
+        &Budget::default(),
+        &RetrievalLimits {
+            max_tokens: 2,
+            ..RetrievalLimits::default()
+        },
+    );
+    assert_eq!(page_ids(&tight), facts[..2].to_vec());
+    assert_eq!(tight.tokens, 2);
+    assert!(tight.truncated, "the third fact was discarded by the token budget");
+    store.close().expect("close");
+}
+
+/// HSI-006 (§11; §9.2 candidate 2 — the same budget on the provenance map): the
+/// map fills up to its own token budget in reference order, and a reference
+/// that **did not fit** is reported separately from one that **does not
+/// exist**, so a dangling reference is never mistaken for a budget cut (nor the
+/// reverse).
+#[test]
+fn hsi_006_the_provenance_map_separates_budget_cuts_from_dangling_references() {
+    let (_dir, store) = open_store();
+    let scope_row = scope_row_id(&store, &acme());
+    let subject = insert_node(&store, scope_row, "SQLite");
+    let fact = insert_fact(
+        &store,
+        scope_row,
+        subject,
+        None,
+        Some("SQLite persists facts"),
+        "active",
+    );
+    let first = insert_source(&store, scope_row, "src/a.ts", "hash-a");
+    let second = insert_source(&store, scope_row, "src/b.ts", "hash-b");
+    let third = insert_source(&store, scope_row, "src/c.ts", "hash-c");
+    let dangling = 999_999;
+    insert_evidence(&store, fact, Some(first), None, Some("L1"), "created_by");
+    insert_evidence(&store, fact, Some(second), None, Some("L2"), "corroborative");
+    // A reference to a source row that does not exist. Today's writes cannot
+    // produce one (the schema's foreign key forbids it), which is exactly why
+    // the case needs a test: it is the shape a store written before the key —
+    // or an imported one — can hold, and the map must report it as *missing*
+    // rather than as a budget cut.
+    store
+        .with_connection(|conn| {
+            conn.pragma_update(None, "foreign_keys", "OFF")?;
+            conn.execute(
+                "INSERT INTO mq_fact_evidence (fact_id, source_id, evidence_kind, role)
+                 VALUES (?1, ?2, 'note', 'direct')",
+                params![fact, dangling],
+            )?;
+            conn.pragma_update(None, "foreign_keys", "ON")
+        })
+        .expect("insert a dangling evidence reference");
+    insert_evidence(&store, fact, Some(third), None, Some("L3"), "corroborative");
+
+    // One token per reference: only the first fits.
+    let tight = store
+        .with_connection(|conn| {
+            trace::trace_fact_with_limits(
+                conn,
+                fact,
+                &RetrievalLimits {
+                    provenance_max_tokens: 1,
+                    ..RetrievalLimits::default()
+                },
+            )
+        })
+        .expect("trace with a tight provenance budget");
+    let map = &tight.provenance;
+    assert_eq!(
+        map.entries
+            .iter()
+            .map(|entry| (entry.source_id, entry.uri.as_str()))
+            .collect::<Vec<_>>(),
+        vec![(first, "src/a.ts")],
+        "the map holds what its budget could carry, in reference order"
+    );
+    assert_eq!(map.tokens, 1);
+    assert_eq!(
+        map.omitted,
+        vec![second, third],
+        "references that did not fit are reported as budget cuts"
+    );
+    assert_eq!(
+        map.missing,
+        vec![dangling],
+        "a reference whose source row does not exist is reported on its own"
+    );
+    assert!(
+        !map.omitted.contains(&dangling),
+        "a dangling reference is not a budget cut"
+    );
+    assert!(
+        !map.missing.contains(&second),
+        "a budget cut is not a dangling reference"
+    );
+    assert!(map.truncated, "the map was filled to a smaller budget");
+
+    // The same fact with room for every reference: nothing is truncated, and —
+    // the second half of the criterion — the dangling reference is still
+    // reported, so \"missing\" never depends on the budget.
+    let roomy = store
+        .with_connection(|conn| {
+            trace::trace_fact_with_limits(
+                conn,
+                fact,
+                &RetrievalLimits {
+                    provenance_max_tokens: 100,
+                    ..RetrievalLimits::default()
+                },
+            )
+        })
+        .expect("trace with a roomy provenance budget");
+    let map = &roomy.provenance;
+    assert_eq!(
+        map.entries.iter().map(|entry| entry.source_id).collect::<Vec<_>>(),
+        vec![first, second, third]
+    );
+    assert_eq!(map.tokens, 3);
+    assert!(map.omitted.is_empty());
+    assert_eq!(map.missing, vec![dangling]);
+    assert!(!map.truncated, "a complete map is not a truncated one");
+    assert_eq!(
+        roomy.evidences.len(),
+        tight.evidences.len(),
+        "budgeting the map never drops the evidence lines themselves"
+    );
+    store.close().expect("close");
+}
+
+/// HSI-007 (§11; §9.2 candidate 3 — `cap_per_source` before fusion): with an
+/// arm returning 1.000 results and a cap of 50, the fusion sees at most 50 of
+/// that arm and every other arm keeps its own quota.
+#[test]
+fn hsi_007_cap_per_source_bounds_each_arm_before_fusion() {
+    let lexical: Vec<HitKey> = (0..1_000)
+        .map(|index| HitKey {
+            kind: HitKind::Fact,
+            id: 1_000_000 + index,
+        })
+        .collect();
+    let graph: Vec<HitKey> = (0..1_000)
+        .map(|index| HitKey {
+            kind: HitKind::Node,
+            id: 2_000_000 + index,
+        })
+        .collect();
+
+    let fused = query::combined_rank_with_cap(&lexical, &graph, &[], 50);
+    assert_eq!(
+        fused.len(),
+        100,
+        "each of the two arms contributes exactly its cap"
+    );
+    let lexical_ids: Vec<i64> = fused
+        .iter()
+        .filter(|(key, _)| key.kind == HitKind::Fact)
+        .map(|(key, _)| key.id)
+        .collect();
+    let graph_ids: Vec<i64> = fused
+        .iter()
+        .filter(|(key, _)| key.kind == HitKind::Node)
+        .map(|(key, _)| key.id)
+        .collect();
+    assert_eq!(
+        lexical_ids,
+        (1_000_000..1_000_050).collect::<Vec<_>>(),
+        "the capped arm contributes its top 50, best-ranked first"
+    );
+    assert_eq!(
+        graph_ids,
+        (2_000_000..2_000_050).collect::<Vec<_>>(),
+        "the other arm keeps its own quota instead of being crowded out"
+    );
+}
+
+/// HSI-007 through the public entry point (S3 wiring): the per-arm cap reaches
+/// the graph arm of a real search, so a hub with a wide neighbourhood cannot
+/// fill the merged pool. `cap_per_source = 0` is the pre-cap page.
+#[test]
+fn hsi_007_cap_per_source_caps_the_graph_arm_of_a_real_search() {
+    let (_dir, store) = open_store();
+    let scope_row = scope_row_id(&store, &acme());
+    let hub = insert_node(&store, scope_row, "cap-hub");
+    for index in 0..5 {
+        let neighbor = insert_node(&store, scope_row, &format!("neighbor {index}"));
+        insert_edge(&store, scope_row, hub, neighbor, "mentions", None, None);
+    }
+
+    let graph_rows = |report: &query::SearchReport| {
+        report
+            .rows
+            .iter()
+            .filter(|row| row.key.kind == HitKind::Node && row.key.id != hub)
+            .count()
+    };
+    let uncapped = search_limited(
+        &store,
+        scope_row,
+        "cap-hub",
+        &Budget::default(),
+        &RetrievalLimits::default(),
+    );
+    assert_eq!(
+        graph_rows(&uncapped),
+        5,
+        "the disabled cap keeps the whole graph arm: {uncapped:?}"
+    );
+
+    let capped = search_limited(
+        &store,
+        scope_row,
+        "cap-hub",
+        &Budget::default(),
+        &RetrievalLimits {
+            cap_per_source: 2,
+            ..RetrievalLimits::default()
+        },
+    );
+    assert_eq!(
+        graph_rows(&capped),
+        2,
+        "the graph arm contributes at most its cap: {capped:?}"
+    );
+    assert!(
+        capped.rows.iter().any(|row| row.key.id == hub),
+        "the lexical hit of the same query is untouched by the arm cap"
+    );
+    store.close().expect("close");
+}
+
+/// HSI-008 (§11; §9.2 candidate 3 — `cap_per_source` disabled): with the cap at
+/// 0 — the documented default — the fusion is the pre-cap fusion, byte for
+/// byte, and a cap that does not bind changes nothing either.
+#[test]
+fn hsi_008_cap_zero_is_the_pre_cap_fusion() {
+    let lexical: Vec<HitKey> = (0..5)
+        .map(|index| HitKey {
+            kind: HitKind::Fact,
+            id: 100 + index,
+        })
+        .collect();
+    let graph: Vec<HitKey> = (0..3)
+        .map(|index| HitKey {
+            kind: HitKind::Node,
+            id: 200 + index,
+        })
+        .collect();
+    let salience = vec![
+        (
+            HitKey {
+                kind: HitKind::Fact,
+                id: 103,
+            },
+            2.0,
+        ),
+        (
+            HitKey {
+                kind: HitKind::Node,
+                id: 200,
+            },
+            1.0,
+        ),
+    ];
+
+    let baseline = query::combined_rank(&lexical, &graph, &salience);
+    assert_eq!(
+        query::combined_rank_with_cap(&lexical, &graph, &salience, 0),
+        baseline,
+        "cap = 0 is the documented default and disables the cap entirely"
+    );
+    assert_eq!(
+        RetrievalLimits::default().cap_per_source,
+        0,
+        "the shipped default is the disabled cap"
+    );
+    assert_eq!(
+        query::combined_rank_with_cap(&lexical, &graph, &salience, 1_000),
+        baseline,
+        "a cap above every arm's length cannot change the result"
+    );
+    assert_eq!(baseline.len(), 8, "both arms contribute their every candidate");
+}
+
+/// Budget knobs of the `[retrieval]` section (S5: config-driven, one section,
+/// the same lenient parser the gate uses). The defaults are the shipped budget;
+/// invalid values keep the default instead of inventing one.
+#[test]
+fn retrieval_limits_resolve_from_the_documented_config_keys() {
+    let defaults = RetrievalLimits::default();
+    assert_eq!(defaults.max_tokens, query::consts::DEFAULT_MAX_TOKENS);
+    assert_eq!(
+        defaults.provenance_max_tokens,
+        query::consts::DEFAULT_PROVENANCE_MAX_TOKENS
+    );
+    assert_eq!(defaults.cap_per_source, 0);
+    assert_eq!(
+        RetrievalLimits::from_sources(None),
+        defaults,
+        "absent config is the shipped budget, not an absent budget"
+    );
+
+    let text = "[retrieval]\nmax_tokens = 0\nprovenance_max_tokens = 12\ncap_per_source = 50\n";
+    assert_eq!(
+        RetrievalLimits::from_sources(Some(text)),
+        RetrievalLimits {
+            max_tokens: 0,
+            provenance_max_tokens: 12,
+            cap_per_source: 50,
+        }
+    );
+    // Quoted values, trailing comments and a file with other sections: the same
+    // lenient reading the scope resolver and the gate apply.
+    assert_eq!(
+        RetrievalLimits::from_sources(Some(
+            "# durable layout\n[projects.acme-platform]\npath = \"/work/acme\"\n\n\
+             [retrieval]\nmax_tokens = \"4096\" # page budget\ncap_per_source = 40\n"
+        )),
+        RetrievalLimits {
+            max_tokens: 4096,
+            cap_per_source: 40,
+            ..RetrievalLimits::default()
+        }
+    );
+    // The keys belong to `[retrieval]`, not to any other table.
+    assert_eq!(
+        RetrievalLimits::from_sources(Some("[search]\nmax_tokens = 7\ncap_per_source = 3")),
+        defaults
+    );
+    // A malformed or negative number is not a budget.
+    for bad in ["-1", "half", "", "1.5"] {
+        let text = format!("[retrieval]\nmax_tokens = {bad}");
+        assert_eq!(
+            RetrievalLimits::from_sources(Some(&text)),
+            defaults,
+            "value {bad:?} must keep the default budget"
+        );
+    }
+}
+
+/// S1 unit: the budget is estimated as `ceil(words / 4)` — deterministic, no
+/// model, and rounded **up**, so a one-word preview is never free.
+#[test]
+fn estimate_tokens_is_one_token_per_four_words_rounded_up() {
+    assert_eq!(query::estimate_tokens(""), 0, "empty text costs nothing");
+    assert_eq!(query::estimate_tokens("one"), 1, "a word rounds up to a token");
+    assert_eq!(query::estimate_tokens("a b c d"), 1, "four words are one token");
+    assert_eq!(query::estimate_tokens("a b c d e"), 2, "five words are two");
+    assert_eq!(
+        query::estimate_tokens("a b c d e f g h"),
+        2,
+        "eight words are two tokens"
+    );
 }

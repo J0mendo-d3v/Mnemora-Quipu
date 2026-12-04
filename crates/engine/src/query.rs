@@ -45,6 +45,23 @@
 //! All constants live in [`consts`] and are compile-time (D8/D24: ranking
 //! parameters are never configuration and never tuned at runtime). The unit
 //! tests assert both their values and their numeric consequences.
+//!
+//! ## Hindsight adoption round 1 — source anchors (S1/S3)
+//!
+//! `docs/research/MNEMORA_QUIPU_HINDSIGHT_REVERSE_ENGINEERING.md`:
+//!
+//! - **token-ranked budget** ([`RetrievalLimits::max_tokens`], [`estimate_tokens`],
+//!   the skip/floor page loop of [`search_with_limits`]): RE doc §4.8 (the five
+//!   decisions of `fact_budget.py`) and the adoption lens §9.2 candidate 1
+//!   ("ADOPTAR TAL CUAL"); tests HSI-001..HSI-005 in
+//!   `crates/engine/tests/retrieval.rs` (§11).
+//! - **`cap_per_source` at the fusion point** ([`combined_rank_with_cap`]):
+//!   RE doc §4.3 (`fusion.py::cap_per_source`, disabled by default) and §9.2
+//!   candidate 3; tests HSI-007/HSI-008.
+//!
+//! Both are configuration on a **budget** (D28-P5), never ranking parameters:
+//! they decide how much of the ranked answer travels, not the order it travels
+//! in (D8/D24 stay intact).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -103,6 +120,20 @@ pub mod consts {
     /// returns a truncated preview plus ids, and the full text is a second call
     /// (D28-P1/P2).
     pub const PREVIEW_CHARS: usize = 160;
+
+    /// Default token budget of one fact page (S1, hindsight RE §4.8 / §9.2-1).
+    /// The unit is the estimate [`super::estimate_tokens`] computes from the
+    /// text the page carries; the byte budget stays the primary ceiling, so on
+    /// a default page (25 rows of at most `PREVIEW_CHARS` characters) the byte
+    /// and row budgets bind first and this one is the second, wider net. It is
+    /// config-driven (`[retrieval] max_tokens`), never tuned at runtime (D8).
+    pub const DEFAULT_MAX_TOKENS: usize = 2048;
+
+    /// Default token budget of the provenance map a trace carries (S2,
+    /// hindsight RE §4.8 / §9.2-2). Smaller than the fact page on purpose: the
+    /// map is a resolution aid (id → uri), not the answer. Config key
+    /// `[retrieval] provenance_max_tokens`.
+    pub const DEFAULT_PROVENANCE_MAX_TOKENS: usize = 1000;
 }
 
 /// Lexical admission gate — S1 (Mnemosyne RE §4.2 / §8 item 4, adapted to a
@@ -238,9 +269,7 @@ impl LexicalGate {
     /// config means OFF. Nothing is cached, so an operator edit takes effect on
     /// the next retrieval.
     pub fn load() -> LexicalGate {
-        let config = std::env::var_os("HOME")
-            .map(|home| std::path::PathBuf::from(home).join(".mnemora").join("config.toml"))
-            .and_then(|path| std::fs::read_to_string(path).ok());
+        let config = home_config();
         let env = std::env::var(Self::ENV).ok();
         LexicalGate::from_sources(config.as_deref(), env.as_deref())
     }
@@ -297,6 +326,134 @@ impl Default for Budget {
             max_rows: consts::DEFAULT_MAX_ROWS,
         }
     }
+}
+
+/// The budgets of one reading call that are **not** the byte/row ceiling of a
+/// page (S1/S2/S3 of the hindsight adoption round; RE doc §9.2 candidates 1-3).
+///
+/// They live apart from [`Budget`] because they answer a different question:
+/// [`Budget`] bounds the payload (D28-P5, the primary ceiling), while these
+/// bound *how much text the answer may carry* (in estimated tokens) and *how
+/// many candidates one retrieval arm may contribute* before fusion.
+///
+/// ```toml
+/// [retrieval]
+/// max_tokens = 2048            # fact page budget (S1); 0 = no facts
+/// provenance_max_tokens = 1000 # provenance map budget (S2); 0 = empty map
+/// cap_per_source = 0           # per-arm cap before fusion (S3); 0 = disabled
+/// ```
+///
+/// Absent, unreadable or malformed config means the shipped defaults below —
+/// never an absent budget (D28-P5: every reading call carries one). Nothing is
+/// cached, so an operator edit takes effect on the next retrieval.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RetrievalLimits {
+    /// Token budget of one fact page (S1). Spent in **rank order**: a candidate
+    /// that does not fit is skipped (it never evicts a smaller one behind it),
+    /// and `0` means "no facts" — an explicit request for references only,
+    /// never "no budget".
+    pub max_tokens: usize,
+    /// Token budget of the provenance map accompanying a trace (S2), spent in
+    /// reference order with the same skip rule.
+    pub provenance_max_tokens: usize,
+    /// Per-arm cap applied at the fusion point (S3): a graph walk that expands
+    /// over a large neighbourhood cannot crowd the lexical arm out of the
+    /// merged pool. `0` disables the cap, which is the shipped default until
+    /// our own distribution is measured (RE doc §4.3).
+    pub cap_per_source: usize,
+}
+
+impl Default for RetrievalLimits {
+    fn default() -> Self {
+        RetrievalLimits {
+            max_tokens: consts::DEFAULT_MAX_TOKENS,
+            provenance_max_tokens: consts::DEFAULT_PROVENANCE_MAX_TOKENS,
+            cap_per_source: 0,
+        }
+    }
+}
+
+impl RetrievalLimits {
+    /// Config key of [`RetrievalLimits::max_tokens`].
+    pub const CONFIG_MAX_TOKENS: &'static str = "max_tokens";
+    /// Config key of [`RetrievalLimits::provenance_max_tokens`].
+    pub const CONFIG_PROVENANCE_MAX_TOKENS: &'static str = "provenance_max_tokens";
+    /// Config key of [`RetrievalLimits::cap_per_source`].
+    pub const CONFIG_CAP_PER_SOURCE: &'static str = "cap_per_source";
+
+    /// Resolve the budgets from a config file body — the `[retrieval]` section
+    /// of the hand-parsed `$HOME/.mnemora/config.toml` (the section and the
+    /// lenient reading are [`LexicalGate`]'s). Pure: the caller supplies the
+    /// body, so the resolution rule is testable without the user's home
+    /// directory. A missing key or an unparseable value keeps its default.
+    pub fn from_sources(config: Option<&str>) -> RetrievalLimits {
+        let defaults = RetrievalLimits::default();
+        let Some(text) = config else {
+            return defaults;
+        };
+        let entries = retrieval_entries(text);
+        RetrievalLimits {
+            max_tokens: entry(&entries, Self::CONFIG_MAX_TOKENS)
+                .and_then(parse_count)
+                .unwrap_or(defaults.max_tokens),
+            provenance_max_tokens: entry(&entries, Self::CONFIG_PROVENANCE_MAX_TOKENS)
+                .and_then(parse_count)
+                .unwrap_or(defaults.provenance_max_tokens),
+            cap_per_source: entry(&entries, Self::CONFIG_CAP_PER_SOURCE)
+                .and_then(parse_count)
+                .unwrap_or(defaults.cap_per_source),
+        }
+    }
+
+    /// Resolve the budgets from `$HOME/.mnemora/config.toml`, the same file (and
+    /// the same lenient reading) [`LexicalGate::load`] uses.
+    pub fn load() -> RetrievalLimits {
+        RetrievalLimits::from_sources(home_config().as_deref())
+    }
+}
+
+/// Spend one token budget **in rank order** (S1/S2): the caller offers
+/// candidates best-first, a candidate whose cost does not fit is skipped and
+/// reported so it never evicts a smaller candidate behind it, and the spent
+/// total is what the caller reports back as the response's cost.
+///
+/// `admits` is the only gate: `spend` is deliberately unguarded so the S1 floor
+/// of one can record a cost that is over the budget instead of hiding it.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct TokenSpend {
+    max: usize,
+    spent: usize,
+}
+
+impl TokenSpend {
+    pub(crate) fn new(max: usize) -> TokenSpend {
+        TokenSpend { max, spent: 0 }
+    }
+
+    pub(crate) fn admits(&self, cost: usize) -> bool {
+        self.spent.saturating_add(cost) <= self.max
+    }
+
+    pub(crate) fn spend(&mut self, cost: usize) {
+        self.spent = self.spent.saturating_add(cost);
+    }
+
+    pub(crate) fn spent(&self) -> usize {
+        self.spent
+    }
+}
+
+/// Deterministic token estimate of one text: `ceil(words / 4)` (S1).
+///
+/// Four words per token is the documented, deliberately crude heuristic the RE
+/// doc §4.8 budget only needs to be *deterministic* about: no model, no
+/// tokenizer table, no network (D8), and the same text always costs the same.
+/// It is applied to the text a payload actually carries — the D28-P1 preview of
+/// a page row, the uri of a provenance entry — because that is what the caller
+/// pays for; fetching full content is a separate, separately budgeted call.
+pub fn estimate_tokens(text: &str) -> usize {
+    let words = text.split_whitespace().count();
+    words.div_ceil(4)
 }
 
 /// Which graph an id belongs to. The kind is part of the identity because node,
@@ -383,13 +540,18 @@ pub struct SearchHit {
 #[derive(Debug, Clone, PartialEq)]
 pub struct SearchReport {
     pub rows: Vec<SearchHit>,
-    /// `true` when the query matched more than this page could carry (row or
-    /// byte budget), so the caller knows to narrow the term or fetch details
+    /// `true` when the query matched more than this page could carry (row, byte
+    /// or token budget), so the caller knows to narrow the term or fetch details
     /// by id (D28-P1).
     pub truncated: bool,
     /// Byte length of [`SearchReport::to_json`] — the payload the tool layer
     /// returns, measured against `Budget::max_bytes`.
     pub bytes: usize,
+    /// What the page cost, in the estimate of [`estimate_tokens`] over the text
+    /// it carries. Reported so the caller can tell "there is no more" from "it
+    /// did not fit" (S1); on the floor-of-one path it is deliberately **over**
+    /// the budget, because that is the answer that was returned.
+    pub tokens: usize,
 }
 
 impl SearchHit {
@@ -489,7 +651,7 @@ pub fn graph_neighbors(
 pub fn rrf_fuse<K: Ord + Clone>(list_a: &[K], list_b: &[K]) -> Vec<(K, f64)> {
     // Deliberately literal 1.0 weights: standard RRF is symmetric and must not
     // drift if the product's lexical weight is ever revisited.
-    fuse(list_a, list_b, &[], 1.0, 1.0)
+    fuse(list_a, list_b, &[], 1.0, 1.0, 0)
 }
 
 /// ACT-R base-level salience of one fact (D12), from its recorded access
@@ -547,19 +709,38 @@ pub fn combined_rank<K: Ord + Clone>(
     graph: &[K],
     salience: &[(K, f64)],
 ) -> Vec<(K, f64)> {
+    combined_rank_with_cap(lexical, graph, salience, 0)
+}
+
+/// [`combined_rank`] with a **per-arm cap** at the fusion point (S3, hindsight
+/// RE §4.3 / §9.2-3): each ranked list contributes at most `cap_per_source` of
+/// its own top results, so one over-expanding backend (the graph walk over a
+/// well-connected neighbourhood) cannot crowd the other arm out of the merged
+/// pool. The cap applies to each arm separately — it never redistributes one
+/// arm's budget to the other — and `0` disables it, which is the shipped
+/// default (`RetrievalLimits::cap_per_source`) and byte-identical to
+/// [`combined_rank`].
+pub fn combined_rank_with_cap<K: Ord + Clone>(
+    lexical: &[K],
+    graph: &[K],
+    salience: &[(K, f64)],
+    cap_per_source: usize,
+) -> Vec<(K, f64)> {
     fuse(
         lexical,
         graph,
         salience,
         consts::LEXICAL_WEIGHT,
         consts::GRAPH_WEIGHT,
+        cap_per_source,
     )
 }
 
 /// The top-level retrieval call: lexical search → admission gate → bounded
 /// graph expansion → weighted fusion with salience → one budgeted page.
 /// The gate is resolved from `$HOME/.mnemora/config.toml` plus the operator
-/// switch (absent config = OFF, the pre-gate pipeline).
+/// switch (absent config = OFF, the pre-gate pipeline), and the token / per-arm
+/// budgets from that same file ([`RetrievalLimits::load`]).
 ///
 /// Bookkeeping side effect (D27-PA5): every returned **fact** gets one access
 /// timestamp, so the next call's salience reflects this retrieval. Run the call
@@ -572,19 +753,55 @@ pub fn search(
     budget: &Budget,
     term: &str,
 ) -> rusqlite::Result<SearchReport> {
-    search_with_gate(conn, scope_int, budget, term, &LexicalGate::load())
+    search_with_limits(
+        conn,
+        scope_int,
+        budget,
+        term,
+        &LexicalGate::load(),
+        &RetrievalLimits::load(),
+    )
 }
 
-/// [`search`] with an explicit admission gate — the frozen shape of S1: the gate
-/// runs on the candidate list **before** fusion, so a dropped candidate is never
-/// ranked, never seeds the graph walk and never reaches the page as a lexical
-/// hit.
+/// [`search`] with an explicit admission gate and the **shipped** budgets — so a
+/// test (or an ablation) never depends on the machine's config; use
+/// [`search_with_limits`] to drive the token and per-arm budgets too.
 pub fn search_with_gate(
     conn: &Connection,
     scope_int: i64,
     budget: &Budget,
     term: &str,
     gate: &LexicalGate,
+) -> rusqlite::Result<SearchReport> {
+    search_with_limits(
+        conn,
+        scope_int,
+        budget,
+        term,
+        gate,
+        &RetrievalLimits::default(),
+    )
+}
+
+/// [`search`] with every budget explicit — the frozen shape of the S1/S2/S3
+/// rules of the hindsight adoption round.
+///
+/// The byte and row budgets of [`Budget`] stay **primary**: they bound the
+/// payload and cut the page as a true ranked prefix (D28-P5). The token budget
+/// of [`RetrievalLimits::max_tokens`] then decides, also in rank order, how
+/// much text the answer may carry: a fact whose cost does not fit is skipped —
+/// it never evicts the shorter facts ranked behind it — and the page reports
+/// what it cost plus whether anything was discarded by budget. When nothing
+/// fits at all, the floor of one returns the **top-ranked** fact whole and
+/// over budget, because an empty answer reads as "this scope knows nothing
+/// about that" (S1).
+pub fn search_with_limits(
+    conn: &Connection,
+    scope_int: i64,
+    budget: &Budget,
+    term: &str,
+    gate: &LexicalGate,
+    limits: &RetrievalLimits,
 ) -> rusqlite::Result<SearchReport> {
     let (lexical_hits, more_lexical) = lexical_page(conn, scope_int, term, budget.max_rows, gate)?;
 
@@ -638,13 +855,23 @@ pub fn search_with_gate(
     }
 
     let lexical_keys: Vec<HitKey> = lexical_hits.iter().map(|hit| hit.key).collect();
-    let ranked = combined_rank(&lexical_keys, &graph_keys, &salience);
+    let ranked = combined_rank_with_cap(
+        &lexical_keys,
+        &graph_keys,
+        &salience,
+        limits.cap_per_source,
+    );
 
     // Stage 3: one page. Rows are added in rank order until the row or byte
     // budget would be exceeded — never skipped and continued, so the page is a
-    // true prefix of the ranking (D28-P4 sufficiency early-stop).
+    // true prefix of the ranking (D28-P4 sufficiency early-stop). The token
+    // budget is the one budget that *skips*: a fact that does not fit steps
+    // aside for the shorter facts ranked behind it (S1), and it is the only
+    // path where the page is not a prefix.
     let mut rows: Vec<SearchHit> = Vec::new();
     let mut bytes = 2; // the empty JSON array "[]"
+    let mut spend = TokenSpend::new(limits.max_tokens);
+    let mut skipped_by_tokens = false;
     for (key, score) in &ranked {
         if rows.len() >= budget.max_rows {
             break;
@@ -658,8 +885,40 @@ pub fn search_with_gate(
         if bytes + row_bytes > budget.max_bytes {
             break;
         }
+        let cost = estimate_tokens(&row.label);
+        if !spend.admits(cost) {
+            skipped_by_tokens = true;
+            continue;
+        }
+        spend.spend(cost);
         bytes += row_bytes;
         rows.push(row);
+    }
+
+    // S1 floor of one: a positive budget that matched something never answers
+    // with nothing. The top-ranked fact is returned whole and its cost is
+    // reported **over** the budget (clipping it would be a claim the memory
+    // never made). `max_tokens = 0` is the explicit "no facts" request, so it
+    // never reaches this branch (`limits.max_tokens > 0`), and the byte ceiling
+    // is never exceeded: the floor is the token budget's rule, not an override
+    // of D28-P5.
+    if rows.is_empty()
+        && skipped_by_tokens
+        && limits.max_tokens > 0
+        && budget.max_rows > 0
+        && let Some((key, score)) = ranked.first()
+    {
+        let row = SearchHit {
+            key: *key,
+            label: labels.get(key).cloned().unwrap_or_default(),
+            score: *score,
+        };
+        let row_bytes = row.to_json_value().to_string().len();
+        if bytes + row_bytes <= budget.max_bytes {
+            spend.spend(estimate_tokens(&row.label));
+            bytes += row_bytes;
+            rows.push(row);
+        }
     }
     let truncated = more_lexical || rows.len() < ranked.len();
 
@@ -675,6 +934,7 @@ pub fn search_with_gate(
         rows,
         truncated,
         bytes,
+        tokens: spend.spent(),
     })
 }
 
@@ -718,16 +978,21 @@ fn lexical_page(
 }
 
 /// Rank fusion core shared by [`rrf_fuse`] and [`combined_rank`].
+///
+/// `cap_per_source` bounds each list on its own before scoring (S3): a capped
+/// arm still contributes its best-ranked candidates, it just cannot contribute
+/// more than `cap_per_source` of them. `0` means no cap.
 fn fuse<K: Ord + Clone>(
     list_a: &[K],
     list_b: &[K],
     salience: &[(K, f64)],
     weight_a: f64,
     weight_b: f64,
+    cap_per_source: usize,
 ) -> Vec<(K, f64)> {
     let mut scores: BTreeMap<K, f64> = BTreeMap::new();
-    accumulate(&mut scores, list_a, weight_a);
-    accumulate(&mut scores, list_b, weight_b);
+    accumulate(&mut scores, capped(list_a, cap_per_source), weight_a);
+    accumulate(&mut scores, capped(list_b, cap_per_source), weight_b);
 
     let max_bonus = salience
         .iter()
@@ -754,6 +1019,16 @@ fn fuse<K: Ord + Clone>(
             .then_with(|| left.0.cmp(&right.0))
     });
     fused
+}
+
+/// One arm's contribution window: its own top `cap` results, or the whole list
+/// when the cap is disabled (`0`) or larger than the list.
+fn capped<K>(list: &[K], cap: usize) -> &[K] {
+    if cap == 0 || cap >= list.len() {
+        list
+    } else {
+        &list[..cap]
+    }
 }
 
 /// Add one ranked list into `scores`. A repeated id inside the same list keeps
@@ -830,9 +1105,20 @@ fn relevance(hit: &LexicalHit) -> f64 {
 /// same lenient rules as [`crate::scope::ConfigBindings::from_toml`]: unknown
 /// sections/keys, comments and malformed lines are ignored, never fatal).
 fn parse_gate_config(text: &str) -> (Option<bool>, Option<f64>) {
+    let entries = retrieval_entries(text);
+    let switch = entry(&entries, LexicalGate::CONFIG_SWITCH).and_then(parse_switch);
+    let fraction = entry(&entries, LexicalGate::CONFIG_FRACTION)
+        .and_then(|value| value.parse::<f64>().ok())
+        .filter(|number| number.is_finite());
+    (switch, fraction)
+}
+
+/// `key = value` pairs of the `[retrieval]` section, in file order. One scan
+/// serves the gate keys and the [`RetrievalLimits`] keys, so the section name
+/// and the value syntax have a single implementation.
+fn retrieval_entries(text: &str) -> Vec<(String, String)> {
     let mut section = String::new();
-    let mut switch = None;
-    let mut fraction = None;
+    let mut entries: Vec<(String, String)> = Vec::new();
     for line in text.lines() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -848,16 +1134,34 @@ fn parse_gate_config(text: &str) -> (Option<bool>, Option<f64>) {
         let Some((key, value)) = line.split_once('=') else {
             continue;
         };
-        let value = config_token(value);
-        match key.trim() {
-            LexicalGate::CONFIG_SWITCH => switch = parse_switch(&value),
-            LexicalGate::CONFIG_FRACTION => {
-                fraction = value.parse::<f64>().ok().filter(|number| number.is_finite());
-            }
-            _ => {}
-        }
+        entries.push((key.trim().to_owned(), config_token(value)));
     }
-    (switch, fraction)
+    entries
+}
+
+/// Value of the last occurrence of `key` (a repeated key keeps the file's last
+/// word, the same rule the gate keys follow).
+fn entry<'a>(entries: &'a [(String, String)], key: &str) -> Option<&'a str> {
+    entries
+        .iter()
+        .rev()
+        .find(|(name, _)| name == key)
+        .map(|(_, value)| value.as_str())
+}
+
+/// A non-negative count (`max_tokens`, `cap_per_source`); anything else — a
+/// negative number, a fraction, a word — is not a budget and yields `None`.
+fn parse_count(value: &str) -> Option<usize> {
+    value.trim().parse::<usize>().ok()
+}
+
+/// `$HOME/.mnemora/config.toml` body, when the operator wrote one. The single
+/// reader of that file for this module: [`LexicalGate::load`] and
+/// [`RetrievalLimits::load`] read one section, the same way.
+fn home_config() -> Option<String> {
+    std::env::var_os("HOME")
+        .map(|home| std::path::PathBuf::from(home).join(".mnemora").join("config.toml"))
+        .and_then(|path| std::fs::read_to_string(path).ok())
 }
 
 /// `key = value` value: quoted string up to the closing quote, otherwise the

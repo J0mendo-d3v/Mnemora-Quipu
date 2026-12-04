@@ -48,8 +48,43 @@
 //! reached declared expiry is a review trigger, never an automatic supersede
 //! (D25 "no auto-delete", S9 delicacy). A trace is read-only: it changes no
 //! state and never "corrects" what it observes.
+//!
+//! ## The provenance map and its token budget (S2)
+//!
+//! The report also carries a [`Provenance`] map: every source id the evidence
+//! lines cite, resolved to its uri and filled up to its own token budget in
+//! **reference order** (hindsight RE doc §4.8 / §9.2-2 — the same budget
+//! discipline as the fact page, applied a second time because a provenance a
+//! caller cannot afford to receive would make the fact's own budget a
+//! bookkeeping lie). The three states are kept apart on purpose:
+//!
+//! | state | list | meaning |
+//! |---|---|---|
+//! | resolved | [`Provenance::entries`] | the reference is in the map, with its uri |
+//! | did not fit | [`Provenance::omitted`] | the row exists, the budget discarded it |
+//! | does not exist | [`Provenance::missing`] | nothing to resolve; not a budget cut |
+//!
+//! [`Provenance::truncated`] is exactly "the budget discarded something", so a
+//! caller can tell a budget-truncated map from a dangling reference. The map
+//! skips an oversized reference without evicting the smaller ones behind it; it
+//! has **no floor of one**, because the floor of one is the *answer* rule (an
+//! empty page reads as "nothing is known"), and a map is a resolution aid, not
+//! the answer. Budgeting the map never drops evidence lines: they are the
+//! provenance itself, and a line whose reference is omitted still reports its
+//! role, state and locator.
+//!
+//! A reference that repeats within one fact (two locators, one source) is
+//! resolved once: the map is keyed by source id.
+//!
+//! Source anchor: RE doc §4.8 (`source_facts.py` — the same budget applied a
+//! second time) and §9.2 candidate 2 ("ADOPTAR TAL CUAL"); test HSI-006 in
+//! `crates/engine/tests/retrieval.rs` (§11).
 
-use rusqlite::{Connection, params};
+use std::collections::BTreeSet;
+
+use rusqlite::{Connection, OptionalExtension, params};
+
+use crate::query::{RetrievalLimits, TokenSpend, estimate_tokens};
 
 /// The trace verdict of one fact, from the stored columns.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -104,11 +139,41 @@ pub struct EvidenceLine {
     pub role: String,
     /// `mq_sources.source_type`, or the evidence kind when no source is bound.
     pub source_type: String,
+    /// The source row this line cites, when it cites one — the reference the
+    /// [`Provenance`] map resolves (a line may carry a reference that does not
+    /// resolve, or none at all).
+    pub source_id: Option<i64>,
     /// Locator inside the source (line, section, query), when recorded.
     pub locator: Option<String>,
     /// SHA-256 of the proving excerpt (the excerpt itself is never stored).
     pub excerpt_hash: Option<String>,
     pub state: EvidenceState,
+}
+
+/// One resolved provenance reference: a cited source id with the uri it
+/// resolves to (D28-P1: the reference travels, the content does not).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProvenanceEntry {
+    pub source_id: i64,
+    pub uri: String,
+    /// What this entry cost, in [`estimate_tokens`] of its uri.
+    pub tokens: usize,
+}
+
+/// The provenance map of one trace, filled up to its token budget (see the
+/// module docs for the three states and why they are separate).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Provenance {
+    /// Resolved references, in evidence order.
+    pub entries: Vec<ProvenanceEntry>,
+    /// References the budget could not carry, in evidence order.
+    pub omitted: Vec<i64>,
+    /// References whose source row does not exist, in evidence order.
+    pub missing: Vec<i64>,
+    /// What the map cost, in estimated tokens.
+    pub tokens: usize,
+    /// `true` exactly when the budget discarded a reference.
+    pub truncated: bool,
 }
 
 /// One graph edge the fact's subject or object participates in (v1 view of the
@@ -142,20 +207,34 @@ pub struct TraceReport {
     pub attributes_json: String,
     pub evidences: Vec<EvidenceLine>,
     pub bridge: Vec<BridgeLine>,
+    /// Resolved provenance references, budgeted (S2).
+    pub provenance: Provenance,
     pub verdict: Verdict,
     /// Stable reason literal for the verdict (`active`, `needs_review`,
     /// `expired`, `orphaned`, `superseded`, `no_evidence`).
     pub reason: &'static str,
 }
 
-/// Trace one fact. Returns `rusqlite::Error::QueryReturnedNoRows` when the id
-/// does not exist — an unknown id never produces an invented report.
+/// Trace one fact with the configured budgets ([`RetrievalLimits::load`]: the
+/// `[retrieval]` section of `$HOME/.mnemora/config.toml`, shipped defaults when
+/// absent). Returns `rusqlite::Error::QueryReturnedNoRows` when the id does not
+/// exist — an unknown id never produces an invented report.
 ///
 /// Read-only: every value is read from stored columns (D25 traceability, S9
 /// "no auto-delete"). The access log is **not** touched: tracing a fact is
 /// provenance inspection, not retrieval, and must not masquerade as salience
 /// (D27-PA5 counter split).
 pub fn trace_fact(conn: &Connection, fact_id: i64) -> rusqlite::Result<TraceReport> {
+    trace_fact_with_limits(conn, fact_id, &RetrievalLimits::load())
+}
+
+/// [`trace_fact`] with explicit budgets, so a test (or an ablation) never
+/// depends on the machine's config.
+pub fn trace_fact_with_limits(
+    conn: &Connection,
+    fact_id: i64,
+    limits: &RetrievalLimits,
+) -> rusqlite::Result<TraceReport> {
     let fact = conn.query_row(
         "SELECT predicate, fact_text, lifecycle_state, derived_freshness, expires_at,
                 superseded_by, recorded_at, attributes_json, scope_id, subject_node_id,
@@ -181,6 +260,7 @@ pub fn trace_fact(conn: &Connection, fact_id: i64) -> rusqlite::Result<TraceRepo
 
     let evidences = read_evidence(conn, fact_id, &fact.derived_freshness)?;
     let bridge = read_bridge(conn, fact.scope_id, fact.subject_node_id, fact.object_node_id)?;
+    let provenance = read_provenance(conn, &evidences, limits.provenance_max_tokens)?;
     let (verdict, reason) = verdict(&fact, &evidences);
 
     Ok(TraceReport {
@@ -195,6 +275,7 @@ pub fn trace_fact(conn: &Connection, fact_id: i64) -> rusqlite::Result<TraceRepo
         attributes_json: fact.attributes_json,
         evidences,
         bridge,
+        provenance,
         verdict,
         reason,
     })
@@ -229,9 +310,10 @@ fn read_evidence(
         Ok(EvidenceLine {
             role: row.get(0)?,
             source_type: row.get(1)?,
-            locator: row.get(2)?,
-            excerpt_hash: row.get(3)?,
-            state: match row.get::<_, i64>(4)? {
+            source_id: row.get(2)?,
+            locator: row.get(3)?,
+            excerpt_hash: row.get(4)?,
+            state: match row.get::<_, i64>(5)? {
                 0 => EvidenceState::Present,
                 1 => EvidenceState::StaleSource,
                 2 => EvidenceState::Orphan,
@@ -240,6 +322,54 @@ fn read_evidence(
         })
     })?;
     rows.collect()
+}
+
+/// Resolve the evidence references into a budgeted [`Provenance`] map (S2).
+///
+/// References are visited in evidence order and each distinct source id once: a
+/// referenced id whose row does not exist is `missing` (it costs nothing and is
+/// never a budget cut), one that exists but does not fit the budget is
+/// `omitted`, and the rest are resolved into `entries`. The budget is spent
+/// with the same skip rule as the fact page: an oversized uri steps aside for
+/// the shorter references ranked behind it.
+fn read_provenance(
+    conn: &Connection,
+    evidences: &[EvidenceLine],
+    max_tokens: usize,
+) -> rusqlite::Result<Provenance> {
+    let mut seen: BTreeSet<i64> = BTreeSet::new();
+    let mut spend = TokenSpend::new(max_tokens);
+    let mut map = Provenance::default();
+    let mut stmt = conn.prepare_cached("SELECT uri FROM mq_sources WHERE id = ?1")?;
+    for line in evidences {
+        let Some(source_id) = line.source_id else {
+            continue;
+        };
+        if !seen.insert(source_id) {
+            continue;
+        }
+        let uri: Option<String> = stmt
+            .query_row(params![source_id], |row| row.get(0))
+            .optional()?;
+        let Some(uri) = uri else {
+            map.missing.push(source_id);
+            continue;
+        };
+        let cost = estimate_tokens(&uri);
+        if !spend.admits(cost) {
+            map.omitted.push(source_id);
+            continue;
+        }
+        spend.spend(cost);
+        map.entries.push(ProvenanceEntry {
+            source_id,
+            uri,
+            tokens: cost,
+        });
+    }
+    map.tokens = spend.spent();
+    map.truncated = !map.omitted.is_empty();
+    Ok(map)
 }
 
 /// Edges where the fact's subject or object participates, oldest first. A fact
@@ -294,6 +424,7 @@ fn verdict(fact: &FactRow, evidences: &[EvidenceLine]) -> (Verdict, &'static str
 const EVIDENCE_SQL: &str = "
 SELECT ev.role,
        COALESCE(s.source_type, ev.evidence_kind) AS source_type,
+       ev.source_id,
        ev.source_locator,
        ev.excerpt_hash,
        CASE

@@ -208,6 +208,65 @@ fn search_pages_preview_rows_and_reports_truncation() {
     }
 }
 
+/// (6b) S1 + S5 (hindsight RE doc §4.8 / §9.2-1, HSI-004): the `[retrieval]
+/// max_tokens` budget is spent on the real `quipu_search` surface, so a zero
+/// token budget answers with **no facts** — an explicit budget verdict, not
+/// "nothing matched" — while the same corpus searched with the shipped budget
+/// still returns rows. Both daemons get their own `HOME`, so the machine's real
+/// `~/.mnemora/config.toml` cannot decide the assertion.
+#[test]
+fn search_honors_the_configured_token_budget() {
+    let home = tempfile::tempdir().expect("temp dir");
+    std::fs::create_dir_all(home.path().join(".mnemora")).expect("config dir");
+    std::fs::write(
+        home.path().join(".mnemora").join("config.toml"),
+        "[retrieval]\nmax_tokens = 0\n",
+    )
+    .expect("write config");
+    let capped = Daemon::spawn_with_home(home.path());
+    for index in 0..3 {
+        capture_fact(
+            &capped,
+            json!({
+                "text": format!("trigram marker number {index}"),
+                "predicate": format!("rel_{index}"),
+            }),
+        );
+    }
+    let report = expect_ok(capped.get(&format!("/search?q={}", urlencode("trigram marker"))));
+    assert_eq!(
+        report["rows"],
+        json!([]),
+        "a zero token budget is \"no facts\": {report}"
+    );
+    assert_eq!(
+        report["truncated"], true,
+        "the query matched and nothing was shown: {report}"
+    );
+    assert_eq!(report["bytes"], 2, "the empty payload: {report}");
+
+    // Control: the same corpus and query with no config file in `HOME` returns
+    // the facts, so the empty answer above is the budget and not the fixture.
+    let plain_home = tempfile::tempdir().expect("temp dir");
+    let plain = Daemon::spawn_with_home(plain_home.path());
+    for index in 0..3 {
+        capture_fact(
+            &plain,
+            json!({
+                "text": format!("trigram marker number {index}"),
+                "predicate": format!("rel_{index}"),
+            }),
+        );
+    }
+    let report = expect_ok(plain.get(&format!("/search?q={}", urlencode("trigram marker"))));
+    assert_eq!(
+        report["rows"].as_array().map(Vec::len),
+        Some(3),
+        "the shipped budget returns the matching facts: {report}"
+    );
+    assert_eq!(report["truncated"], false, "every match fitted: {report}");
+}
+
 /// (7) `/trace/{id}` mirrors the engine `TraceReport` (verdict present) and
 /// answers 404 for an unknown id.
 #[test]

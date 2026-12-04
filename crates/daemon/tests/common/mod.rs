@@ -50,29 +50,39 @@ impl Daemon {
     /// directory exactly like a real install started there (the hook tests need
     /// the daemon and `mnemora hook commit` to describe one scope).
     pub fn spawn_in(home: &Path, cwd: &Path) -> Daemon {
-        Daemon::spawn_configured(home, Some(cwd), REFUSING_PEER, REFUSING_PEER)
+        Daemon::spawn_configured(home, Some(cwd), REFUSING_PEER, REFUSING_PEER, None)
+    }
+
+    /// Spawn with `HOME` pointed at `home`, so `$HOME/.mnemora/config.toml` is
+    /// the test's own file and neither the machine's real config nor an
+    /// inherited `HOME` can decide what the daemon reads. State lives in
+    /// `home/data`, exactly like [`Daemon::spawn`].
+    pub fn spawn_with_home(home: &Path) -> Daemon {
+        Daemon::spawn_configured(home, None, REFUSING_PEER, REFUSING_PEER, Some(home))
     }
 
     /// Spawn with an explicit Engram base URL (`ENGRAM_URL`), so the reader
     /// trigger can be pinned against a local mock instead of the installed
     /// daemon.
     pub fn spawn_with_engram(home: &Path, engram_url: &str) -> Daemon {
-        Daemon::spawn_configured(home, None, engram_url, REFUSING_PEER)
+        Daemon::spawn_configured(home, None, engram_url, REFUSING_PEER, None)
     }
 
     /// Spawn with an explicit context7 base (`MNEMORA_CONTEXT7_URL`), so the
     /// startup job drain can be pinned against a local mock instead of the
     /// documented production URL.
     pub fn spawn_with_context7(home: &Path, context7_url: &str) -> Daemon {
-        Daemon::spawn_configured(home, None, REFUSING_PEER, context7_url)
+        Daemon::spawn_configured(home, None, REFUSING_PEER, context7_url, None)
     }
 
-    /// Shared spawn body: optional working directory plus the two peer bases.
+    /// Shared spawn body: optional working directory, the two peer bases and an
+    /// optional `HOME` override.
     fn spawn_configured(
         home: &Path,
         cwd: Option<&Path>,
         engram_url: &str,
         context7_url: &str,
+        home_env: Option<&Path>,
     ) -> Daemon {
         let data_dir = home.join("data");
         let mut command = Command::new(BIN);
@@ -88,6 +98,9 @@ impl Daemon {
             .env("MNEMORA_CONTEXT7_URL", context7_url)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        if let Some(home_env) = home_env {
+            command.env("HOME", home_env);
+        }
         if let Some(cwd) = cwd {
             command.current_dir(cwd);
         }
