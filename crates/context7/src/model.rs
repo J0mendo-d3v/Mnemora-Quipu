@@ -46,7 +46,7 @@ pub const LOCATOR_TEMPLATE: &str = "context7://{library_id}/{topic}#{ordinal}";
 /// doc comment, asserted as exact strings in tests) instead of guessing —
 /// version-unknown is captured as latest-at-fetch, not pinned (D25
 /// version_drift input).
-
+///
 // ---- documented banner template -----------------------------------------
 //
 // The version-unknown banner MUST be read as exactly this string, filled by

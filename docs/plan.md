@@ -99,5 +99,6 @@ Frozen = in force now, not aspirational; each policy cites its decision or commi
 - **Zero-warnings discipline enforced by CI** — `clippy -D warnings` + `RUSTFLAGS` warnings green (since `582fd2f`); test-suite counts stay inline in docs and move with the suite (docs_drift verifier pattern, §9 candidate 3).
 - **Workspace/install confinement** — `mnemora install` writes only user-scope config, never system paths, never sudo; `--check` first; refusals carry the `mv` remedy (`4a63663`).
 - **Root `CHANGELOG.md` deliberately absent** — release-notes ingestion gets its first dogfood when v1.3 cuts the changelog (user decision 2026-12-04).
+- **Adoption is never copy-paste** — anything chosen from an outside project is copied, adapted, understood (we analyze how it works), verified against our own behavior, improved where it falls short, and only then made ours (user directive 2026-12-04).
 
-10 policies frozen.
+11 policies frozen.

@@ -2,7 +2,7 @@
 //! [S10]/D26). The parent task fixes the dependency set (ureq, serde,
 //! serde_json; tiny_http dev-only), so `chrono`/`time` are out; `SystemTime`
 //! + the well known civil-date conversion is the exact engine precedent
-//! (SQLite `strftime('%Y-%m-%dT%H:%M:%fZ','now')`, engine store.rs DSN doc).
+//! (SQLite `strftime('%Y-%m-%dT%H:%M:%fZ','now')` — engine store.rs DSN doc).
 //!
 //! Civil conversion: `days_from_civil` inverse `civil_from_days` by Howard
 //! Hinnant (public domain, cited in the chrono crate docs) — reversible
