@@ -94,21 +94,83 @@
 //! edited file — a new `mq_sources` row, because the source identity includes
 //! the hash — appends a new observation instead of rewriting the old one.
 //!
-//! ## What R1 deliberately does NOT do
+//! ## S3 version-drift coupling (task R2)
 //!
-//! `mq_library_adoptions` is untouched: mapping a block to an adopted library
-//! version, and raising a `version_drift` candidate when a changelog is ahead
-//! of the adoption, is S3 and belongs to task R2. This module stops at
-//! parsing and storage.
+//! [`couple_changelog_drift`] runs AFTER [`ingest_changelog`] and writes no
+//! version row: it reads that observation back through the returned
+//! `source_id` ([`versions_for_source`]) and compares the file's latest numeric
+//! version with every effective adoption of the same scope (the
+//! `mq_library_adoptions` row `registry::latest_adoptions` reads: latest per
+//! `(manifest_path, library)`).
 //!
-//! RED STEP (done): the API shipped with empty parser results and an
-//! ingest that wrote nothing, so `tests/changelog.rs` observed its parser and
-//! idempotency assertions failing before these implementations landed.
+//! **The latest numeric version** is the highest block in the file whose token
+//! is numeric, compared by its numeric groups — the maximum, not the first
+//! block, so an ascending `RELEASES` file is compared as honestly as a
+//! newest-first `CHANGELOG.md`. A tie keeps the block that appears first. A
+//! named block (`Unreleased`) carries no numeric group, so it is never the
+//! latest numeric version: it cannot match and cannot look newer.
+//!
+//! **What "exceeds" means.** One leading `v`/`V` is dropped and the
+//! `-prerelease` / `+build` suffix is dropped with it, then the dot-separated
+//! groups are compared as integers with missing groups read as zero, so `18.2`
+//! equals `18.2.0` and `v1.2.3` equals `1.2.3`. Pre-release **ordering** is out
+//! of scope (there is no semver crate and the tag grammar carries no precedence
+//! rules here): a suffix never makes a version newer or older, it only
+//! disappears from the comparison, so `2.0.0-rc.1` equals `2.0.0`. An adoption
+//! whose stored version is not a numeric token group (`^18.2.0`, `latest`, the
+//! empty string of a manifest that declares no version) states no exact version
+//! and is skipped, never guessed at.
+//!
+//! | comparison with the latest numeric version | effect |
+//! | --- | --- |
+//! | no comparable adoption is below it and at least one equals it | `matched`: freshness OK, no candidate, no write |
+//! | at least one adoption is below it | ONE `fact_revalidation` candidate per library, naming the library, its adopted version(s), the seen version, the changelog path, the block's line range and the verbatim heading |
+//! | every adoption is above it | nothing: a changelog behind its adoption is not drift |
+//! | the file lists no numeric version | nothing: no coupling, no candidate (an unversioned changelog is not an error) |
+//!
+//! **Freshness OK is T7's own no-op arm.** The version_drift engine only ever
+//! writes the negative state — a bumped adoption flags the facts citing that
+//! library `at_review` / `needs_review` — so a version the changelog confirms
+//! needs no new vocabulary and changes no row: it is the same "nothing to
+//! propagate" state T7 reaches when a re-scanned manifest declares the adoption
+//! it already has. Writing `derived_freshness = 'active'` from here would
+//! silently clear a reviewer's flag, which D11 reserves for the human decision.
+//!
+//! **One typed kind, reused.** A drift is the candidate kind T7 already raises
+//! for a version bump: [`CandidateKind::FactRevalidation`], provenance
+//! `derived`, reason `version_drift <library> <adopted>→<seen>` (T7's exact
+//! reason format), so the review queue keeps one vocabulary and
+//! [`crate::store::freshness::decide_candidate`] treats it as before — a
+//! payload without an integer `fact_id` moves no fact.
+//!
+//! **Ambiguity is carried, never guessed.** A library can be adopted at more
+//! than one version in one scope (two manifests). Then no adoption is
+//! authoritative, so the candidate names every effective adoption in its
+//! payload (and puts all of them in the reason, comma-separated) instead of
+//! picking one. **One pending candidate per drift:** a re-run of the same
+//! coupling — the same library, adopted versions and seen version — reuses the
+//! proposal that is still open instead of duplicating it, and a decided one is
+//! never reused, so the next observation queues a fresh candidate (the same
+//! `status = 'pending'` boundary `restamp_pending_candidate` draws).
+//!
+//! **Scope isolation** is the SQL filter, not a caller promise: adoptions are
+//! read under the coupling's own scope, so one project's changelog can never
+//! couple another project's adoption.
+//!
+//! RED STEP (done): the API shipped with empty parser results, an ingest that
+//! wrote nothing and a coupling that returned an empty outcome, so
+//! `tests/changelog.rs` and `tests/changelog_drift.rs` observed their intended
+//! failures before these implementations landed.
+
+use std::cmp::Ordering;
 
 use rusqlite::{Connection, OptionalExtension, params};
 
-use crate::knowledge::{EvidenceRef, resolve_source};
+use crate::knowledge::{EvidenceRef, json_string, resolve_source};
 use crate::scope::{ScopeId, sha256};
+use crate::store::freshness::{
+    CandidateKind, CandidateProvenance, NewCandidate, propose_review_candidate,
+};
 use crate::store::scope_bindings::ensure_scope;
 
 /// `mq_sources.source_type` of a changelog file observation (frozen literal).
@@ -489,6 +551,334 @@ fn record_version(
         .optional()?
         .expect("the version row was just inserted or already existed");
     Ok(RecordedVersion { version: stored, created: inserted == 1 })
+}
+
+// ---------------------------------------------------------------------------
+// Version-drift coupling (S3, task R2)
+// ---------------------------------------------------------------------------
+
+/// One effective adoption of a library — the `mq_library_adoptions` row that
+/// currently speaks for it in one manifest (latest by `declared_at`, the row
+/// `registry::latest_adoptions` reads).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EffectiveAdoption {
+    pub manifest_path: String,
+    /// The declared version verbatim (`18.2.0`, `^18.2.0`, `>=1.0`; the pin
+    /// operator is already stripped by the registry parsers).
+    pub version: String,
+}
+
+/// One library whose adopted version the changelog's latest numeric version
+/// equals: freshness OK, so no candidate and no write.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdoptionMatch {
+    pub library: String,
+    /// The adopted version the file confirms, verbatim.
+    pub version: String,
+}
+
+/// One library the changelog lists a newer version of.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SeenDrift {
+    pub library: String,
+    /// Ecosystem of the library identity (npm `react` is not cargo `react`).
+    pub ecosystem: String,
+    /// Every effective adoption the comparison saw, in manifest-path order.
+    /// One entry is unambiguous; two or more ARE the ambiguity the candidate
+    /// carries instead of picking one.
+    pub adopted_versions: Vec<EffectiveAdoption>,
+    /// The file's latest numeric version, verbatim (`1.3.0`, `v1.3.0`).
+    pub seen_version: String,
+    pub changelog_path: String,
+    pub line_start: i64,
+    pub line_end: i64,
+    /// The block heading exactly as the file writes it.
+    pub heading: String,
+}
+
+/// Outcome of [`couple_changelog_drift`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChangelogDrift {
+    /// The latest numeric version the file lists; `None` when it lists none.
+    pub latest: Option<String>,
+    /// Libraries the file confirms at their adopted version.
+    pub matched: Vec<AdoptionMatch>,
+    /// Libraries the file is ahead of, in library-name order.
+    pub drifts: Vec<SeenDrift>,
+    /// The `fact_revalidation` candidate that represents each drift — raised by
+    /// this call, or the identical one still pending. Empty when nothing
+    /// drifted.
+    pub review_candidate_ids: Vec<i64>,
+}
+
+/// Couple one ingested changelog observation to the scope's adopted versions
+/// (S3): confirm matches, raise one typed candidate per library the file is
+/// ahead of. See the module docs for the comparison rule, the "freshness OK is
+/// a no-op" decision and the pending-proposal boundary.
+///
+/// `content` is the same text that was handed to [`ingest_changelog`]: the
+/// heading line is read from it at the stored 1-based `line_start`, so the
+/// evidence in the candidate is what the file says, never a reconstruction.
+/// A stored block whose line is absent from `content` names no heading, so the
+/// coupling reports nothing rather than a fabricated one.
+pub fn couple_changelog_drift(
+    conn: &Connection,
+    scope: &ScopeId,
+    ingest: &ChangelogIngest,
+    content: &str,
+) -> rusqlite::Result<ChangelogDrift> {
+    let mut outcome = ChangelogDrift {
+        latest: None,
+        matched: Vec::new(),
+        drifts: Vec::new(),
+        review_candidate_ids: Vec::new(),
+    };
+    // The observation, not "every row of the path": a re-ingested file is a
+    // second observation, and only this one's blocks are compared.
+    let rows = versions_for_source(conn, ingest.source_id)?;
+    let Some((block, tokens)) = latest_numeric_block(&rows) else {
+        return Ok(outcome);
+    };
+    outcome.latest = Some(block.version_label.clone());
+    let Some(line_start) = block.line_start else {
+        return Ok(outcome);
+    };
+    // No heading in the text this observation was parsed from means no
+    // verbatim evidence; the coupling reports nothing rather than a fake one.
+    let Some(heading) = heading_line(content, line_start) else {
+        return Ok(outcome);
+    };
+    let line_end = block.line_end.unwrap_or(line_start);
+
+    for (library, ecosystem, adoptions) in effective_adoptions(conn, scope)? {
+        let mut below = false;
+        let mut equal: Option<&EffectiveAdoption> = None;
+        for adoption in &adoptions {
+            // An adoption that states no exact version (`^18.2.0`, `latest`,
+            // the empty string) is not comparable and is skipped.
+            let Some(adopted_tokens) = numeric_tokens(&adoption.version) else {
+                continue;
+            };
+            match compare_tokens(&adopted_tokens, &tokens) {
+                Ordering::Less => below = true,
+                Ordering::Equal => equal = equal.or(Some(adoption)),
+                Ordering::Greater => {}
+            }
+        }
+        if !below {
+            // A file behind every adoption is not drift; a file equal to one
+            // confirms that adoption as current (freshness OK, no write).
+            if let Some(equal) = equal {
+                outcome.matched.push(AdoptionMatch {
+                    library: library.clone(),
+                    version: equal.version.clone(),
+                });
+            }
+            continue;
+        }
+        let drift = SeenDrift {
+            library: library.clone(),
+            ecosystem: ecosystem.clone(),
+            adopted_versions: adoptions,
+            seen_version: block.version_label.clone(),
+            changelog_path: block.uri.clone(),
+            line_start,
+            line_end,
+            heading: heading.clone(),
+        };
+        let reason = drift_reason(&drift);
+        // One pending candidate per library and drift: a re-run reuses the open
+        // proposal, a decided one is never rewritten (the boundary
+        // `restamp_pending_candidate` draws).
+        let candidate_id = match pending_drift_candidate(conn, scope, &library, &reason)? {
+            Some(id) => id,
+            None => {
+                let payload = drift_payload(&drift);
+                propose_review_candidate(
+                    conn,
+                    scope,
+                    &NewCandidate {
+                        kind: CandidateKind::FactRevalidation,
+                        provenance: CandidateProvenance::Derived,
+                        payload_json: &payload,
+                        proposed_a: Some(&library),
+                        proposed_b: None,
+                        reason: Some(&reason),
+                    },
+                )?
+                .id
+            }
+        };
+        outcome.review_candidate_ids.push(candidate_id);
+        outcome.drifts.push(drift);
+    }
+    Ok(outcome)
+}
+
+/// Every effective adoption of the scope, grouped by library identity
+/// (`mq_libraries` row: name + ecosystem) and ordered by `(name, ecosystem,
+/// manifest path)` — the same "latest per `(manifest_path, library)`" rows
+/// `registry::latest_adoptions` reads, across every manifest of the scope.
+fn effective_adoptions(
+    conn: &Connection,
+    scope: &ScopeId,
+) -> rusqlite::Result<Vec<(String, String, Vec<EffectiveAdoption>)>> {
+    let mut statement = conn.prepare(
+        "SELECT l.name, l.ecosystem, a.manifest_path, a.version
+         FROM mq_library_adoptions a
+         JOIN mq_libraries l ON l.id = a.library_id
+         WHERE a.scope_id = ?1
+           AND a.id = (
+               SELECT b.id FROM mq_library_adoptions b
+               WHERE b.scope_id = a.scope_id
+                 AND b.manifest_path = a.manifest_path
+                 AND b.library_id = a.library_id
+               ORDER BY b.declared_at DESC, b.id DESC
+               LIMIT 1
+           )
+         ORDER BY l.name, l.ecosystem, a.manifest_path",
+    )?;
+    let rows = statement
+        .query_map(params![scope.to_string()], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut grouped: Vec<(String, String, Vec<EffectiveAdoption>)> = Vec::new();
+    for (library, ecosystem, manifest_path, version) in rows {
+        let adoption = EffectiveAdoption { manifest_path, version };
+        match grouped.last_mut() {
+            Some((name, group_ecosystem, adoptions))
+                if *name == library && *group_ecosystem == ecosystem =>
+            {
+                adoptions.push(adoption);
+            }
+            _ => grouped.push((library, ecosystem, vec![adoption])),
+        }
+    }
+    Ok(grouped)
+}
+
+/// The block with the highest numeric version; on a tie the first block in file
+/// order. `None` when the file lists no numeric block.
+fn latest_numeric_block(rows: &[StoredVersion]) -> Option<(&StoredVersion, Vec<u64>)> {
+    let mut latest: Option<(&StoredVersion, Vec<u64>)> = None;
+    for row in rows {
+        let Some(tokens) = numeric_tokens(&row.version_label) else {
+            continue;
+        };
+        match &latest {
+            Some((_, best)) if compare_tokens(&tokens, best) != Ordering::Greater => {}
+            _ => latest = Some((row, tokens)),
+        }
+    }
+    latest
+}
+
+/// Numeric token groups of `version`: one leading `v`/`V` and any
+/// `-prerelease` / `+build` suffix are dropped, then the dot-separated groups
+/// are read as integers. `None` for a version that states no numeric groups
+/// (`Unreleased`, `^18.2.0`, `latest`, the empty string).
+fn numeric_tokens(version: &str) -> Option<Vec<u64>> {
+    let core = without_v(version.trim());
+    let core = &core[..core.find(['-', '+']).unwrap_or(core.len())];
+    let mut tokens = Vec::new();
+    for group in core.split('.') {
+        if group.is_empty() || !group.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        tokens.push(group.parse::<u64>().ok()?);
+    }
+    (!tokens.is_empty()).then_some(tokens)
+}
+
+/// Compare two numeric token groups, a missing group reading as zero (so `18.2`
+/// equals `18.2.0`).
+fn compare_tokens(left: &[u64], right: &[u64]) -> Ordering {
+    for index in 0..left.len().max(right.len()) {
+        let ordering = left
+            .get(index)
+            .copied()
+            .unwrap_or(0)
+            .cmp(&right.get(index).copied().unwrap_or(0));
+        if ordering != Ordering::Equal {
+            return ordering;
+        }
+    }
+    Ordering::Equal
+}
+
+/// The heading line of `content` at the stored 1-based `line_start`, trailing
+/// whitespace trimmed — the line as the file writes it.
+fn heading_line(content: &str, line_start: i64) -> Option<String> {
+    let index = usize::try_from(line_start).ok()?.checked_sub(1)?;
+    content.lines().nth(index).map(|line| line.trim_end().to_owned())
+}
+
+/// The candidate reason: T7's `version_drift <library> <from>→<to>` format, with
+/// every adopted version (comma-separated, manifest-path order) when the library
+/// is adopted more than once.
+fn drift_reason(drift: &SeenDrift) -> String {
+    let adopted = drift
+        .adopted_versions
+        .iter()
+        .map(|adoption| adoption.version.as_str())
+        .collect::<Vec<_>>()
+        .join(",");
+    format!("version_drift {} {}→{}", drift.library, adopted, drift.seen_version)
+}
+
+/// The candidate payload: the library identity, every effective adoption (one
+/// entry = unambiguous, several = the ambiguity itself) and the evidence triple
+/// (seen version, changelog path, line range, verbatim heading).
+fn drift_payload(drift: &SeenDrift) -> String {
+    let adoptions = drift
+        .adopted_versions
+        .iter()
+        .map(|adoption| {
+            format!(
+                "{{\"manifest_path\":{},\"version\":{}}}",
+                json_string(&adoption.manifest_path),
+                json_string(&adoption.version)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    format!(
+        "{{\"library\":{},\"ecosystem\":{},\"adopted_versions\":[{}],\"seen_version\":{},\"changelog_path\":{},\"line_start\":{},\"line_end\":{},\"heading\":{}}}",
+        json_string(&drift.library),
+        json_string(&drift.ecosystem),
+        adoptions,
+        json_string(&drift.seen_version),
+        json_string(&drift.changelog_path),
+        drift.line_start,
+        drift.line_end,
+        json_string(&drift.heading),
+    )
+}
+
+/// The id of the still-pending proposal that already names this drift, if any.
+/// The identity is the reason plus the proposed library — the same pair the
+/// queue shows a reviewer.
+fn pending_drift_candidate(
+    conn: &Connection,
+    scope: &ScopeId,
+    library: &str,
+    reason: &str,
+) -> rusqlite::Result<Option<i64>> {
+    conn.query_row(
+        "SELECT id FROM mq_review_candidates
+          WHERE scope_id = ?1 AND kind = ?2 AND status = 'pending'
+            AND COALESCE(proposed_a, '') = ?3 AND COALESCE(reason, '') = ?4
+          ORDER BY id LIMIT 1",
+        params![scope.to_string(), CandidateKind::FactRevalidation.as_str(), library, reason],
+        |row| row.get(0),
+    )
+    .optional()
 }
 
 fn read_stored_version(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredVersion> {

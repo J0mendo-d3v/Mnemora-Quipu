@@ -59,8 +59,15 @@
 //! heading conventions, no LLM, no regex/markdown/semver crate) and the
 //! provenance rows it stores — one `mq_sources` observation of the file plus
 //! one `mq_source_versions` row per block (line range, verbatim version string,
-//! body bullet count, migration 012). Mapping a block to an adopted version and
-//! raising `version_drift` is task R2 [S3] and stays out of this crate round.
+//! body bullet count, migration 012).
+//!
+//! R2 (same round, S3) adds [`changelog::couple_changelog_drift`]: after the
+//! ingest, the file's latest numeric version is compared with the scope's
+//! `mq_library_adoptions` — a match confirms the adoption (freshness OK, no
+//! write) and a newer version raises ONE derived `fact_revalidation` candidate
+//! carrying the adopted/seen pair plus the block's path, line range and verbatim
+//! heading (D11: a human decides). No new candidate kind, no new state, no
+//! network.
 
 pub mod changelog;
 pub mod codegraph;
