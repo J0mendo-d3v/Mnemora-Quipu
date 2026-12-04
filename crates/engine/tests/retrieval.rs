@@ -23,7 +23,11 @@
 //!     the byte budget, and UTF-8-safe label previews;
 //! 11. `trace_fact` maps evidence rows to present / stale_source / orphan /
 //!     missing from current columns and renders the freshness verdict;
-//! 12. a fact with no evidence is honestly `needs_review` / `no_evidence`.
+//! 12. a fact with no evidence is honestly `needs_review` / `no_evidence`;
+//! 13. S1 — the lexical admission gate runs on the candidate list before
+//!     fusion: a trigram-weak single-word hit is dropped when the gate is on,
+//!     absent config leaves the pre-gate page byte for byte, the floor is a
+//!     graded threshold, and the P2 keyword-bag queries are unchanged.
 //!
 //! Contracts: `docs/plan.md` §2 (D8, D12, D25, D28), §4; `odd/tasks/plan-v1.md`
 //! T10. Scratch state lives in the system temp dir, never inside the worktree.
@@ -33,7 +37,7 @@ use std::path::PathBuf;
 use rusqlite::{Connection, OptionalExtension, params};
 use tempfile::{TempDir, tempdir};
 
-use engine::query::{self, Budget, HitKind, HitKey, LexicalHit};
+use engine::query::{self, Budget, HitKind, HitKey, LexicalGate, LexicalHit};
 use engine::scope::ScopeId;
 use engine::store::Store;
 use engine::store::scope_bindings::ensure_scope;
@@ -244,6 +248,33 @@ fn lexical(store: &Store, scope_row: i64, term: &str, budget: &Budget) -> Vec<Le
     store
         .with_connection(|conn| query::lexical(conn, scope_row, term, budget))
         .expect("lexical search")
+}
+
+/// Lexical page with an **explicit** gate, so no test reads the machine's
+/// `~/.mnemora/config.toml` to decide what it asserts.
+fn lexical_gated(
+    store: &Store,
+    scope_row: i64,
+    term: &str,
+    budget: &Budget,
+    gate: &LexicalGate,
+) -> Vec<LexicalHit> {
+    store
+        .with_connection(|conn| query::lexical_with_gate(conn, scope_row, term, budget, gate))
+        .expect("gated lexical search")
+}
+
+/// Whole pipeline with an explicit gate (lexical page → gate → fusion → page).
+fn search_gated(
+    store: &Store,
+    scope_row: i64,
+    term: &str,
+    budget: &Budget,
+    gate: &LexicalGate,
+) -> query::SearchReport {
+    store
+        .write(|tx| query::search_with_gate(tx, scope_row, budget, term, gate))
+        .expect("gated search")
 }
 
 fn ids(hits: &[LexicalHit]) -> Vec<HitKey> {
@@ -1640,4 +1671,405 @@ fn trace_fact_without_evidence_is_needs_review_no_evidence() {
         .expect("lookup");
     assert_eq!(lookup, Some(fact));
     store.close().expect("close");
+}
+
+// ---------------------------------------------------------------------------
+// S1 — lexical admission gate before fusion
+// ---------------------------------------------------------------------------
+
+/// One gate fixture in its own database: a short fact that holds `auth` densely,
+/// a long fact that holds it once (the trigram-weak hit the gate exists to
+/// drop), four filler facts so the index has a realistic document count, and a
+/// node whose name also matches — it lives in the *node* index, a different
+/// bm25 scale (~1e-6 here against ~0.85 for the facts).
+///
+/// Each call builds an independent store, so two retrievals can be compared
+/// exactly: a first call's D27-PA5 access rows would otherwise raise the second
+/// call's salience and move the fused scores.
+struct GateWorld {
+    _dir: TempDir,
+    store: Store,
+    scope_row: i64,
+    node: i64,
+    dense: i64,
+    diluted: i64,
+}
+
+fn gate_world() -> GateWorld {
+    let (dir, store) = open_store();
+    let scope_row = scope_row_id(&store, &acme());
+    let node = insert_node(&store, scope_row, "auth-hub");
+    let dense = insert_fact(
+        &store,
+        scope_row,
+        node,
+        None,
+        Some("auth gate guards the endpoint"),
+        "active",
+    );
+    let diluted_text = format!("{}auth", "filler ".repeat(80));
+    let diluted = insert_fact(&store, scope_row, node, None, Some(&diluted_text), "active");
+    for text in [
+        "registry rows",
+        "manifest parsers",
+        "scope resolver",
+        "budget page",
+    ] {
+        insert_fact(&store, scope_row, node, None, Some(text), "active");
+    }
+    GateWorld {
+        _dir: dir,
+        store,
+        scope_row,
+        node,
+        dense,
+        diluted,
+    }
+}
+
+impl GateWorld {
+    fn dense_key(&self) -> HitKey {
+        HitKey {
+            kind: HitKind::Fact,
+            id: self.dense,
+        }
+    }
+
+    fn diluted_key(&self) -> HitKey {
+        HitKey {
+            kind: HitKind::Fact,
+            id: self.diluted,
+        }
+    }
+
+    fn node_key(&self) -> HitKey {
+        HitKey {
+            kind: HitKind::Node,
+            id: self.node,
+        }
+    }
+
+    fn lexical(&self, gate: &LexicalGate) -> Vec<LexicalHit> {
+        lexical_gated(&self.store, self.scope_row, "auth", &Budget::default(), gate)
+    }
+
+    fn search(&self, gate: &LexicalGate) -> query::SearchReport {
+        search_gated(&self.store, self.scope_row, "auth", &Budget::default(), gate)
+    }
+}
+
+/// Relevance (`-bm25`) of one hit, measured rather than assumed before a floor
+/// is chosen against it.
+fn relevance_of(page: &[LexicalHit], kind: HitKind, id: i64) -> f64 {
+    let wanted = HitKey { kind, id };
+    -page
+        .iter()
+        .find(|candidate| candidate.key == wanted)
+        .unwrap_or_else(|| panic!("{wanted:?} is not in {page:?}"))
+        .bm25
+}
+
+/// S1 + S3 (MNE-008 analog): the gate runs on the candidate list **before**
+/// fusion, so a single-word query whose hit is trigram-weak (the query word
+/// appears once inside a long document) is not a result when the gate is on,
+/// while the dense hit of the same query survives.
+///
+/// The floor is relative to the best score of the hit's own kind, and the
+/// fixture proves the separation it relies on instead of assuming it: the
+/// diluted fact scores less than half the dense one, and the matching node — a
+/// different FTS5 index, hence a different bm25 scale — is never compared
+/// against the fact corpus.
+#[test]
+fn admission_gate_drops_a_diluted_single_word_hit_before_fusion() {
+    let world = gate_world();
+    let (dense_key, diluted_key, node_key) =
+        (world.dense_key(), world.diluted_key(), world.node_key());
+
+    // Gate OFF: the ungated page holds both facts, dense first (bm25), and the
+    // node from its own index.
+    let ungated = world.lexical(&LexicalGate::disabled());
+    assert_eq!(ids(&ungated), vec![dense_key, diluted_key, node_key]);
+    let dense_relevance = relevance_of(&ungated, HitKind::Fact, world.dense);
+    let diluted_relevance = relevance_of(&ungated, HitKind::Fact, world.diluted);
+    assert!(
+        diluted_relevance * 2.0 < dense_relevance,
+        "fixture precondition: the diluted hit is under half the dense one \
+         (dense {dense_relevance}, diluted {diluted_relevance})"
+    );
+
+    // Gate ON at 0.5: the diluted fact is gone, the dense fact and the node hit
+    // stay.
+    let gate = LexicalGate::with_floor(0.5);
+    assert!(gate.is_enabled());
+    assert_eq!(gate.floor(), Some(0.5));
+    let gated = world.lexical(&gate);
+    assert_eq!(
+        ids(&gated),
+        vec![dense_key, node_key],
+        "the diluted single-word hit is dropped before fusion: {gated:?}"
+    );
+
+    // The same verdict through the whole pipeline: the dropped candidate is not
+    // ranked, not paged, and not access-bookkept (it is a fact, so the OFF page
+    // would have booked it).
+    let report = world.search(&gate);
+    assert_eq!(
+        report.rows.iter().map(|shown| shown.key).collect::<Vec<_>>(),
+        vec![dense_key, node_key],
+        "fused page: {report:?}"
+    );
+    assert_eq!(
+        count(&world.store, "mq_access_log"),
+        1,
+        "only the returned fact is access-bookkept"
+    );
+    world.store.close().expect("close");
+}
+
+/// S1 compatibility pin: **absent config means the gate is OFF**, and the OFF
+/// path is the pre-gate pipeline byte for byte (the P2 keyword-bag fix bea575c
+/// is measured against exactly this). Resolution goes through the same pure
+/// entry point production uses; only the file/env sources are supplied by the
+/// test, so the machine's real `~/.mnemora/config.toml` cannot decide it.
+#[test]
+fn the_gate_is_off_without_config_so_the_page_is_the_pre_gate_pipeline() {
+    // Absent config → OFF, and that is also the default and the explicit OFF.
+    let absent = LexicalGate::from_sources(None, None);
+    assert!(!absent.is_enabled(), "absent config must not invent a gate");
+    assert_eq!(absent.floor(), None);
+    assert_eq!(absent, LexicalGate::disabled());
+    assert_eq!(absent, LexicalGate::default());
+    // A config file without the keys (or with the switch on but no floor) is
+    // still no gate.
+    for text in [
+        "",
+        "[retrieval]",
+        "# commented out\n[projects.acme]\npath = \"/work/acme\"",
+        "[retrieval]\nlexical_gate = true\n",
+    ] {
+        assert!(
+            !LexicalGate::from_sources(Some(text), None).is_enabled(),
+            "config {text:?} must leave the gate OFF"
+        );
+    }
+
+    // Byte-identical OFF path in two independent stores: same rows, same order,
+    // same bm25 values, same page (score included).
+    let resolved_world = gate_world();
+    let explicit_world = gate_world();
+    let (dense_key, diluted_key, node_key) = (
+        resolved_world.dense_key(),
+        resolved_world.diluted_key(),
+        resolved_world.node_key(),
+    );
+    let resolved = resolved_world.lexical(&absent);
+    assert_eq!(resolved, explicit_world.lexical(&LexicalGate::disabled()));
+    assert_eq!(
+        ids(&resolved),
+        vec![dense_key, diluted_key, node_key],
+        "the OFF path keeps every candidate the lexical stage returned"
+    );
+    assert_eq!(
+        resolved_world.search(&absent),
+        explicit_world.search(&LexicalGate::disabled()),
+        "the whole page (rows, scores, truncation, byte count) is unchanged"
+    );
+    resolved_world.store.close().expect("close");
+    explicit_world.store.close().expect("close");
+}
+
+/// S1 "graded, not binary": the gate is a threshold on a continuous score, so a
+/// lower floor keeps strictly more candidates and the strictest floor keeps only
+/// the best of each kind — it never becomes an all-or-nothing category.
+#[test]
+fn the_gate_is_a_threshold_so_a_lower_floor_keeps_more_candidates() {
+    let world = gate_world();
+    let (dense_key, diluted_key, node_key) =
+        (world.dense_key(), world.diluted_key(), world.node_key());
+
+    let strict = world.lexical(&LexicalGate::with_floor(0.5));
+    let loose = world.lexical(&LexicalGate::with_floor(0.1));
+    assert_eq!(ids(&strict), vec![dense_key, node_key]);
+    assert_eq!(
+        ids(&loose),
+        vec![dense_key, diluted_key, node_key],
+        "a floor below the diluted hit's fraction keeps it: {loose:?}"
+    );
+
+    // The strictest admissible floor keeps exactly the best of each kind.
+    let top_only = world.lexical(&LexicalGate::with_floor(1.0));
+    assert_eq!(ids(&top_only), vec![dense_key, node_key]);
+
+    // Out-of-range floors are not a gate at all (never an emptied page).
+    for bad in [0.0, -0.5, 1.5, f64::NAN, f64::INFINITY] {
+        assert_eq!(
+            LexicalGate::with_floor(bad),
+            LexicalGate::disabled(),
+            "floor {bad} must not be a gate"
+        );
+    }
+    world.store.close().expect("close");
+}
+
+/// The two P2 dogfood facts in one database, in their own scope: the keyword
+/// bag fact (bea575c) and the scattered-words fact. Two independent stores can
+/// be compared exactly, so the gate-ON and gate-OFF pages (scores included) are
+/// directly comparable.
+struct P2World {
+    _dir: TempDir,
+    store: Store,
+    scope_row: i64,
+    bag_fact: i64,
+    scope_fact: i64,
+}
+
+fn p2_world() -> P2World {
+    let (dir, store) = open_store();
+    let scope_row = scope_row_id(&store, &acme());
+    let subject = insert_node(&store, scope_row, "Mnemora Quipu");
+    let bag_fact = insert_fact(
+        &store,
+        scope_row,
+        subject,
+        None,
+        Some(
+            "Mnemora Quipu uses no machine learning and no embeddings: retrieval is FTS5 \
+             plus graph traversal fused with RRF, entity resolution is fully deterministic.",
+        ),
+        "active",
+    );
+    let scope_fact = insert_fact(
+        &store,
+        scope_row,
+        subject,
+        None,
+        Some(
+            "Unit P1 decision: /summary and /status must honor a caller-named canonical \
+             scope (via existing scope_for); an unnamed call keeps the daemon's scope.",
+        ),
+        "active",
+    );
+    P2World {
+        _dir: dir,
+        store,
+        scope_row,
+        bag_fact,
+        scope_fact,
+    }
+}
+
+impl P2World {
+    fn lexical(&self, term: &str, gate: &LexicalGate) -> Vec<LexicalHit> {
+        lexical_gated(&self.store, self.scope_row, term, &Budget::default(), gate)
+    }
+
+    fn search(&self, term: &str, gate: &LexicalGate) -> query::SearchReport {
+        search_gated(&self.store, self.scope_row, term, &Budget::default(), gate)
+    }
+}
+
+/// S1 + S3 (MNE-008 analog; the P2 regression set is the pin): the P2 dogfood
+/// queries return **the same rows** with the gate ON and OFF — the gate cannot
+/// touch a candidate that is the best of its kind, which is what makes the
+/// AND-joined keyword bag safe — and a strong multi-word hit is unchanged.
+#[test]
+fn the_gate_keeps_the_p2_conversational_queries_unchanged() {
+    let off_world = p2_world();
+    let on_world = p2_world();
+    let gate = LexicalGate::with_floor(0.9);
+    assert!(gate.is_enabled());
+
+    for (term, id) in [
+        ("machine learning embeddings retrieval", off_world.bag_fact),
+        (
+            "caller-named canonical scope summary status",
+            off_world.scope_fact,
+        ),
+    ] {
+        let expected = HitKey {
+            kind: HitKind::Fact,
+            id,
+        };
+        let off = off_world.lexical(term, &LexicalGate::disabled());
+        let on = on_world.lexical(term, &gate);
+        assert_eq!(off, on, "gate ON must not change {term:?}: {on:?}");
+        assert_eq!(ids(&on), vec![expected], "term {term:?} finds its fact");
+
+        // The same through the whole pipeline (lexical → gate → fusion → page).
+        let off_report = off_world.search(term, &LexicalGate::disabled());
+        let on_report = on_world.search(term, &gate);
+        assert_eq!(off_report, on_report, "fused page for {term:?}");
+        assert_eq!(on_report.rows.len(), 1, "one strong multi-word hit");
+        assert_eq!(on_report.rows[0].key, expected);
+    }
+    off_world.store.close().expect("close");
+    on_world.store.close().expect("close");
+}
+
+/// S1 config plumbing: the documented keys of the `[retrieval]` section, the
+/// operator switch, and their precedence — the kill switches win, and an
+/// unrelated or mistyped value never switches the gate on.
+#[test]
+fn the_gate_resolves_from_config_and_env_with_the_kill_switch_winning() {
+    let enabled = "[retrieval]\nmin_lexical_fraction = 0.5\n";
+    assert_eq!(
+        LexicalGate::from_sources(Some(enabled), None),
+        LexicalGate::with_floor(0.5)
+    );
+    // Quoted value, trailing comment, and a real config file with other
+    // sections (the layout the scope resolver reads).
+    assert_eq!(
+        LexicalGate::from_sources(
+            Some(
+                "# durable layout\n[projects.acme-platform]\npath = \"/work/acme\"\n\n\
+                 [retrieval]\nmin_lexical_fraction = \"0.25\" # graded floor\n"
+            ),
+            None
+        ),
+        LexicalGate::with_floor(0.25)
+    );
+    // The keys belong to the `[retrieval]` section, not to any other table.
+    assert!(
+        !LexicalGate::from_sources(
+            Some("[search]\nmin_lexical_fraction = 0.5\nlexical_gate = true"),
+            None
+        )
+        .is_enabled()
+    );
+    // Explicit config kill switch beats the floor.
+    assert_eq!(
+        LexicalGate::from_sources(
+            Some("[retrieval]\nmin_lexical_fraction = 0.5\nlexical_gate = false"),
+            None
+        ),
+        LexicalGate::disabled()
+    );
+    // Operator switch beats the config file, in every documented spelling.
+    for off in ["0", "off", "false", "no", "OFF", " False "] {
+        assert_eq!(
+            LexicalGate::from_sources(Some(enabled), Some(off)),
+            LexicalGate::disabled(),
+            "env {off:?} must kill the gate"
+        );
+    }
+    // A value that is not an off-word never enables the gate by itself.
+    for other in ["1", "on", "true", "yes", "", "maybe"] {
+        assert_eq!(
+            LexicalGate::from_sources(Some(enabled), Some(other)),
+            LexicalGate::with_floor(0.5),
+            "env {other:?} must not change the config verdict"
+        );
+        assert!(
+            !LexicalGate::from_sources(None, Some(other)).is_enabled(),
+            "env {other:?} alone must not enable the gate"
+        );
+    }
+    // Unparseable or out-of-range floors leave the gate OFF.
+    for bad in ["0", "-0.5", "1.5", "nan", "inf", "half", ""] {
+        let text = format!("[retrieval]\nmin_lexical_fraction = {bad}");
+        assert!(
+            !LexicalGate::from_sources(Some(&text), None).is_enabled(),
+            "floor {bad:?} must not be a gate"
+        );
+    }
 }

@@ -14,6 +14,8 @@
 //!    their column-scoped triggers; this module only reads them. A caller's
 //!    term is a keyword bag: its words are ANDed, quoted one by one, and never
 //!    required to be contiguous (see [`match_pattern`]).
+//!    The page then passes the [`LexicalGate`] admission gate, which is OFF by
+//!    default (see the type docs for what the gate can and cannot measure).
 //! 2. [`graph_neighbors`] — bounded breadth-first expansion from the strongest
 //!    lexical node hits over the fresh edges of `mq_edges` (depth guard plus
 //!    the D13 1000-row cap).
@@ -103,6 +105,171 @@ pub mod consts {
     pub const PREVIEW_CHARS: usize = 160;
 }
 
+/// Lexical admission gate — S1 (Mnemosyne RE §4.2 / §8 item 4, adapted to a
+/// pipeline with no embeddings).
+///
+/// It runs on the lexical page **before** fusion (and before the graph walk,
+/// which seeds from that page): a candidate whose lexical score is below the
+/// configured floor is not ranked as a lexical hit and cannot seed the graph
+/// walk. The verdict is lexical admission only — the graph channel can still
+/// reach a dropped node as a neighbour of a kept one, which is a different
+/// signal and stays untouched.
+///
+/// ## Why the floor is relative, and why there is no coverage condition
+///
+/// The reference gate is `lexical < min_relevance && sim < admit → drop`. Two
+/// things in this pipeline make that shape unfit as written:
+///
+/// - **There is no vector channel** (D8): the `sim` exception can never be
+///   satisfied, so an absolute floor would be the only net.
+/// - **`bm25()` magnitude is not commensurable.** With the trigram tokenizer the
+///   score is driven by term frequency and inverse document frequency, and FTS5
+///   clamps a non-positive idf to `1e-6`. Measured by the S1 tests: a
+///   single word present in 2 of 6 documents scores ≈0.85 when the hit is dense
+///   and ≈0.21 when the same word appears once in a long document — while the
+///   *same* single word in a one-row index (the node index of a small graph)
+///   scores ≈1e-6. An absolute floor therefore drops perfectly matching rows as
+///   a function of corpus shape, and it would break S1's own rule that a
+///   single-word query which fully matches a fact must still surface.
+/// - **Multi-word coverage is vacuous here.** [`match_pattern`] ANDs the words,
+///   so every returned row already contains *all* matchable query words; the
+///   only word it cannot constrain is a sub-trigram word, which it drops from
+///   the pattern entirely (no row can violate it). A coverage fraction would be
+///   `1.0` for every candidate by construction — a condition that can never
+///   fire, so this gate does not ship one.
+///
+/// The frozen shape is therefore **the lexical floor only**, expressed as a
+/// fraction of the best lexical score *of the candidate's own kind* in the same
+/// fetched page:
+///
+/// ```text
+/// relevance(hit) = -bm25(hit)                    (FTS5 renders best-first as negative)
+/// admit(hit)     = relevance(hit) >= floor * max relevance of hit's kind
+/// ```
+///
+/// Normalizing inside a kind cancels the idf scale (one configured value works
+/// across corpora) and never compares two `bm25()` scales that the indexes do
+/// not share (nodes, facts and symbols are three corpora — the same caveat that
+/// makes fusion rank-based). It stays graded: the floor is a threshold on a
+/// continuous score, so a lower floor keeps strictly more candidates, and a
+/// page whose best candidate is the only one is never emptied.
+///
+/// ## Configuration and kill switches (absent config ⇒ gate OFF)
+///
+/// ```toml
+/// [retrieval]
+/// min_lexical_fraction = 0.5   # 0 < f <= 1; enables the gate
+/// lexical_gate = false         # explicit off, wins over the floor
+/// ```
+///
+/// or the operator environment switch `MNEMORA_LEXICAL_GATE=0|off|false|no`
+/// (it wins over the config file). A missing, unreadable or malformed config
+/// leaves the gate OFF, which is byte-for-byte the pre-gate pipeline — that OFF
+/// path is the compatibility pin for the P2 keyword-bag fix (bea575c). An
+/// out-of-range floor (`0`, `>1`, `NaN`) is not a gate either.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct LexicalGate {
+    /// `Some(f)` when the gate is enabled, with `0 < f <= 1`.
+    min_fraction: Option<f64>,
+}
+
+impl LexicalGate {
+    /// Operator environment kill switch (wins over the config file).
+    pub const ENV: &'static str = "MNEMORA_LEXICAL_GATE";
+    /// Config section that owns the gate keys.
+    pub const CONFIG_SECTION: &'static str = "retrieval";
+    /// Config key enabling the gate (fraction of the kind's best score).
+    pub const CONFIG_FRACTION: &'static str = "min_lexical_fraction";
+    /// Config key switching the gate off explicitly.
+    pub const CONFIG_SWITCH: &'static str = "lexical_gate";
+
+    /// The gate OFF: every candidate the lexical stage returns is kept.
+    pub fn disabled() -> LexicalGate {
+        LexicalGate { min_fraction: None }
+    }
+
+    /// The gate ON with `fraction` of the best score of the hit's own kind.
+    /// Out-of-range or non-finite values are not a gate (OFF), never an
+    /// inverted or always-empty filter.
+    pub fn with_floor(fraction: f64) -> LexicalGate {
+        if fraction.is_finite() && fraction > 0.0 && fraction <= 1.0 {
+            LexicalGate {
+                min_fraction: Some(fraction),
+            }
+        } else {
+            LexicalGate::disabled()
+        }
+    }
+
+    /// The configured floor, or `None` when the gate is OFF.
+    pub fn floor(&self) -> Option<f64> {
+        self.min_fraction
+    }
+
+    /// Whether the gate would drop anything at all.
+    pub fn is_enabled(&self) -> bool {
+        self.min_fraction.is_some()
+    }
+
+    /// Resolve the gate from a config file body and an environment switch
+    /// value. Pure: the caller supplies both sources, so the resolution rule
+    /// (kill switches first, then the floor) is testable without touching the
+    /// process environment or the user's home directory.
+    pub fn from_sources(config: Option<&str>, env: Option<&str>) -> LexicalGate {
+        if env.is_some_and(is_off_switch) {
+            return LexicalGate::disabled();
+        }
+        let Some(text) = config else {
+            return LexicalGate::disabled();
+        };
+        let (switch, fraction) = parse_gate_config(text);
+        if switch == Some(false) {
+            return LexicalGate::disabled();
+        }
+        match fraction {
+            Some(fraction) => LexicalGate::with_floor(fraction),
+            None => LexicalGate::disabled(),
+        }
+    }
+
+    /// Resolve the gate from `$HOME/.mnemora/config.toml` plus the operator
+    /// switch — the same file and the same lenient reading as
+    /// [`crate::scope::ConfigBindings::load`]. Absent, unreadable or malformed
+    /// config means OFF. Nothing is cached, so an operator edit takes effect on
+    /// the next retrieval.
+    pub fn load() -> LexicalGate {
+        let config = std::env::var_os("HOME")
+            .map(|home| std::path::PathBuf::from(home).join(".mnemora").join("config.toml"))
+            .and_then(|path| std::fs::read_to_string(path).ok());
+        let env = std::env::var(Self::ENV).ok();
+        LexicalGate::from_sources(config.as_deref(), env.as_deref())
+    }
+
+    /// Apply the gate to one lexical page: per kind, drop every candidate below
+    /// `floor * best`. A kind whose best relevance is not positive is left
+    /// untouched (there is nothing to normalize against, so nothing is
+    /// invented), and with the gate OFF the page is returned unchanged.
+    fn admit(&self, hits: Vec<LexicalHit>) -> Vec<LexicalHit> {
+        let Some(floor) = self.min_fraction else {
+            return hits;
+        };
+        let mut best = [0.0_f64; 3];
+        for hit in &hits {
+            let slot = &mut best[hit.key.kind.slot()];
+            let value = relevance(hit);
+            if value > *slot {
+                *slot = value;
+            }
+        }
+        hits.into_iter()
+            .filter(|hit| {
+                let scale = best[hit.key.kind.slot()];
+                !(scale > 0.0) || relevance(hit) >= floor * scale
+            })
+            .collect()
+    }
+}
+
 /// Milliseconds per day, the ACT-R age unit (see [`act_r_bonus`]).
 const MS_PER_DAY: f64 = 86_400_000.0;
 
@@ -158,6 +325,17 @@ impl HitKind {
             0 => HitKind::Node,
             1 => HitKind::Fact,
             _ => HitKind::Symbol,
+        }
+    }
+
+    /// Fixed slot of the kind in the per-kind arrays [`LexicalGate`] scores
+    /// against; the index is the reason the three bm25 corpora are never
+    /// compared with each other.
+    fn slot(self) -> usize {
+        match self {
+            HitKind::Node => 0,
+            HitKind::Fact => 1,
+            HitKind::Symbol => 2,
         }
     }
 }
@@ -236,7 +414,8 @@ impl SearchReport {
 }
 
 /// Lexical search over the three FTS5 indexes (migration 008), ranked by
-/// `bm25()` and capped at the row budget.
+/// `bm25()` and capped at the row budget, with the [`LexicalGate`] resolved
+/// from `$HOME/.mnemora/config.toml` plus the operator switch.
 ///
 /// Cross-kind ordering uses each index's own `bm25()` value. bm25 scales differ
 /// between corpora, which is why fusion later uses *ranks*, not these scores;
@@ -247,7 +426,19 @@ pub fn lexical(
     term: &str,
     budget: &Budget,
 ) -> rusqlite::Result<Vec<LexicalHit>> {
-    Ok(lexical_page(conn, scope_int, term, budget.max_rows)?.0)
+    lexical_with_gate(conn, scope_int, term, budget, &LexicalGate::load())
+}
+
+/// [`lexical`] with an explicit gate: the caller decides whether the admission
+/// gate runs, so a test (or an ablation) never depends on the machine's config.
+pub fn lexical_with_gate(
+    conn: &Connection,
+    scope_int: i64,
+    term: &str,
+    budget: &Budget,
+    gate: &LexicalGate,
+) -> rusqlite::Result<Vec<LexicalHit>> {
+    Ok(lexical_page(conn, scope_int, term, budget.max_rows, gate)?.0)
 }
 
 /// Graph expansion from one node: breadth-first over `mq_edges`, at most
@@ -364,8 +555,10 @@ pub fn combined_rank<K: Ord + Clone>(
     )
 }
 
-/// The top-level retrieval call: lexical search → bounded graph expansion →
-/// weighted fusion with salience → one budgeted page.
+/// The top-level retrieval call: lexical search → admission gate → bounded
+/// graph expansion → weighted fusion with salience → one budgeted page.
+/// The gate is resolved from `$HOME/.mnemora/config.toml` plus the operator
+/// switch (absent config = OFF, the pre-gate pipeline).
 ///
 /// Bookkeeping side effect (D27-PA5): every returned **fact** gets one access
 /// timestamp, so the next call's salience reflects this retrieval. Run the call
@@ -378,7 +571,21 @@ pub fn search(
     budget: &Budget,
     term: &str,
 ) -> rusqlite::Result<SearchReport> {
-    let (lexical_hits, more_lexical) = lexical_page(conn, scope_int, term, budget.max_rows)?;
+    search_with_gate(conn, scope_int, budget, term, &LexicalGate::load())
+}
+
+/// [`search`] with an explicit admission gate — the frozen shape of S1: the gate
+/// runs on the candidate list **before** fusion, so a dropped candidate is never
+/// ranked, never seeds the graph walk and never reaches the page as a lexical
+/// hit.
+pub fn search_with_gate(
+    conn: &Connection,
+    scope_int: i64,
+    budget: &Budget,
+    term: &str,
+    gate: &LexicalGate,
+) -> rusqlite::Result<SearchReport> {
+    let (lexical_hits, more_lexical) = lexical_page(conn, scope_int, term, budget.max_rows, gate)?;
 
     let mut labels: BTreeMap<HitKey, String> = BTreeMap::new();
     for hit in &lexical_hits {
@@ -476,12 +683,16 @@ pub fn search(
 
 /// One lexical page plus the "more rows existed" flag. The SQL fetches one row
 /// more than the page so truncation is observable without a second scan
-/// (`COUNT(*)` over a MATCH would defeat the cost order, D28-P4).
+/// (`COUNT(*)` over a MATCH would defeat the cost order, D28-P4), and the
+/// admission gate then filters that fetched page (a gated-out row is dropped but
+/// still counts as "more rows than this page carries", so the flag stays
+/// honest).
 fn lexical_page(
     conn: &Connection,
     scope_int: i64,
     term: &str,
     limit: usize,
+    gate: &LexicalGate,
 ) -> rusqlite::Result<(Vec<LexicalHit>, bool)> {
     let Some(pattern) = match_pattern(term) else {
         return Ok((Vec::new(), false));
@@ -502,7 +713,7 @@ fn lexical_page(
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let more = hits.len() > limit;
     hits.truncate(limit);
-    Ok((hits, more))
+    Ok((gate.admit(hits), more))
 }
 
 /// Rank fusion core shared by [`rrf_fuse`] and [`combined_rank`].
@@ -605,6 +816,77 @@ fn match_pattern(term: &str) -> Option<String> {
 /// a byte slice, so a multi-byte character is never split.
 fn preview(text: &str) -> String {
     text.chars().take(consts::PREVIEW_CHARS).collect()
+}
+
+/// Lexical relevance of one hit: FTS5 renders `bm25()` best-first as a negative
+/// number, so the sign flip gives "larger is better" without touching the score.
+fn relevance(hit: &LexicalHit) -> f64 {
+    -hit.bm25
+}
+
+/// Gate config parse: `(lexical_gate, min_lexical_fraction)` from the
+/// `[retrieval]` section of the hand-parsed config file (no TOML dependency,
+/// same lenient rules as [`crate::scope::ConfigBindings::from_toml`]: unknown
+/// sections/keys, comments and malformed lines are ignored, never fatal).
+fn parse_gate_config(text: &str) -> (Option<bool>, Option<f64>) {
+    let mut section = String::new();
+    let mut switch = None;
+    let mut fraction = None;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some(header) = line.strip_prefix('[') {
+            section = header.strip_suffix(']').unwrap_or("").trim().to_owned();
+            continue;
+        }
+        if section != LexicalGate::CONFIG_SECTION {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let value = config_token(value);
+        match key.trim() {
+            LexicalGate::CONFIG_SWITCH => switch = parse_switch(&value),
+            LexicalGate::CONFIG_FRACTION => {
+                fraction = value.parse::<f64>().ok().filter(|number| number.is_finite());
+            }
+            _ => {}
+        }
+    }
+    (switch, fraction)
+}
+
+/// `key = value` value: quoted string up to the closing quote, otherwise the
+/// bare token up to a trailing `#` comment (the same rule
+/// [`crate::scope::ConfigBindings::from_toml`] applies to `path`).
+fn config_token(raw: &str) -> String {
+    let raw = raw.trim();
+    for quote in ['"', '\''] {
+        if let Some(rest) = raw.strip_prefix(quote)
+            && let Some(end) = rest.find(quote)
+        {
+            return rest[..end].to_owned();
+        }
+    }
+    raw.split('#').next().unwrap_or("").trim().to_owned()
+}
+
+/// On/off word for the config switch; anything else is not a decision.
+fn parse_switch(value: &str) -> Option<bool> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "true" | "on" | "yes" | "1" => Some(true),
+        "false" | "off" | "no" | "0" => Some(false),
+        _ => None,
+    }
+}
+
+/// The `MNEMORA_LEXICAL_GATE` kill-switch word: exactly the "off" vocabulary,
+/// so an unrelated or mistyped value never switches the gate on by accident.
+fn is_off_switch(value: &str) -> bool {
+    parse_switch(value) == Some(false)
 }
 
 /// Parse the storage timestamp shape (`YYYY-MM-DDTHH:MM:SS[.fff]Z`, RFC3339

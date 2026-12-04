@@ -42,7 +42,10 @@
 //! search, bounded graph expansion, reciprocal-rank fusion and the ACT-R
 //! salience term behind one `Budget` (D8, D12, D28-P4/P5) — and the
 //! `quipu_trace` core in [`trace`] that explains a fact's freshness verdict
-//! from its stored evidence and edges (D25).
+//! from its stored evidence and edges (D25). S1 adds
+//! [`query::LexicalGate`], the lexical admission gate that runs on the lexical
+//! page before fusion, and which stays OFF unless `~/.mnemora/config.toml`
+//! `[retrieval]` configures a floor.
 //!
 //! C2 (round `usage-metrics-and-hooks` [S2]) adds [`hook`], the deterministic
 //! post-commit hook: the paths one commit changed → the code symbols indexed
