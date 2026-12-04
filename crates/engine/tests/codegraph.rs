@@ -283,8 +283,8 @@ fn migration_005_lands_on_top_of_004() {
     let (_dir, store) = open_store();
     assert_eq!(
         store.schema_version().expect("schema version"),
-        11,
-        "005 is applied (later additive migrations such as 006/007/008/009/010/011 also land on this open)"
+        12,
+        "005 is applied (later additive migrations such as 006/007/008/009/010/011/012 also land on this open)"
     );
 
     let (migrations, tables, mutation_indexes, stat_columns) = store
@@ -315,7 +315,7 @@ fn migration_005_lands_on_top_of_004() {
             Ok((migrations, tables, mutation_indexes, stat_columns))
         })
         .expect("inspect code-graph schema");
-    assert_eq!(migrations, 11, "001 through 011 are each recorded once");
+    assert_eq!(migrations, 12, "001 through 012 are each recorded once");
     assert_eq!(tables, 3, "migration 005 created mq_files, mq_code_symbols, mq_unresolved_refs");
     assert_eq!(mutation_indexes, 4, "migration 005 created its four lookup indexes");
     assert_eq!(

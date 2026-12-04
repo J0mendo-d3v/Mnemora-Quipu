@@ -173,8 +173,8 @@ fn migration_006_adds_library_registry_and_job_queue() {
     let (_dir, store) = open_store();
     assert_eq!(
         store.schema_version().expect("schema version"),
-        11,
-        "migration 011 is the latest applied version"
+        12,
+        "migration 012 is the latest applied version"
     );
     let (migrations, tables, indexes) = store
         .with_connection(|conn| {
@@ -197,7 +197,7 @@ fn migration_006_adds_library_registry_and_job_queue() {
             Ok((migrations, tables, indexes))
         })
         .expect("inspect registry schema");
-    assert_eq!(migrations, 11, "001 through 011 are each recorded once");
+    assert_eq!(migrations, 12, "001 through 012 are each recorded once");
     assert_eq!(tables, 3, "migration 006 created its three tables");
     assert_eq!(indexes, 2, "migration 006 created its two lookup indexes");
 

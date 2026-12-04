@@ -53,7 +53,16 @@
 //! `fact_revalidation` review candidate per affected fact. [`gitmeta`] grows the
 //! single `git` read it needs ([`gitmeta::last_commit`]). No LLM, no job queue,
 //! no watcher: the hook runs only when a human or a git hook invokes it.
+//!
+//! R1 (round `release-notes-ingestion` [S1,S2]) adds [`changelog`]: the
+//! deterministic markdown version-block parser (keep-a-changelog and plain
+//! heading conventions, no LLM, no regex/markdown/semver crate) and the
+//! provenance rows it stores — one `mq_sources` observation of the file plus
+//! one `mq_source_versions` row per block (line range, verbatim version string,
+//! body bullet count, migration 012). Mapping a block to an adopted version and
+//! raising `version_drift` is task R2 [S3] and stays out of this crate round.
 
+pub mod changelog;
 pub mod codegraph;
 pub mod engram_reader;
 pub mod gitmeta;

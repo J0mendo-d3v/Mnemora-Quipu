@@ -16,15 +16,15 @@ use rusqlite::params;
 use serde_json::Value;
 
 /// (1) `/health` answers 200 with the contract shape and the applied schema
-/// version (migration 011 = 11).
+/// version (migration 012 = 12).
 #[test]
-fn health_reports_ok_and_schema_version_11() {
+fn health_reports_ok_and_schema_version_12() {
     let temp = tempfile::tempdir().expect("temp dir");
     let daemon = Daemon::spawn(temp.path());
 
     let health = expect_ok(daemon.get("/health"));
     assert_eq!(health["ok"], Value::Bool(true));
-    assert_eq!(health["schema_version"], Value::from(11));
+    assert_eq!(health["schema_version"], Value::from(12));
     assert!(
         health["version"].as_str().is_some_and(|version| !version.is_empty()),
         "version literal: {health}"

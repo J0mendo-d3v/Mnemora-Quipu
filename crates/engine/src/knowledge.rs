@@ -835,7 +835,10 @@ fn bind_evidence(
 
 /// Resolve-or-create the source row for one evidence reference, deduped by
 /// `(scope, source_type, uri, content_hash)`; a hit refreshes `last_seen_at`.
-fn resolve_source(
+/// Shared with `mq_sources`'s second writer [`crate::changelog`] so every
+/// source row in the engine is created by the same rule (migration 004's
+/// unique index is what makes the dedupe total).
+pub(crate) fn resolve_source(
     conn: &Connection,
     scope_row: i64,
     reference: &EvidenceRef<'_>,
