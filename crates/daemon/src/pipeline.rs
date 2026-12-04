@@ -17,6 +17,11 @@
 //! 4. Every manifest the registry parses is synced through
 //!    [`registry::sync_manifest`] — adoption history plus the in-transaction
 //!    `version_drift` propagation and the post-commit `evidence_fetch` enqueue.
+//! 4b. Release notes (S4, round `release-notes-ingestion`): the repo-root
+//!    release-notes files are parsed by the deterministic changelog parser and
+//!    coupled to the adoptions the step above just recorded. No new tool, no
+//!    new phase command: this is a stage of the one sync (the "Release-notes
+//!    stage (S4)" section below is its contract).
 //! 5. [`gitmeta::attribute`] runs one `git log` pass over the changed files and
 //!    the manifests; manifest adoptions are enriched through
 //!    [`registry::backfill_adopted_from_commit`]. Outside a repository the pass
@@ -36,7 +41,9 @@
 //! `scan_ms` covers the plan (stored-row read + stat-gated scan), `parse_ms`
 //! the files this run actually parsed — a warm sync that skips every unchanged
 //! file reports `0`, which is what makes the saving visible — and `drift_ms`
-//! the reconcile the engine measures inside the apply transaction. The file
+//! the reconcile the engine measures inside the apply transaction. `manifests_ms`
+//! is the adoption phase: the manifest sync of step 4 plus, right after it, the
+//! release-notes stage of step 4b. The file
 //! counts say the same in numbers: `files_scanned` is the scan's batch,
 //! `files_parsed` the files handed to the parser, `files_persisted` the files
 //! whose symbol rows were written and `files_skipped` the files the plan (and,
@@ -49,6 +56,38 @@
 //! Network work is never inside a transaction: `/sync` only enqueues
 //! `evidence_fetch` rows, and [`run_next_job`] executes a dequeued one after
 //! its queue transaction committed (D27-PA3).
+//!
+//! ## Release-notes stage (S4)
+//!
+//! The stage reads **repo-root** release notes only — first-party and
+//! deterministic (S1), never recursive. The accepted names are exactly
+//! `CHANGELOG`, `CHANGELOG*.md` (the `CHANGELOG` prefix with any suffix and the
+//! `.md` extension, so `CHANGELOG.md`, `CHANGELOG-2024.md` and
+//! `CHANGELOG_v2.md` all match), `RELEASES` and `RELEASES.md`, matched
+//! case-sensitively against the file name of a regular file in `root` itself. A
+//! `sub/dir/CHANGELOG.md` is therefore never read, and no walk descends.
+//!
+//! Per file it calls [`changelog::ingest_changelog`] and immediately
+//! [`changelog::couple_changelog_drift`] with the SAME text (R2's caller
+//! contract: the coupling reads its evidence — the heading line — out of the
+//! bytes that were parsed). Both run inside the stage's one write transaction,
+//! with every file read BEFORE `BEGIN IMMEDIATE`, so the file phase keeps its
+//! "no file I/O inside a transaction" discipline. Files are independent: no
+//! file's parse or coupling reads another's state, and a file that cannot be
+//! read is reported in `notes`, skipped, and its error recorded for
+//! `/doctor`.
+//!
+//! The stage performs **no network work**: coupling only compares stored
+//! adoptions and enqueues review candidates (D11/D27-PA3), and the
+//! `evidence_fetch` jobs of a version bump stay the manifest stage's.
+//!
+//! Its outcome is recorded once per scope in `mq_reader_state` (stream key
+//! `changelog`) as a [`ChangelogStatus`]: the files seen, the version blocks
+//! found, the drift candidates raised and the LAST file's path, content hash and
+//! error. `/summary` reports that record as the `release_notes` counter and
+//! `mnemora doctor` as its `changelog_parse` row — one writer, two readers, so
+//! the two surfaces can never disagree. A repo without release notes leaves no
+//! status row at all and both surfaces report zeros.
 //!
 //! ## `/jobs/run` — `evidence_fetch` against context7
 //!
@@ -65,18 +104,22 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use context7::Context7Client;
+use engine::changelog;
 use engine::codegraph;
 use engine::engram_reader;
 use engine::gitmeta;
 use engine::registry::{self, JobCompletion, SyncJob, parse_manifest};
 use engine::scope::ScopeId;
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 
 use crate::api::{ApiError, DaemonState};
 
 /// `mq_reader_state` stream name of the post-sync promotion cursor (S15).
 const PROMOTE_STATE_KEY: &str = "engram-promote";
+
+/// `mq_reader_state` stream name of the last release-notes parse (S4).
+const CHANGELOG_STATE_KEY: &str = "changelog";
 
 /// Manifest file names the registry knows (D26 list; mirrors
 /// `registry::parse_manifest`). Discovery never guesses by extension.
@@ -137,6 +180,46 @@ fn discover_manifests(root: &Path) -> Vec<PathBuf> {
 
 fn relative_string(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
+}
+
+/// Whether one file NAME is a release-notes file the stage accepts (S1):
+/// `CHANGELOG`, `CHANGELOG*.md`, `RELEASES` or `RELEASES.md`, matched
+/// case-sensitively. The exact set is documented on the module's
+/// "Release-notes stage (S4)" section.
+fn is_changelog_name(name: &str) -> bool {
+    name == "CHANGELOG"
+        || name == "RELEASES"
+        || name == "RELEASES.md"
+        || (name.starts_with("CHANGELOG") && name.ends_with(".md"))
+}
+
+/// Root-level release-notes files of `root`, sorted, as repo-relative names.
+///
+/// One `read_dir` of `root` and nothing else: the stage is root-level only
+/// (S1), so no directory is entered, no symlink is followed and a nested
+/// changelog can never be discovered.
+fn discover_changelogs(root: &Path) -> Vec<String> {
+    let entries = match fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(_) => return Vec::new(),
+    };
+    let mut found: Vec<String> = Vec::new();
+    for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !file_type.is_file() {
+            continue;
+        }
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if is_changelog_name(&name) {
+            found.push(name);
+        }
+    }
+    found.sort();
+    found
 }
 
 /// One `/sync` phase's wall time. The phases run sequentially, so each span is
@@ -301,6 +384,52 @@ pub fn run_sync(
         changed_paths.push(manifest.clone());
     }
     timings.manifests = manifests_started.elapsed();
+
+    // 4b. Release notes (S4): every repo-root `CHANGELOG*.md` / `RELEASES` file
+    // is parsed by the deterministic changelog parser and coupled to the
+    // adoptions step 4 just recorded. The contents are read here, outside every
+    // transaction (the file phase never does I/O inside `BEGIN IMMEDIATE`); the
+    // ingest of each file and its coupling then share the stage's ONE write
+    // transaction, so a stored version row never exists without its drift
+    // verdict. The outcome becomes the scope's [`ChangelogStatus`]: the
+    // `release_notes` counter `/summary` serves and the `changelog_parse` row
+    // `mnemora doctor` prints.
+    let changelogs = discover_changelogs(root);
+    if !changelogs.is_empty() {
+        let mut documents: Vec<(String, String)> = Vec::with_capacity(changelogs.len());
+        let mut last_error: Option<String> = None;
+        for path in &changelogs {
+            match fs::read_to_string(root.join(path)) {
+                Ok(content) => documents.push((path.clone(), content)),
+                Err(error) => {
+                    // One unreadable file never blocks the others, and the
+                    // failure is reported instead of being swallowed.
+                    notes.push(format!("changelog {path} unreadable: {error}"));
+                    last_error = Some(format!("{path}: {error}"));
+                }
+            }
+        }
+        let files_seen = changelogs.len() as i64;
+        state.store.write(|tx| {
+            let mut status = ChangelogStatus {
+                files_seen,
+                error: last_error,
+                ..ChangelogStatus::default()
+            };
+            for (path, content) in &documents {
+                let ingest = changelog::ingest_changelog(tx, scope, path, content)?;
+                status.versions_found += ingest.recorded.len() as i64;
+                // R2's caller contract: the coupling is handed the SAME text
+                // that was just parsed, so its evidence is the file's own line.
+                let drift = changelog::couple_changelog_drift(tx, scope, &ingest, content)?;
+                status.drift_candidates += drift.review_candidate_ids.len() as i64;
+                status.path = Some(path.clone());
+                status.content_hash = Some(ingest.content_hash);
+            }
+            write_changelog_status(tx, scope, &status)?;
+            Ok(())
+        })?;
+    }
 
     // 5. One git pass over the changed files + manifests (D17-S1). Outside a
     // repository this degrades to a note; attribution is never invented.
@@ -509,6 +638,104 @@ pub fn run_sync(
         "orphan_sweep": orphan_sweep,
         "engram_promote": engram_promote,
         "notes": notes,
+    }))
+}
+
+/// What the last release-notes stage run saw (S4), the one record `/summary`
+/// and `mnemora doctor` both read.
+///
+/// `/summary` serves it as the `release_notes` counter (`files_seen`,
+/// `versions_found`, `drift_candidates`) and `/doctor` as its
+/// `changelog_parse` row (the same counts plus the LAST file's path, content
+/// hash and error). A scope whose sync never found a release-notes file has no
+/// record at all, which both surfaces report as zeros rather than inventing a
+/// status.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ChangelogStatus {
+    /// Release-notes files the stage found at the repo root of this run.
+    pub files_seen: i64,
+    /// Version blocks those files yielded — parsed, not necessarily new (a
+    /// re-parse of the same content stores nothing new, S5).
+    pub versions_found: i64,
+    /// Drift candidates the coupling raised or reused for those blocks.
+    pub drift_candidates: i64,
+    /// The LAST file the stage parsed, repo-relative.
+    pub path: Option<String>,
+    /// SHA-256 of that file's content at parse time.
+    pub content_hash: Option<String>,
+    /// The last read failure of the run, verbatim, when there was one.
+    pub error: Option<String>,
+}
+
+/// Record the stage's outcome for `scope` (one row per scope, upserted through
+/// the shared reader-state writer, so the `(scope, key)` identity and the
+/// canonical-scope FK parent are the writer's own invariants).
+pub(crate) fn write_changelog_status(
+    conn: &Connection,
+    scope: &ScopeId,
+    status: &ChangelogStatus,
+) -> rusqlite::Result<()> {
+    let notes = json!({
+        "files_seen": status.files_seen,
+        "versions_found": status.versions_found,
+        "drift_candidates": status.drift_candidates,
+        "path": status.path.as_deref(),
+        "error": status.error.as_deref(),
+    })
+    .to_string();
+    engram_reader::update_reader_state(
+        conn,
+        scope,
+        &engram_reader::ReaderCursor {
+            key: CHANGELOG_STATE_KEY,
+            // The hash IS the cursor-shaped value here: the content the last
+            // parse saw.
+            last_cursor: status.content_hash.as_deref(),
+            // Deliberately empty: `/status` reads `MAX(last_run_at)` over this
+            // table as "the last Engram pull", and parsing a changelog is not
+            // an Engram read, so it must not advance that field.
+            last_run_at: None,
+            notes: Some(&notes),
+        },
+    )?;
+    Ok(())
+}
+
+/// The last [`ChangelogStatus`] recorded for `scope`; `None` when the stage has
+/// never found a release-notes file there.
+pub fn read_changelog_status(
+    conn: &Connection,
+    scope: &ScopeId,
+) -> rusqlite::Result<Option<ChangelogStatus>> {
+    let row: Option<(Option<String>, Option<String>)> = conn
+        .query_row(
+            "SELECT last_cursor, notes FROM mq_reader_state
+             WHERE scope_id = ?1 AND \"key\" = ?2",
+            params![scope.to_string(), CHANGELOG_STATE_KEY],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?;
+    let Some((content_hash, notes)) = row else {
+        return Ok(None);
+    };
+    let fields: Value = notes
+        .as_deref()
+        .and_then(|text| serde_json::from_str(text).ok())
+        .unwrap_or(Value::Null);
+    let count = |name: &str| fields.get(name).and_then(Value::as_i64).unwrap_or(0);
+    let text = |name: &str| {
+        fields
+            .get(name)
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    };
+    Ok(Some(ChangelogStatus {
+        files_seen: count("files_seen"),
+        versions_found: count("versions_found"),
+        drift_candidates: count("drift_candidates"),
+        path: text("path"),
+        content_hash,
+        error: text("error"),
     }))
 }
 

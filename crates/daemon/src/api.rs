@@ -21,6 +21,10 @@
 //!   T9 widget aliases (`facts`, `nodes`, `edges`, `sources`,
 //!   `pending_reviews`, `last_sync{at,age_seconds}`), because the frozen T9
 //!   widget reads the aliases while the T12 contract names the aggregates;
+//!   it also serves the `release_notes` counter (`files_seen`,
+//!   `versions_found`, `drift_candidates`) of the release-notes stage the sync
+//!   pipeline runs over root-level `CHANGELOG*.md` / `RELEASES` files (S4,
+//!   round `release-notes-ingestion`);
 //! - search rows carry both the engine shape (`kind`, `id`, `label`, `score`)
 //!   and the handoff aliases (`kind_label`, `title`, `preview`, `truncated`);
 //! - scope: the daemon never guesses a caller's scope over HTTP (it cannot see
@@ -571,6 +575,12 @@ fn summary(request: &Request, state: &DaemonState) -> Result<Value, ApiError> {
             None => None,
         };
 
+        // S4: the release-notes stage's own record of its last run (see
+        // `pipeline::ChangelogStatus`). A scope where the stage has never found
+        // a release-notes file holds no record and reports zeros, never an
+        // absent key — the counter is always readable.
+        let release_notes = pipeline::read_changelog_status(tx, &scope)?.unwrap_or_default();
+
         Ok(json!({
             "scope": canonical,
             "usage": usage_json(usage),
@@ -598,6 +608,17 @@ fn summary(request: &Request, state: &DaemonState) -> Result<Value, ApiError> {
                 // T9 widget shape (formatAge reads age_seconds).
                 "at": last_ts,
                 "age_seconds": age_seconds,
+            },
+            // S4 (round `release-notes-ingestion`): what the release-notes
+            // stage of the last sync saw at the repo root. Files seen and
+            // versions found are that run's parse outcome (a re-parse of the
+            // same content finds the same versions and stores nothing new),
+            // and `drift_candidates` counts the version-drift candidates the
+            // coupling raised or reused for them.
+            "release_notes": {
+                "files_seen": release_notes.files_seen,
+                "versions_found": release_notes.versions_found,
+                "drift_candidates": release_notes.drift_candidates,
             },
         }))
     })?;
@@ -942,6 +963,7 @@ pub fn doctor_report(context: &DoctorContext<'_>) -> Value {
         stale_lock_check(context.db_path),
         orphan_refs_check(context.store, context.scope),
         stuck_jobs_check(context.store, &canonical),
+        changelog_check(context.store, context.scope),
         dependency_check("engram", context.engram_base_url),
         dependency_check("context7", context.context7_base_url),
         disk_check(data_dir),
@@ -1083,6 +1105,47 @@ fn stuck_jobs_check(store: &Store, canonical: &str) -> Check {
             format!("{count} sync job(s) have been 'running' for more than 10 minutes"),
         ),
         Err(error) => Check::warn("stuck_jobs", format!("cannot count stuck jobs: {error}")),
+    }
+}
+
+/// The release-notes stage's last parse (S4, round
+/// `release-notes-ingestion`): the file, how many versions it found, its content
+/// hash and the last error when the run had one. A scope with no record simply
+/// synced a repo without a release-notes file, which is `ok` (a project may
+/// ship none); a read failure is a `warn`, because an unparsed changelog
+/// misinforms the version picture without breaking the store.
+fn changelog_check(store: &Store, scope: &ScopeId) -> Check {
+    match store.read(|conn| pipeline::read_changelog_status(conn, scope)) {
+        Ok(None) => Check::ok(
+            "changelog_parse",
+            "no release-notes file seen yet (CHANGELOG, CHANGELOG*.md, RELEASES or RELEASES.md at the repo root)",
+        ),
+        Ok(Some(status)) => {
+            let path = status.path.as_deref().unwrap_or("release notes");
+            match status.error.as_deref() {
+                Some(error) => Check::warn(
+                    "changelog_parse",
+                    format!(
+                        "{path}: {error} (last parse: {} version(s) from {} file(s))",
+                        status.versions_found, status.files_seen
+                    ),
+                ),
+                None => {
+                    let hash = status.content_hash.as_deref().unwrap_or("unhashed");
+                    Check::ok(
+                        "changelog_parse",
+                        format!(
+                            "{path}: {} version(s) from {} file(s), hash {hash}",
+                            status.versions_found, status.files_seen
+                        ),
+                    )
+                }
+            }
+        }
+        Err(error) => Check::warn(
+            "changelog_parse",
+            format!("cannot read the changelog parse status: {error}"),
+        ),
     }
 }
 
@@ -2632,6 +2695,7 @@ mod tests {
         assert_eq!(stale_lock_check(&db_path).status, "ok");
         assert_eq!(orphan_refs_check(&store, &scope).status, "ok");
         assert_eq!(stuck_jobs_check(&store, &canonical).status, "ok");
+        assert_eq!(changelog_check(&store, &scope).status, "ok");
 
         // An episode ref no surviving fact cites: the observable orphan shape.
         store
@@ -2691,7 +2755,7 @@ mod tests {
         });
         assert_eq!(payload["ok"], Value::Bool(true), "{payload}");
         let checks = payload["checks"].as_array().expect("checks");
-        assert_eq!(checks.len(), 8, "{payload}");
+        assert_eq!(checks.len(), 9, "{payload}");
         let summary = format_doctor(&payload);
         assert!(summary.starts_with("doctor: ok"), "{summary}");
         assert!(summary.contains("warn  orphan_refs"), "{summary}");
@@ -2703,6 +2767,65 @@ mod tests {
             .expect("engram check")
             .clone();
         assert_ne!(engram["status"], "fail", "{engram}");
+    }
+
+    /// S4 rule (round `release-notes-ingestion`): `changelog_parse` reports the
+    /// last release-notes parse as one row in the existing per-stage convention —
+    /// `ok` before anything was ingested and for a clean parse (file, versions,
+    /// hash), `warn` when the recorded run failed to read its file.
+    #[test]
+    fn changelog_parse_reports_the_last_file_versions_and_error() {
+        let (_dir, store, scope, _db_path) = fixture_store();
+
+        let idle = changelog_check(&store, &scope);
+        assert_eq!(idle.status, "ok", "{idle:?}");
+        assert!(
+            idle.detail.contains("no release-notes file"),
+            "{}",
+            idle.detail
+        );
+
+        store
+            .write(|tx| {
+                crate::pipeline::write_changelog_status(
+                    tx,
+                    &scope,
+                    &crate::pipeline::ChangelogStatus {
+                        files_seen: 1,
+                        versions_found: 3,
+                        drift_candidates: 1,
+                        path: Some("CHANGELOG.md".to_owned()),
+                        content_hash: Some("abc123".to_owned()),
+                        error: None,
+                    },
+                )
+            })
+            .expect("record a clean parse");
+        let parsed = changelog_check(&store, &scope);
+        assert_eq!(parsed.status, "ok", "{parsed:?}");
+        assert!(parsed.detail.contains("CHANGELOG.md"), "{}", parsed.detail);
+        assert!(parsed.detail.contains("3 version"), "{}", parsed.detail);
+        assert!(parsed.detail.contains("abc123"), "{}", parsed.detail);
+
+        store
+            .write(|tx| {
+                crate::pipeline::write_changelog_status(
+                    tx,
+                    &scope,
+                    &crate::pipeline::ChangelogStatus {
+                        files_seen: 1,
+                        versions_found: 0,
+                        drift_candidates: 0,
+                        path: Some("RELEASES".to_owned()),
+                        content_hash: None,
+                        error: Some("RELEASES: permission denied".to_owned()),
+                    },
+                )
+            })
+            .expect("record a failed parse");
+        let failed = changelog_check(&store, &scope);
+        assert_eq!(failed.status, "warn", "{failed:?}");
+        assert!(failed.detail.contains("permission denied"), "{}", failed.detail);
     }
 
     /// The store lives at `<data>/mnemora.db` in this fixture; `/doctor` reads

@@ -9,7 +9,7 @@ mod common;
 use std::path::Path;
 use std::time::Duration;
 
-use common::{Daemon, MiniRepo, expect_ok, start_json_mock};
+use common::{Daemon, MiniRepo, expect_ok, start_json_mock, urlencode};
 use engine::scope::ScopeId;
 use rusqlite::Connection;
 use serde_json::{Value, json};
@@ -741,4 +741,368 @@ fn count_episode_refs(conn: &Connection, scope: &ScopeId) -> i64 {
         |row| row.get(0),
     )
     .expect("count episode refs")
+}
+
+// ---------------------------------------------------------------------------
+// S4: release-notes ingestion is a stage of the ONE sync tool (never a new one)
+// ---------------------------------------------------------------------------
+
+/// keep-a-changelog fixture whose latest block equals the fixture manifest's
+/// `left-pad` version (`1.3.0`). Block extents are asserted literally:
+/// `1.3.0` runs lines 1-3 with one bullet, `1.2.0` lines 5-6 with one bullet.
+const CHANGELOG_MATCHING: &str = "\
+## [1.3.0] - 2024-02-01
+### Added
+- left pad helper
+
+## [1.2.0] - 2024-01-01
+- older release
+";
+
+/// A nested changelog naming a version far above every adoption: ingested it
+/// would drift, so a `drift_candidates` of zero also proves it was not read.
+const CHANGELOG_NESTED: &str = "\
+## [9.9.9] - 2030-01-01
+- nested release
+
+## [9.9.8] - 2029-01-01
+- nested release
+
+## [9.9.7] - 2028-01-01
+- nested release
+";
+
+/// Bullet count of the budget fixture's body (one version block, huge body).
+const BULK_BODY_BULLETS: usize = 4000;
+
+/// Canonical scope of one filesystem root: the same resolution `/sync` uses for
+/// a named root and `mnemora doctor` uses for its cwd, so a test can name the
+/// scope it inspects.
+fn root_scope(root: &Path) -> ScopeId {
+    engine::scope::resolve(root, &engine::scope::ConfigBindings::empty(), None)
+        .expect("resolve the fixture scope")
+}
+
+/// Stored changelog version rows of one scope as
+/// `(uri, version, line_start, line_end, body_bullets)`, in file order.
+fn stored_changelog_versions(daemon: &Daemon, scope: &ScopeId) -> Vec<(String, String, i64, i64, i64)> {
+    let conn = store(daemon);
+    let mut statement = conn
+        .prepare(
+            "SELECT s.uri, v.version_label, v.line_start, v.line_end, v.body_bullets
+             FROM mq_source_versions v
+             JOIN mq_sources s ON s.id = v.source_id
+             WHERE s.scope_id = (SELECT id FROM mq_scopes WHERE scope_id = ?1)
+               AND s.source_type = 'changelog'
+             ORDER BY s.uri, v.id",
+        )
+        .expect("prepare the stored changelog query");
+    statement
+        .query_map([scope.to_string()], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?))
+        })
+        .expect("query the stored changelog rows")
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .expect("read the stored changelog rows")
+}
+
+/// How many `mq_sources` observations of a changelog file the scope holds.
+fn changelog_source_count(daemon: &Daemon, scope: &ScopeId) -> i64 {
+    store(daemon)
+        .query_row(
+            "SELECT COUNT(*) FROM mq_sources
+             WHERE scope_id = (SELECT id FROM mq_scopes WHERE scope_id = ?1)
+               AND source_type = 'changelog'",
+            [scope.to_string()],
+            |row| row.get(0),
+        )
+        .expect("count the changelog source rows")
+}
+
+/// Pending review candidates of one scope (the queue the drift coupling feeds).
+fn pending_candidate_count(daemon: &Daemon, scope: &ScopeId) -> i64 {
+    store(daemon)
+        .query_row(
+            "SELECT COUNT(*) FROM mq_review_candidates WHERE scope_id = ?1 AND status = 'pending'",
+            [scope.to_string()],
+            |row| row.get(0),
+        )
+        .expect("count the pending candidates")
+}
+
+/// The `/summary` release-notes counter of one scope.
+fn release_notes(daemon: &Daemon, scope: &ScopeId) -> Value {
+    let summary = expect_ok(daemon.get(&format!("/summary?scope={}", urlencode(&scope.to_string()))));
+    summary["release_notes"].clone()
+}
+
+/// `/sync` one fixture root into `scope`.
+fn sync_scope(daemon: &Daemon, root: &Path, scope: &ScopeId) -> Value {
+    expect_ok(daemon.post(
+        "/sync",
+        json!({"root": root.to_string_lossy(), "scope": scope.to_string()}),
+    ))
+}
+
+/// S4 (i): a root `CHANGELOG.md` is ingested by `/sync` in the same run that
+/// syncs the manifest, so the version blocks land with their S2 provenance
+/// (file path + line range + body count) and the `/summary` counter reports the
+/// file and its versions. The latest version equals the adopted `left-pad`
+/// version, so S3's match arm raises no candidate.
+#[test]
+fn sync_ingests_the_root_changelog_and_the_summary_counts_its_versions() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let repo = MiniRepo::new(temp.path());
+    std::fs::write(repo.root.join("CHANGELOG.md"), CHANGELOG_MATCHING)
+        .expect("write the fixture changelog");
+    let daemon = Daemon::spawn(temp.path());
+    let scope = root_scope(&repo.root);
+
+    let report = sync_scope(&daemon, &repo.root, &scope);
+    assert_eq!(report["manifest_count"], 1, "the manifest stage is untouched: {report}");
+
+    assert_eq!(
+        stored_changelog_versions(&daemon, &scope),
+        vec![
+            ("CHANGELOG.md".to_owned(), "1.3.0".to_owned(), 1, 3, 1),
+            ("CHANGELOG.md".to_owned(), "1.2.0".to_owned(), 5, 6, 1),
+        ],
+        "the version rows carry the documented provenance"
+    );
+
+    let counter = release_notes(&daemon, &scope);
+    assert_eq!(counter["files_seen"], 1, "{counter}");
+    assert_eq!(counter["versions_found"], 2, "{counter}");
+    assert_eq!(
+        counter["drift_candidates"], 0,
+        "1.3.0 is the adopted left-pad version, so nothing drifted: {counter}"
+    );
+    assert_eq!(
+        pending_candidate_count(&daemon, &scope),
+        0,
+        "a confirmed adoption is freshness OK, never a candidate"
+    );
+}
+
+/// S4 (ii): a changelog with no adoption to match still stores its versions and
+/// drifts nothing — an unversioned or unmatched file is not an error.
+#[test]
+fn a_changelog_without_matching_adoptions_stores_versions_and_drifts_nothing() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let root = temp.path().join("bare");
+    std::fs::create_dir_all(root.join("src")).expect("create the fixture src dir");
+    std::fs::write(
+        root.join("src/lib.ts"),
+        "export function solo(x: number): number { return x; }\n",
+    )
+    .expect("write a source");
+    std::fs::write(root.join("CHANGELOG.md"), CHANGELOG_MATCHING)
+        .expect("write the fixture changelog");
+    let daemon = Daemon::spawn(temp.path());
+    let scope = root_scope(&root);
+
+    let report = sync_scope(&daemon, &root, &scope);
+    assert_eq!(report["manifest_count"], 0, "the fixture ships no manifest: {report}");
+    assert_eq!(stored_changelog_versions(&daemon, &scope).len(), 2, "{report}");
+
+    let counter = release_notes(&daemon, &scope);
+    assert_eq!(counter["files_seen"], 1, "{counter}");
+    assert_eq!(counter["versions_found"], 2, "{counter}");
+    assert_eq!(counter["drift_candidates"], 0, "no adoption, no drift: {counter}");
+    assert_eq!(pending_candidate_count(&daemon, &scope), 0, "{counter}");
+}
+
+/// S5 idempotency pin: re-syncing the same changelog content writes no new
+/// version row and no new source observation, and every counter stays honest
+/// (a re-parse reports the same file and the same versions).
+#[test]
+fn re_syncing_the_same_changelog_adds_no_version_row_and_keeps_the_counter_honest() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let repo = MiniRepo::new(temp.path());
+    std::fs::write(repo.root.join("CHANGELOG.md"), CHANGELOG_MATCHING)
+        .expect("write the fixture changelog");
+    let daemon = Daemon::spawn(temp.path());
+    let scope = root_scope(&repo.root);
+
+    sync_scope(&daemon, &repo.root, &scope);
+    let rows_before = stored_changelog_versions(&daemon, &scope);
+    let counter_before = release_notes(&daemon, &scope);
+    assert_eq!(rows_before.len(), 2, "{counter_before}");
+
+    let again = sync_scope(&daemon, &repo.root, &scope);
+    assert_eq!(again["manifest_count"], 1, "{again}");
+    assert_eq!(
+        stored_changelog_versions(&daemon, &scope),
+        rows_before,
+        "the same content inserts zero version rows (S5 pin)"
+    );
+    assert_eq!(
+        changelog_source_count(&daemon, &scope),
+        1,
+        "the same content keeps one changelog observation"
+    );
+    assert_eq!(
+        release_notes(&daemon, &scope),
+        counter_before,
+        "the counter reports the same file and versions after a re-sync"
+    );
+    assert_eq!(pending_candidate_count(&daemon, &scope), 0, "and no duplicate candidate");
+}
+
+/// S1 scope pin (root-level only, not recursive): a `CHANGELOG.md` below the
+/// repo root is never ingested, so it neither lands a version row nor drifts the
+/// adoptions — while the root file of the same repo is ingested.
+#[test]
+fn a_nested_changelog_is_not_ingested() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let repo = MiniRepo::new(temp.path());
+    std::fs::write(repo.root.join("CHANGELOG.md"), CHANGELOG_MATCHING)
+        .expect("write the root changelog");
+    let nested = repo.root.join("sub").join("dir");
+    std::fs::create_dir_all(&nested).expect("create the nested fixture dir");
+    std::fs::write(nested.join("CHANGELOG.md"), CHANGELOG_NESTED)
+        .expect("write the nested changelog");
+    let daemon = Daemon::spawn(temp.path());
+    let scope = root_scope(&repo.root);
+
+    sync_scope(&daemon, &repo.root, &scope);
+
+    let rows = stored_changelog_versions(&daemon, &scope);
+    assert_eq!(rows.len(), 2, "only the two root blocks landed: {rows:?}");
+    assert!(
+        rows.iter().all(|(uri, ..)| uri == "CHANGELOG.md"),
+        "no nested path is ingested: {rows:?}"
+    );
+    let counter = release_notes(&daemon, &scope);
+    assert_eq!(counter["files_seen"], 1, "{counter}");
+    assert_eq!(counter["versions_found"], 2, "{counter}");
+    assert_eq!(
+        counter["drift_candidates"], 0,
+        "9.9.9 would drift every adoption, so reading the nested file would show: {counter}"
+    );
+}
+
+/// D28 budget rule: a changelog with a huge body is COUNTED, never carried. The
+/// `/sync` answer and the `/summary` counter stay counters (no body text, both
+/// well inside the documented response byte bound), while the stored block keeps
+/// the line range and the bullet count that describe it.
+#[test]
+fn a_huge_changelog_body_does_not_blow_the_sync_payload() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let repo = MiniRepo::new(temp.path());
+    let mut content = String::from("## [1.3.0] - 2024-02-01\n");
+    for index in 0..BULK_BODY_BULLETS {
+        content.push_str(&format!("- release note body line {index} of a very long changelog\n"));
+    }
+    std::fs::write(repo.root.join("CHANGELOG.md"), &content).expect("write the huge changelog");
+    assert!(content.len() > 100 * 1024, "the fixture body is genuinely large");
+    let daemon = Daemon::spawn(temp.path());
+    let scope = root_scope(&repo.root);
+
+    let report = sync_scope(&daemon, &repo.root, &scope);
+    let encoded = serde_json::to_vec(&report).expect("encode the sync answer");
+    assert!(
+        encoded.len() <= 8192,
+        "the sync answer stays a counter payload: {} bytes",
+        encoded.len()
+    );
+    assert!(
+        !String::from_utf8_lossy(&encoded).contains("release note body line"),
+        "no changelog body text is echoed: {report}"
+    );
+
+    let summary = expect_ok(daemon.get(&format!("/summary?scope={}", urlencode(&scope.to_string()))));
+    let summary_bytes = serde_json::to_vec(&summary).expect("encode the summary");
+    assert!(
+        summary_bytes.len() <= 8192,
+        "the summary stays a counter payload: {} bytes",
+        summary_bytes.len()
+    );
+    assert!(
+        !String::from_utf8_lossy(&summary_bytes).contains("release note body line"),
+        "no changelog body text reaches /summary: {summary}"
+    );
+    assert_eq!(summary["release_notes"]["versions_found"], 1, "{summary}");
+
+    let rows = stored_changelog_versions(&daemon, &scope);
+    assert_eq!(
+        rows,
+        vec![(
+            "CHANGELOG.md".to_owned(),
+            "1.3.0".to_owned(),
+            1,
+            1 + BULK_BODY_BULLETS as i64,
+            BULK_BODY_BULLETS as i64,
+        )],
+        "the block is described by its line range and bullet count, not by its text"
+    );
+}
+
+/// S4 doctor surface: `mnemora doctor` reports the last changelog parse status
+/// as one check row in the existing per-stage convention — the file, how many
+/// versions it found and its content hash — and stays `ok` (a release-notes file
+/// is not a health problem) both before any ingest and after one.
+#[test]
+fn doctor_reports_the_last_changelog_parse_status() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let repo = MiniRepo::new(temp.path());
+    std::fs::write(repo.root.join("CHANGELOG.md"), CHANGELOG_MATCHING)
+        .expect("write the fixture changelog");
+    let daemon = Daemon::spawn(temp.path());
+    let scope = root_scope(&repo.root);
+
+    let idle = doctor_json(&daemon, &repo.root);
+    let before = doctor_check(&idle, "changelog_parse");
+    assert_eq!(before["status"], "ok", "nothing parsed yet is not a warning: {idle}");
+    assert!(
+        before["detail"]
+            .as_str()
+            .is_some_and(|detail| detail.contains("no release-notes file")),
+        "{before}"
+    );
+
+    sync_scope(&daemon, &repo.root, &scope);
+
+    let payload = doctor_json(&daemon, &repo.root);
+    let check = doctor_check(&payload, "changelog_parse");
+    assert_eq!(check["status"], "ok", "{payload}");
+    let detail = check["detail"].as_str().expect("changelog detail");
+    assert!(detail.contains("CHANGELOG.md"), "{detail}");
+    assert!(detail.contains("2 version"), "the version count is reported: {detail}");
+    let hash: String = store(&daemon)
+        .query_row(
+            "SELECT content_hash FROM mq_sources
+             WHERE scope_id = (SELECT id FROM mq_scopes WHERE scope_id = ?1)
+               AND source_type = 'changelog'",
+            [scope.to_string()],
+            |row| row.get(0),
+        )
+        .expect("read the stored changelog hash");
+    assert!(detail.contains(&hash), "the last file hash is reported: {detail}");
+}
+
+/// PRESERVE pin: a repo with no release-notes file keeps the empty counter and
+/// invents no bookkeeping row — a sync over a repo without changelogs writes
+/// exactly what it wrote before the stage existed.
+#[test]
+fn sync_without_a_release_notes_file_reports_an_empty_counter() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let repo = MiniRepo::new(temp.path());
+    let daemon = Daemon::spawn(temp.path());
+    let scope = root_scope(&repo.root);
+
+    sync_scope(&daemon, &repo.root, &scope);
+
+    let counter = release_notes(&daemon, &scope);
+    assert_eq!(counter["files_seen"], 0, "{counter}");
+    assert_eq!(counter["versions_found"], 0, "{counter}");
+    assert_eq!(counter["drift_candidates"], 0, "{counter}");
+    let state_rows: i64 = store(&daemon)
+        .query_row(
+            "SELECT COUNT(*) FROM mq_reader_state WHERE scope_id = ?1 AND \"key\" = 'changelog'",
+            [scope.to_string()],
+            |row| row.get(0),
+        )
+        .expect("count the changelog status rows");
+    assert_eq!(state_rows, 0, "no changelog, no status row");
 }

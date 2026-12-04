@@ -511,6 +511,7 @@ fn doctor_reports_every_check_and_warns_on_a_stale_lock() {
             "stale_lock",
             "orphan_refs",
             "stuck_jobs",
+            "changelog_parse",
             "engram",
             "context7",
             "disk",

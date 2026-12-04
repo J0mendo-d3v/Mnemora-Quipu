@@ -222,6 +222,7 @@ fn doctor_cli_reports_ok_and_exits_zero() {
         "stale_lock",
         "orphan_refs",
         "stuck_jobs",
+        "changelog_parse",
         "engram",
         "context7",
         "disk",
@@ -242,7 +243,7 @@ fn doctor_cli_reports_ok_and_exits_zero() {
     assert_eq!(payload["ok"], Value::Bool(true), "{payload}");
     assert_eq!(
         payload["checks"].as_array().map(Vec::len),
-        Some(8),
+        Some(9),
         "{payload}"
     );
 }
