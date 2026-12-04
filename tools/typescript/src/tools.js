@@ -49,6 +49,27 @@ function failureText(response) {
 }
 
 /**
+ * `quipu_review`'s call: a decision also answers how many candidates still wait,
+ * so a reviewer working a 20+ queue knows the loop is not done.
+ *
+ * The daemon's decision arm answers the decided candidate only (`reviewed` +
+ * `candidate`, crates/daemon/src/api.rs `review`); the remaining queue is what it
+ * already reports as `/summary`'s `totals.pending_reviews` (R5/S13). The count is
+ * composed here, client-side, and only when the decision succeeded: a list, a
+ * failed decision and a daemon that cannot answer the follow-up all keep the
+ * daemon's payload exactly as it came.
+ */
+async function reviewCall(client, args) {
+  const response = await client.review(args);
+  const deciding = (args.action ?? "list") !== "list";
+  if (!response.ok || !deciding) return response;
+  const summary = await client.summary();
+  const pending = summary.ok ? summary.data?.totals?.pending_reviews : undefined;
+  if (typeof pending !== "number") return response;
+  return { ...response, data: { ...(response.data ?? {}), pending_reviews: pending } };
+}
+
+/**
  * `/graph/query` parameters, shared by the two tools that read it.
  *
  * The daemon resolves by id whenever `node_id`/`node` arrives and by name only
@@ -175,7 +196,9 @@ export const TOOL_SPECS = [
   {
     name: "quipu_review",
     label: "Quipu Review",
-    description: "List typed review candidates (never auto-merges); status defaults to pending.",
+    description:
+      "List typed review candidates (never auto-merges); status defaults to pending. " +
+      "A decision result names the remaining pending count, so a batch stays countable.",
     // The args bag IS the `/review` body (`client.review(args)`), so `kind` and
     // `status` travel to the daemon's list filter exactly as given (R3/S11).
     parameters: params({
@@ -196,7 +219,7 @@ export const TOOL_SPECS = [
       max_bytes: BUDGET,
     }),
     write: (args) => (args.action ?? "list") !== "list",
-    run: (client, args) => client.review(args),
+    run: (client, args) => reviewCall(client, args),
   },
   {
     name: "quipu_code_map",

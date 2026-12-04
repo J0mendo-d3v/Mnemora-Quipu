@@ -1205,3 +1205,70 @@ test("(37) a non-2xx answer whose body carries no message keeps the old HTTP for
     assert.equal(result.content[0].text, "HTTP 400 /graph/query", label);
   }
 });
+
+// L21-L23 (room-scale review queue): a reviewer working a 20+ candidate queue
+// needs to know the loop is not done. The daemon already reports the remaining
+// queue in `/summary`'s `totals.pending_reviews`, so a decision result names it
+// next to the decided candidate — client-side only, no new endpoint.
+test("(38) a quipu_review decision result names the remaining pending count; a list stays as it was", async (t) => {
+  const decided = {
+    id: 7,
+    kind: "fact_revalidation",
+    status: "approved",
+    provenance: "engram:mnemora-quipu/observation-42",
+    payload_json: JSON.stringify({ fact_id: 4, symbol: "promote_candidate", relation: "affects" }),
+    decided_at: "2026-12-02T10:00:00.000Z",
+    decided_by: "reviewer",
+    label: "fact_revalidation",
+  };
+  const reviewBodies = [];
+  const { host } = boot(t, (url, init) => {
+    if (url.endsWith("/review")) {
+      const body = JSON.parse(init.body);
+      reviewBodies.push(body);
+      if ((body.action ?? "list") === "list") return jsonResponse(REVIEW_FIXTURE);
+      if (body.candidate_id === 404) return jsonResponse({ error: "review candidate 404 not found" }, 404);
+      return jsonResponse({ reviewed: 1, candidate: decided });
+    }
+    if (url.endsWith("/summary")) {
+      return jsonResponse({
+        scope: "mnemora-quipu",
+        totals: { facts: 12, nodes: 34, edges: 56, pending_reviews: 19 },
+        last_sync: null,
+      });
+    }
+    return jsonResponse({ ok: true });
+  });
+  const review = host.tools.get("quipu_review");
+
+  // The description tells a caller the loop stays countable (batching).
+  assert.match(review.description, /remaining pending count/i, review.description);
+
+  // PRESERVE: a list result is the daemon's payload, and the list body is the
+  // request it always was — no follow-up read rides along.
+  const listed = await review.execute("call-list", { action: "list" }, undefined, undefined, host.ctx);
+  assert.deepEqual(JSON.parse(listed.content[0].text), REVIEW_FIXTURE);
+  assert.deepEqual(reviewBodies.at(-1), { action: "list" });
+
+  const result = await review.execute(
+    "call-accept",
+    { action: "accept", candidate_id: 7 },
+    undefined,
+    undefined,
+    host.ctx,
+  );
+  const text = JSON.parse(result.content[0].text);
+  assert.deepEqual(reviewBodies.at(-1), { action: "accept", candidate_id: 7 });
+  assert.equal(text.reviewed, 1, "the daemon's decision payload is kept");
+  assert.equal(text.pending_reviews, 19, "the remaining queue is named");
+  assert.equal(text.candidate.provenance, decided.provenance, "the decided candidate keeps its provenance");
+  assert.equal(text.candidate.payload_json, decided.payload_json, "and its reason-bearing payload");
+
+  // PRESERVE: a failed decision is that failure, with no queue read behind it.
+  const failed = await review.execute("call-accept-missing", { action: "accept", candidate_id: 404 }, undefined, undefined, host.ctx);
+  assert.equal(failed.content[0].text, "review candidate 404 not found (HTTP 404 /review)");
+  assert.equal(failed.details.data.pending_reviews, undefined);
+
+  // The write's coalesced snapshot refresh lands inside this test, not after it.
+  await sleep(WAIT_MS);
+});
