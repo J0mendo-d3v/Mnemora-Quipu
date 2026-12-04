@@ -877,7 +877,7 @@ fn fact_defaults_expires_at_and_freshness() {
                         "SQLite is the storage engine of Mnemora-Quipu",
                         "2027-01-01T00:00:00.000Z", 1.0],
             )?;
-            Ok(tx.query_row("SELECT last_insert_rowid()", [], |r| r.get::<_, i64>(0))?)
+            tx.query_row("SELECT last_insert_rowid()", [], |r| r.get::<_, i64>(0))
         })
         .expect("fact with expires_at");
 
@@ -918,7 +918,7 @@ fn fact_defaults_expires_at_and_freshness() {
                 params![seed.scope_id, seed.node_a, "versions", "0.36.x",
                         "rusqlite 0.36 is in use", 0.6],
             )?;
-            Ok(tx.query_row("SELECT last_insert_rowid()", [], |r| r.get::<_, i64>(0))?)
+            tx.query_row("SELECT last_insert_rowid()", [], |r| r.get::<_, i64>(0))
         })
         .expect("fact without expires_at");
     let (freshness, expires_at) = store
