@@ -129,6 +129,30 @@ rm -rf ~/.mnemora    # every scope's facts, graph, log and pidfile — all of it
 mnemora service > ~/.config/systemd/user/mnemora.service && systemctl --user daemon-reload && systemctl --user enable --now mnemora.service
 ```
 
-`~/.mnemora` holds only this daemon's state (`data/mnemora.db`, `mnemora.pid`, `mnemora.log`); Engram is untouched.
-The unit's `ExecStart` embeds this binary's `current_exe()`, so re-render after the binary moves. Uninstall
-commands and the Engram note: [`install.md`](install.md) §6.
+`~/.mnemora` holds only this daemon's state (`data/mnemora.db`, `mnemora.pid`, `mnemora.log`) plus a hand-written
+`config.toml` ([`install.md`](install.md) §11) — this reset drops that file too. The unit's `ExecStart` embeds this
+binary's `current_exe()`, so re-render after the binary moves. Uninstall commands and the Engram note:
+[`install.md`](install.md) §6.
+
+## 10. The job queue drains at startup (S2)
+
+```bash
+grep 'jobs drain' ~/.mnemora/mnemora.log   # → … jobs drain: executed=1 retried=0 cap=8
+curl -s -X POST http://127.0.0.1:7461/jobs/run -H 'content-type: application/json' -d '{}'   # → {"executed":0,"job":null}
+```
+
+`mnemora run` drains the job queue **once at startup, before it announces `listening on`**: the rows (`evidence_fetch`,
+enqueued inside a `/sync` manifest version bump — never by §8's hook) are durable at COMMIT, so what a restart could
+lose is the execution, and this pass is that missing trigger. Bounded at **8 jobs per drain**, one log line
+`jobs drain: executed=N retried=N cap=8` (plus `error=…` when the pass stopped early — it never fails the start). A
+refused context7 fetch is requeued, not lost: the row survives as `queued` and retries on the next start or on a manual
+`POST /jobs/run`, and the claim (`queued` → `running`, one write transaction on the single writer) keeps the drain and a
+concurrent `/jobs/run` from executing the same job twice. Jobs in explicitly named scopes stay manual: the drain asks
+for the daemon's own scope, so another scope's queue moves only through `POST /jobs/run` with that scope (§2).
+
+Three caveats, honestly. **Readiness waits for the drain** — it runs before `listening on`, so a slow context7 base
+(30 s per request, the client's own timeout) delays readiness and a restart looks hung; that is a slow fetch, not a
+daemon failure. **A deterministically failing payload requeues forever**: there is no max-attempt rule (`attempts` only
+grows), so a payload that can never succeed comes back on every start. **A crashed daemon's `running` job is not reclaimed** — nothing
+returns it to `queued`, so that job's fetch never runs again and `/doctor`'s `stuck_jobs` keeps warning about a `running`
+row older than 10 minutes ([`install.md`](install.md) §2).

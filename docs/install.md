@@ -150,9 +150,9 @@ rm -rf ~/.mnemora
 ```
 
 `pi remove` deletes the entry it created in `~/.pi/agent/settings.json`; if you added it by hand, delete that one
-`packages` entry instead. `~/.mnemora` holds only this daemon's SQLite database, pidfile and log. Engram is
-untouched: the reader in `crates/engine/src/engram_reader.rs` only issues HTTP GETs against Engram
-(`http://127.0.0.1:7437` by default) and never writes to it.
+`packages` entry instead. `~/.mnemora` holds only this daemon's SQLite database, pidfile and log, plus the
+`config.toml` only you write (§11). Engram is untouched: the reader in `crates/engine/src/engram_reader.rs` only
+issues HTTP GETs against Engram (`http://127.0.0.1:7437` by default) and never writes to it.
 
 ## 7. Troubleshooting
 
@@ -271,3 +271,27 @@ candidate: nothing becomes a fact without the human verdict (D25).
 
 **(e) Endpoint.** `ENGRAM_URL` (full base URL) or `ENGRAM_PORT` override the default `http://127.0.0.1:7437`;
 Engram offline is not a sync failure: `/sync` still answers 200, logs one line and promotes no refs.
+
+## 11. Retrieval gate (opt-in)
+
+`~/.mnemora/config.toml` is hand-written — the daemon never creates or rewrites it — and one knob lives there:
+
+```toml
+[retrieval]
+min_lexical_fraction = 0.5   # 0 < f <= 1; enables the gate
+lexical_gate = false         # explicit off, wins over the floor
+```
+
+`min_lexical_fraction` is a **relative** lexical admission gate on the FTS5 page, applied before RRF fusion (and before
+the graph walk seeds from that page): a candidate whose bm25 relevance is below `fraction ×` the best relevance **of
+the same hit kind** is dropped. Per kind, because nodes, facts and symbols are three bm25 corpora the indexes do not
+share: normalizing inside a kind cancels the idf scale, so one value works across corpora, and a kind whose page holds
+a sole candidate is never emptied. The gate is **OFF by default** — no config file, no `min_lexical_fraction` or an
+out-of-range floor (`0`, `>1`, `NaN`) leaves the pipeline byte-identical to the one before the gate existed.
+`MNEMORA_LEXICAL_GATE` is the operator kill switch: `0`, `off`, `false` or `no` disables it whatever the file says, and
+no other value enables it (`1` alone changes nothing — the file's fraction is what turns the gate on). Nothing is
+cached, so an edit takes effect on the next retrieval.
+
+Honest limitation: `bm25()` magnitude is not a quality score. A word that appears in most rows has its idf clamped (FTS5
+floors a non-positive idf at `1e-6`), so it carries almost no absolute lexical weight — the fraction is a relative
+threshold over the candidates of one page, never a promise that whatever survives is relevant.
