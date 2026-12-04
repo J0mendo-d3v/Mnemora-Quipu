@@ -709,7 +709,7 @@ test("(21) code_map sends the path prefix for a symbol listing and keeps the pat
   assert.equal(pathLess.details.data.error, "kind=code needs a path prefix");
   // A1: the daemon's own message is the error, with the old status+path form
   // kept in parentheses so no reader loses which call failed.
-  assert.equal(pathLess.content[0].text, "offline: kind=code needs a path prefix (HTTP 400 /graph/query)");
+  assert.equal(pathLess.content[0].text, "kind=code needs a path prefix (HTTP 400 /graph/query)");
 });
 
 test("(22) quipu_link sends a mixed id+symbol end pair as the flat per-end keys", async (t) => {
@@ -1179,7 +1179,7 @@ test("(36) a non-2xx body's message is the error a tool result shows, status and
   );
   assert.equal(
     result.content[0].text,
-    "offline: link needs a kind; got a number; expected kind: fact|statement|decision (HTTP 400 /graph/query)",
+    "link needs a kind; got a number; expected kind: fact|statement|decision (HTTP 400 /graph/query)",
   );
 });
 
@@ -1202,6 +1202,6 @@ test("(37) a non-2xx answer whose body carries no message keeps the old HTTP for
     assert.equal(result.details.ok, false, label);
     assert.equal(result.details.status, 400, label);
     assert.equal(result.details.error, "HTTP 400 /graph/query", label);
-    assert.equal(result.content[0].text, "offline: HTTP 400 /graph/query", label);
+    assert.equal(result.content[0].text, "HTTP 400 /graph/query", label);
   }
 });

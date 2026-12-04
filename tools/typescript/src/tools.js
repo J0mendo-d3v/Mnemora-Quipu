@@ -43,9 +43,9 @@ const params = (properties, required) => ({
 
 const BRIDGE_RELATIONS = ["justifies", "affects", "implemented_as", "observed_in"];
 
-/** Text for one failed call: a timeout is a busy daemon, not a missing one. */
+/** Text for one failed call: only an unreachable daemon is offline. */
 function failureText(response) {
-  return response.timeout ? response.error : `offline: ${response.error}`;
+  return response.offline === true ? `offline: ${response.error}` : response.error;
 }
 
 /**

@@ -20,9 +20,9 @@ function truncateLine(text, width) {
   return `${chars.slice(0, Math.max(0, width - 1)).join("")}…`;
 }
 
-/** Banner for a failed panel load: a timeout is not a missing daemon. */
+/** Banner for a failed panel load: only an unreachable daemon is offline. */
 function failureMessage(response) {
-  return response.timeout ? response.error : `offline: ${response.error}`;
+  return response.offline === true ? `offline: ${response.error}` : response.error;
 }
 
 function rowLabel(row) {
