@@ -272,7 +272,7 @@ use crate::util::{Helper, Shape as Form};
     );
 
     // `use` paths -> deferred refs with the local binding as qualifier.
-    assert_eq!(imports(&parsed).contains(&"std::collections::HashMap"), true);
+    assert!(imports(&parsed).contains(&"std::collections::HashMap"));
     assert_eq!(
         import_qualifier(&parsed, "std::collections::HashMap"),
         Some("HashMap")
