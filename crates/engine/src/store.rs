@@ -17,10 +17,10 @@
 //!   and migrations.
 //! - Re-entrancy (JD-B-003): that one connection mutex is not reentrant, so
 //!   every channel reachable through `&Store` that takes it — `read`,
-//!   `read_codegraph`, `write`, `write_knowledge`, `write_codegraph`,
-//!   `schema_version`, `record_metric`, `metric_summary`, `metric_names`,
-//!   `record_usage` and `with_raw_connection` (including its `with_connection`
-//!   alias) — records on the calling thread that an access is in progress and
+//!   `read_codegraph`, `write`, `write_knowledge`, `write_archive`,
+//!   `write_codegraph`, `schema_version`, `record_metric`, `metric_summary`,
+//!   `metric_names`, `record_usage` and `with_raw_connection` (including its
+//!   `with_connection` alias) — records on the calling thread that an access is in progress and
 //!   refuses a second access started from inside the first with
 //!   `StoreError::ReentrantAccess`
 //!   instead of waiting forever on a lock the same thread holds. The mark is
@@ -71,6 +71,7 @@ use rusqlite::{TransactionBehavior, params};
 
 use crate::knowledge::KnowledgeError;
 
+pub mod archive;
 pub mod backup;
 pub mod freshness;
 pub(crate) mod migrations;
@@ -492,6 +493,23 @@ impl Store {
         &self,
         f: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T, KnowledgeError>,
     ) -> Result<T, KnowledgeError> {
+        let _access = AccessGuard::enter()?;
+        let mut conn = self.connection()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let value = f(&tx)?;
+        tx.commit()?;
+        Ok(value)
+    }
+
+    /// Write channel for the cold invalidation archive (migration 013): same
+    /// `BEGIN IMMEDIATE` / one-writer discipline as [`Store::write`], carrying
+    /// the archive's typed domain error ([`archive::ArchiveError`]) so a
+    /// refused move (a live fact, a fact still referenced by a hot row) is
+    /// distinguishable from a SQLite failure at the transaction boundary.
+    pub fn write_archive<T>(
+        &self,
+        f: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T, archive::ArchiveError>,
+    ) -> Result<T, archive::ArchiveError> {
         let _access = AccessGuard::enter()?;
         let mut conn = self.connection()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;

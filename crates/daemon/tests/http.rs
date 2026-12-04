@@ -751,3 +751,272 @@ fn doctor_reports_every_check_and_warns_on_a_stale_lock() {
         "{lock_check}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Round hindsight-adoption-r2 · T1 [S1,S3] — per-item verdict at the write
+// boundary (HSI-011/012/013) and T2 [S2,S4] — cold archive with revert
+// (HSI-014/015).
+// ---------------------------------------------------------------------------
+
+/// HSI-011 (S1): a rejected item is not written, the kept ones are, and the
+/// counts say exactly how many of each. The verdicts arrive out of order on
+/// purpose: they are index-tagged, so the answer never depends on their
+/// position in the list.
+#[test]
+fn hsi_011_a_rejected_item_is_not_written_and_the_counts_say_so() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let daemon = Daemon::spawn(temp.path());
+
+    let response = capture_fact(
+        &daemon,
+        json!({
+            "anchors": [
+                {"node": "Verdict Fixture", "predicate": "keeps", "object": "first item"},
+                {"node": "Verdict Fixture", "predicate": "keeps", "object": "second item"},
+                {"node": "Verdict Fixture", "predicate": "keeps", "object": "third item"},
+            ],
+            "verdicts": [
+                {"index": 2, "keep": true},
+                {"index": 0, "keep": true},
+                {"index": 1, "keep": false},
+            ],
+        }),
+    );
+
+    assert_eq!(response["items_total"], 3, "{response}");
+    assert_eq!(response["items_kept"], 2, "{response}");
+    assert_eq!(response["items_rejected"], 1, "{response}");
+    assert_eq!(response["counts_written"], 2, "{response}");
+    let facts = response["facts"].as_array().expect("facts");
+    assert_eq!(facts.len(), 2, "one row per kept item: {response}");
+    assert_eq!(facts[0]["item_index"], 0, "{response}");
+    assert_eq!(facts[1]["item_index"], 2, "{response}");
+
+    // Nothing of the rejected item reached the store: two facts, no third.
+    let summary = expect_ok(daemon.get("/summary"));
+    assert_eq!(summary["totals"]["facts_total"], 2, "{summary}");
+}
+
+/// HSI-012 (S1): a wrong number of verdicts is an error the caller can read,
+/// with **zero** writes — never an "accept the whole batch". An omitted verdict
+/// list is the one shape that keeps everything (the pre-existing behavior).
+#[test]
+fn hsi_012_a_verdict_count_mismatch_is_a_400_and_writes_nothing() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let daemon = Daemon::spawn(temp.path());
+    let anchors = json!([
+        {"node": "Verdict Fixture", "predicate": "keeps", "object": "first item"},
+        {"node": "Verdict Fixture", "predicate": "keeps", "object": "second item"},
+        {"node": "Verdict Fixture", "predicate": "keeps", "object": "third item"},
+    ]);
+
+    let (status, error) = daemon.post(
+        "/capture",
+        json!({
+            "anchors": anchors,
+            "verdicts": [{"index": 0, "keep": false}, {"index": 1, "keep": true}],
+        }),
+    );
+    assert_eq!(status, 400, "a wrong-length verdict list is a refusal: {error}");
+    let message = error["error"].as_str().expect("error text");
+    assert!(
+        message.contains("one verdict per item"),
+        "the refusal names the contract: {message}"
+    );
+    assert!(message.contains("3 item(s)"), "{message}");
+    assert!(message.contains("2 verdict(s)"), "{message}");
+
+    let summary = expect_ok(daemon.get("/summary"));
+    assert_eq!(
+        summary["totals"]["facts_total"], 0,
+        "the refusal wrote nothing: {summary}"
+    );
+
+    // The previous behavior (no verdicts at all) is unchanged: every item is
+    // written, and the counts report it.
+    let kept = capture_fact(&daemon, json!({"anchors": anchors}));
+    assert_eq!(kept["items_total"], 3, "{kept}");
+    assert_eq!(kept["items_kept"], 3, "{kept}");
+    assert_eq!(kept["items_rejected"], 0, "{kept}");
+    assert_eq!(kept["counts_written"], 3, "{kept}");
+}
+
+/// HSI-013 (S1): a reference to a rejected item is dropped, never re-pointed at
+/// the positionally next survivor, and a reference to a kept item lands on that
+/// item (which is written first).
+#[test]
+fn hsi_013_a_dropped_reference_never_lands_on_the_next_item() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let daemon = Daemon::spawn(temp.path());
+
+    // Item 2 replaces item 0. Reject item 0: the reference disappears and item
+    // 1 — its positional neighbour — is left exactly as it was.
+    let dropped = capture_fact(
+        &daemon,
+        json!({
+            "anchors": [
+                {"node": "Chain", "predicate": "replaced", "object": "old claim"},
+                {"node": "Chain", "predicate": "neighbour", "object": "neighbour claim"},
+                {"node": "Chain", "predicate": "replaced", "object": "new claim", "supersedes_anchor": 0},
+            ],
+            "verdicts": [
+                {"index": 0, "keep": false},
+                {"index": 1, "keep": true},
+                {"index": 2, "keep": true},
+            ],
+        }),
+    );
+    let facts = dropped["facts"].as_array().expect("facts");
+    assert_eq!(facts.len(), 2, "{dropped}");
+    assert_eq!(facts[1]["item_index"], 2, "{dropped}");
+    assert_eq!(
+        facts[1]["supersedes"],
+        json!({"anchor_index": 0, "dropped": true}),
+        "the reference is reported as dropped: {dropped}"
+    );
+    let neighbour = facts[0]["fact_id"].as_i64().expect("neighbour fact id");
+    let neighbour_trace = expect_ok(daemon.get(&format!("/trace/{neighbour}")));
+    assert_eq!(
+        neighbour_trace["superseded_by"],
+        Value::Null,
+        "the surviving neighbour was not made the target: {neighbour_trace}"
+    );
+    assert_eq!(neighbour_trace["lifecycle_state"], "candidate", "{neighbour_trace}");
+
+    // The same batch with the middle item rejected: the reference still lands
+    // on the item it named, and that item is the one superseded.
+    let kept = capture_fact(
+        &daemon,
+        json!({
+            "anchors": [
+                {"node": "Chain", "predicate": "replaced_two", "object": "first claim"},
+                {"node": "Chain", "predicate": "middle", "object": "middle claim"},
+                {"node": "Chain", "predicate": "replaced_two", "object": "final claim", "supersedes_anchor": 0},
+            ],
+            "verdicts": [
+                {"index": 0, "keep": true},
+                {"index": 1, "keep": false},
+                {"index": 2, "keep": true},
+            ],
+        }),
+    );
+    let facts = kept["facts"].as_array().expect("facts");
+    let target = facts[0]["fact_id"].as_i64().expect("target fact id");
+    let replacement = facts[1]["fact_id"].as_i64().expect("replacement fact id");
+    assert_eq!(
+        facts[1]["supersedes"],
+        json!({"anchor_index": 0, "fact_id": target}),
+        "{kept}"
+    );
+    let target_trace = expect_ok(daemon.get(&format!("/trace/{target}")));
+    assert_eq!(target_trace["superseded_by"], replacement, "{target_trace}");
+    assert_eq!(target_trace["verdict"], "superseded", "{target_trace}");
+}
+
+/// HSI-014/015 (S2/S4): invalidating moves the row into the cold archive —
+/// `trace` stops finding it and the hot count drops — and reverting returns it
+/// whole, bridge edge included.
+#[test]
+fn hsi_014_archive_moves_the_invalidated_fact_and_revert_returns_it_whole() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let daemon = Daemon::spawn(temp.path());
+
+    let stale = capture_fact(
+        &daemon,
+        json!({
+            "anchors": [{"node": "Archive Service", "predicate": "runs_on", "object": "SQLite"}],
+            "evidence": [{"source_type": "file", "uri": "src/archive.rs", "locator": "L7", "excerpt": "one file"}],
+        }),
+    );
+    let stale_id = stale["fact_id"].as_i64().expect("fact id");
+    let replacement = capture_fact(
+        &daemon,
+        json!({"anchors": [{"node": "Archive Service", "predicate": "runs_on", "object": "DuckDB"}]}),
+    );
+    let replacement_id = replacement["fact_id"].as_i64().expect("replacement fact id");
+
+    // The bridge edge `quipu_link` owns: node-owned, so it must survive the
+    // round trip untouched.
+    expect_ok(daemon.post(
+        "/link",
+        json!({"from_node": "Archive Service", "to_node": "SQLite", "kind": "justifies", "note": "fixture bridge"}),
+    ));
+    // The archive stores a verdict, it never makes one.
+    let (status, error) = daemon.post(
+        "/review",
+        json!({"kind": "lifecycle", "fact_id": replacement_id, "action": "archive"}),
+    );
+    assert_eq!(status, 400, "a live fact is refused: {error}");
+    assert!(
+        error["error"].as_str().is_some_and(|text| text.contains("not invalidated")),
+        "{error}"
+    );
+
+    // Invalidate (D25 keeps the verdict readable) and then archive it: the
+    // report taken here is the one a revert has to reproduce.
+    let superseded = expect_ok(daemon.post(
+        "/review",
+        json!({"kind": "lifecycle", "fact_id": stale_id, "action": "supersede", "superseded_by": replacement_id}),
+    ));
+    assert_eq!(superseded["fact"]["lifecycle_state"], "superseded", "{superseded}");
+    let trace_before = expect_ok(daemon.get(&format!("/trace/{stale_id}")));
+    assert_eq!(trace_before["verdict"], "superseded", "{trace_before}");
+    assert_eq!(
+        trace_before["bridge"].as_array().expect("bridge").len(),
+        1,
+        "{trace_before}"
+    );
+    assert_eq!(
+        trace_before["evidences"].as_array().expect("evidences").len(),
+        1,
+        "{trace_before}"
+    );
+
+    let archived = expect_ok(daemon.post(
+        "/review",
+        json!({"kind": "lifecycle", "fact_id": stale_id, "action": "archive", "note": "superseded"}),
+    ));
+    assert_eq!(archived["reviewed"], 1, "{archived}");
+    assert_eq!(archived["fact"]["fact_id"], stale_id, "{archived}");
+    assert_eq!(archived["fact"]["archived"], true, "{archived}");
+    assert_eq!(archived["fact"]["lifecycle_state"], "superseded", "{archived}");
+    assert_eq!(archived["fact"]["evidence_rows"], 1, "{archived}");
+    assert_eq!(archived["fact"]["archive_reason"], "superseded", "{archived}");
+
+    // HSI-015: the hot table no longer holds the row — `trace` reads it by id
+    // with no validity predicate, and the hot count drops by one.
+    let (status, missing) = daemon.get(&format!("/trace/{stale_id}"));
+    assert_eq!(status, 404, "the archived fact left the hot table: {missing}");
+    let summary = expect_ok(daemon.get("/summary"));
+    assert_eq!(summary["totals"]["facts_total"], 1, "{summary}");
+    let search = expect_ok(daemon.get(&format!("/search?q={}&kind=fact", urlencode("runs_on"))));
+    assert_eq!(
+        search["rows"].as_array().expect("rows").len(),
+        0,
+        "neither the archived claim nor the replacement is recallable by that word: {search}"
+    );
+
+    // Revert: the row comes back byte for byte as the caller could observe it,
+    // bridge line and evidence included.
+    let restored = expect_ok(daemon.post(
+        "/review",
+        json!({"kind": "lifecycle", "fact_id": stale_id, "action": "restore"}),
+    ));
+    assert_eq!(restored["fact"]["archived"], false, "{restored}");
+    assert_eq!(restored["fact"]["evidence_rows"], 1, "{restored}");
+    let trace_after = expect_ok(daemon.get(&format!("/trace/{stale_id}")));
+    assert_eq!(trace_after, trace_before, "the round trip is lossless");
+    let summary = expect_ok(daemon.get("/summary"));
+    assert_eq!(summary["totals"]["facts_total"], 2, "{summary}");
+
+    // Reverting twice has nothing to revert.
+    let (status, error) = daemon.post(
+        "/review",
+        json!({"kind": "lifecycle", "fact_id": stale_id, "action": "restore"}),
+    );
+    assert_eq!(status, 400, "{error}");
+    assert!(
+        error["error"].as_str().is_some_and(|text| text.contains("not in the cold archive")),
+        "{error}"
+    );
+}

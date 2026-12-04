@@ -61,6 +61,20 @@
 //!   TEXT `episode_ref_id` column (T3 kept it TEXT until the T8 Engram reader
 //!   wires the engram observation id).
 //!
+//! ## Batched writes ([`plan_batch`])
+//!
+//! A batch (the daemon's `/capture` with several `anchors`) is gated by a
+//! per-item verdict at the boundary (S1 of the hindsight adoption round 2,
+//! HSI-011/012/013): [`plan_batch`] resolves one [`MemoryReview`] per item and
+//! the batch's intra-batch references into a [`BatchPlan`]. Its two rules are
+//! the whole contract:
+//!
+//! - a wrong number of verdicts — or a duplicate or out-of-range index — is a
+//!   [`BatchError`], never "accept everything" (the caller writes nothing);
+//! - a reference to a rejected item is **dropped**, and one to a kept item lands
+//!   on that item (written before its referrer): a reference is never
+//!   re-pointed at a surviving neighbour by position.
+//!
 //! Every helper takes `&rusqlite::Connection`, so it composes inside
 //! [`crate::store::Store::write_knowledge`] (a `Transaction` derefs to the
 //! connection) and keeps the one-writer `BEGIN IMMEDIATE` discipline (D18).
@@ -118,6 +132,238 @@ pub enum KnowledgeError {
         "code symbol {reference} does not exist in this scope; a code symbol reference is never resolved to a placeholder"
     )]
     CodeSymbolNotFound { reference: String },
+}
+
+/// One reviewer verdict on one item of a batch write (RE doc §6.2
+/// `MemoryReview`; S1 of the hindsight adoption round 2).
+///
+/// The verdict is **per item**, never per batch, and it is explicitly
+/// index-tagged: `index` names the batch position the verdict is about, so the
+/// caller's answer never depends on the order the verdicts arrived in. The
+/// shape is an irreducible boolean on purpose — the enrichment Hindsight allows
+/// would be a field a reviewer could rewrite, and this write path has none the
+/// reviewer is allowed to author (D9: the capturing agent writes the text).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MemoryReview {
+    /// Batch position this verdict is about (0-based, the item index).
+    pub index: usize,
+    /// `false` rejects the item: it is not written, and nothing it referred to
+    /// is re-pointed at a neighbour.
+    pub keep: bool,
+}
+
+/// One intra-batch reference: `item` supersedes `target`, both named by their
+/// position in the same batch.
+///
+/// This is the causal reference the validator has to remap (RE doc §6.2: "a
+/// relation to a rejected target must disappear rather than silently pointing
+/// at the next surviving fact"): a batch may capture a correction together with
+/// the assertion it replaces, and the replacement is named by *position*, not
+/// by an id that does not exist yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BatchReference {
+    pub item: usize,
+    pub target: usize,
+}
+
+/// Where a kept item's intra-batch reference landed once the verdicts are in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SupersedeRef {
+    /// The referenced item was kept: it is written first and its fact id is the
+    /// supersede target.
+    Kept(usize),
+    /// The referenced item was rejected: the reference is dropped, never
+    /// re-pointed at the positionally next surviving item.
+    Dropped(usize),
+}
+
+/// A batch whose per-item verdicts and intra-batch references do not form one
+/// coherent write. Every variant means the same thing at the boundary: an
+/// error the caller can read, and **zero** writes (S1/HSI-012 — the
+/// "accept everything on a mismatch" outcome is what this contract refuses).
+#[derive(Debug, thiserror::Error)]
+pub enum BatchError {
+    #[error(
+        "the batch has {items} item(s) but {verdicts} verdict(s): a write boundary needs one verdict per item, or none at all — it never accepts a batch because the count did not match"
+    )]
+    VerdictCountMismatch { items: usize, verdicts: usize },
+    #[error("verdict index {index} is out of range for a batch of {items} item(s)")]
+    VerdictIndexOutOfRange { index: usize, items: usize },
+    #[error("verdict index {index} appears more than once")]
+    DuplicateVerdictIndex { index: usize },
+    #[error("supersede reference from item {item} names item {target}, out of range for a batch of {items} item(s)")]
+    ReferenceOutOfRange {
+        item: usize,
+        target: usize,
+        items: usize,
+    },
+    #[error("item {item} cannot supersede itself")]
+    ReferenceToSelf { item: usize },
+    #[error("item {item} carries more than one supersede reference; a batch item replaces at most one")]
+    DuplicateReference { item: usize },
+    #[error(
+        "supersede references among the kept items form a cycle ({items:?}); a batch cannot replace its own items in a loop"
+    )]
+    ReferenceCycle { items: Vec<usize> },
+}
+
+/// What the write boundary must do with one batch (S1): the resolved verdicts,
+/// the order the kept items can be written in, and where every intra-batch
+/// reference landed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BatchPlan {
+    /// One verdict per item, in item order.
+    pub reviews: Vec<MemoryReview>,
+    /// Kept items in an order that always writes a supersede target before the
+    /// item that replaces it.
+    pub write_order: Vec<usize>,
+    /// Per item (indexed by item): the reference and its disposition, `None`
+    /// when the item carries no reference or was itself rejected.
+    pub supersedes: Vec<Option<SupersedeRef>>,
+}
+
+/// Resolve a batch's verdicts and references into a plan the writer can
+/// execute (S1, HSI-011/012/013).
+///
+/// `verdicts = None` keeps every item (Hindsight's "None means keep
+/// everything"); `Some` must carry exactly one verdict per item.
+pub fn plan_batch(
+    items: usize,
+    verdicts: Option<&[MemoryReview]>,
+    references: &[BatchReference],
+) -> Result<BatchPlan, BatchError> {
+    let reviews = resolve_reviews(items, verdicts)?;
+
+    // One reference per item at most, every index inside the batch, and never
+    // an item replacing itself: the shape is checked before any disposition.
+    let mut target_of: Vec<Option<usize>> = vec![None; items];
+    for reference in references {
+        let (item, target) = (reference.item, reference.target);
+        if item >= items || target >= items {
+            return Err(BatchError::ReferenceOutOfRange { item, target, items });
+        }
+        if item == target {
+            return Err(BatchError::ReferenceToSelf { item });
+        }
+        if target_of[item].is_some() {
+            return Err(BatchError::DuplicateReference { item });
+        }
+        target_of[item] = Some(target);
+    }
+
+    // Disposition: a reference either lands on the kept item it named, or it
+    // is dropped because that item was rejected. It is never re-pointed at a
+    // surviving neighbour by position (HSI-013).
+    let mut supersedes: Vec<Option<SupersedeRef>> = vec![None; items];
+    for (item, target) in target_of.iter().enumerate() {
+        let (true, Some(target)) = (reviews[item].keep, *target) else {
+            continue;
+        };
+        supersedes[item] = Some(if reviews[target].keep {
+            SupersedeRef::Kept(target)
+        } else {
+            SupersedeRef::Dropped(target)
+        });
+    }
+
+    // Write order: every kept item after the kept item it replaces. A cycle
+    // among kept items has no such order, so it is a refusal, not a guess.
+    let mut order = Vec::with_capacity(items);
+    let mut state = vec![VisitState::New; items];
+    let mut path = Vec::new();
+    for item in 0..items {
+        if reviews[item].keep {
+            visit_batch_item(item, &supersedes, &mut state, &mut order, &mut path)?;
+        }
+    }
+
+    Ok(BatchPlan {
+        reviews,
+        write_order: order,
+        supersedes,
+    })
+}
+
+/// Resolve the caller's per-item verdicts into one review per item, or refuse.
+///
+/// `None` keeps everything (Hindsight's "None means keep everything"); a list
+/// must be exactly as long as the batch and cover every position once — a
+/// wrong-length answer is a bug on the caller's side, never a licence to accept
+/// the batch (HSI-012).
+pub fn resolve_reviews(
+    items: usize,
+    verdicts: Option<&[MemoryReview]>,
+) -> Result<Vec<MemoryReview>, BatchError> {
+    let Some(verdicts) = verdicts else {
+        return Ok((0..items)
+            .map(|index| MemoryReview { index, keep: true })
+            .collect());
+    };
+    if verdicts.len() != items {
+        return Err(BatchError::VerdictCountMismatch {
+            items,
+            verdicts: verdicts.len(),
+        });
+    }
+    let mut resolved: Vec<Option<MemoryReview>> = vec![None; items];
+    for verdict in verdicts {
+        if verdict.index >= items {
+            return Err(BatchError::VerdictIndexOutOfRange {
+                index: verdict.index,
+                items,
+            });
+        }
+        if resolved[verdict.index].is_some() {
+            return Err(BatchError::DuplicateVerdictIndex {
+                index: verdict.index,
+            });
+        }
+        resolved[verdict.index] = Some(*verdict);
+    }
+    Ok(resolved
+        .into_iter()
+        .map(|review| {
+            review.expect("in-range, duplicate-free verdicts of batch length cover every item")
+        })
+        .collect())
+}
+
+/// Visit state of one item while the write order is derived.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VisitState {
+    New,
+    OnPath,
+    Done,
+}
+
+/// Depth-first write order: a supersede target is emitted before the item that
+/// replaces it, and a cycle on the current path is refused.
+fn visit_batch_item(
+    item: usize,
+    supersedes: &[Option<SupersedeRef>],
+    state: &mut [VisitState],
+    order: &mut Vec<usize>,
+    path: &mut Vec<usize>,
+) -> Result<(), BatchError> {
+    match state[item] {
+        VisitState::Done => return Ok(()),
+        VisitState::OnPath => {
+            let start = path.iter().position(|seen| *seen == item).unwrap_or(0);
+            return Err(BatchError::ReferenceCycle {
+                items: path[start..].to_vec(),
+            });
+        }
+        VisitState::New => {}
+    }
+    state[item] = VisitState::OnPath;
+    path.push(item);
+    if let Some(SupersedeRef::Kept(target)) = supersedes[item] {
+        visit_batch_item(target, supersedes, state, order, path)?;
+    }
+    path.pop();
+    state[item] = VisitState::Done;
+    order.push(item);
+    Ok(())
 }
 
 /// Which identity rule resolved a node ([`upsert_node`] precedence).

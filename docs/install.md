@@ -106,6 +106,20 @@ Run the daemon in the repo to index, then let the agent drive the tools (`quipu_
   `{"text":"…","why":"…","where":"crates/daemon/src/api.rs","evidence":["docs/plan.md"],"operation_id":"dec-1"}`
   → `{fact_id, class, created, lifecycle_state, derived_freshness, …}`; `operation_id` is the idempotency key, so
   a retry never duplicates.
+
+  A body with `anchors:[…]` writes a **batch**, and a batch takes a per-item verdict:
+  `{"anchors":[…],"verdicts":[{"index":0,"keep":true},{"index":1,"keep":false}]}` →
+  `{items_total, items_kept, items_rejected, counts_written, facts:[{item_index, fact_id, class, supersedes}], …}`.
+  Each verdict is about the item its `index` names — never "the n-th accepted is the n-th item" — and a rejected item
+  is not written at all. A list whose length differs from `anchors` (or that repeats an index, or names one the batch
+  does not have) is a **400** naming both counts, with **zero** writes: the write boundary refuses a batch on a
+  mismatch instead of accepting the whole batch. Omitting `verdicts` keeps every item, which is what `/capture`
+  always did.
+
+  `anchors[i].supersedes_anchor: j` makes item *i* replace item *j* of the same batch (*j* is written first, whatever
+  the batch order). If *j* is rejected the reference is **dropped** — the answer says
+  `{"anchor_index":j,"dropped":true}` — and is never re-pointed at a surviving neighbour; if *j* is kept the answer
+  carries `{"anchor_index":j,"fact_id":N}` and that fact is the one sealed as superseded.
 - `quipu_search` — previews and ids first (`GET /search`): `{"query":"stale lock"}` →
   `{rows:[{kind,id,label,score}],truncated,bytes,tokens}`.
 - `quipu_trace` — provenance plus the freshness verdict (`GET /trace/{id}`): `{"fact_id":1}` → `verdict`
@@ -130,6 +144,25 @@ Run the daemon in the repo to index, then let the agent drive the tools (`quipu_
   after each commit: it reads the paths that commit touched and proposes the facts whose bridge points at that code,
   for the same human decision — it runs only when invoked, and a merge commit proposes nothing. Sample hook, the
   `post-rewrite` line for rebase and the placement note: [`RUNBOOK.md`](RUNBOOK.md) §8.
+
+- **Invalidating and archiving** (`POST /review` `kind=lifecycle`): `{"fact_id":N,"action":"archive","note":"superseded"}`
+  moves an **already invalidated** fact out of the hot tables into the cold archive (migration 013), and
+  `{"action":"restore"}` moves it back. Both answer `{reviewed:1, fact:{fact_id, action, archived, lifecycle_state,
+  evidence_rows, access_rows, archived_at?, archive_reason?}}`. Archiving a live fact is a **400**
+  (`fact N is candidate, not invalidated: the cold archive stores a verdict, it never makes one`), because our D25
+  order is: invalidate (supersede/expire — the verdict stays readable through `quipu_trace`) → archive (cold and
+  reversible) → restore.
+
+  What the move carries, and what it refuses to duplicate: the fact's own columns **verbatim**, its **evidence rows**
+  (source, locator, excerpt hash, episode ref, role — the references nothing else can rebuild) and its ≤32 **access
+  timestamps**. Nothing derived is copied: the FTS5 entry is evicted by the existing trigger and rebuilt on revert, so
+  there is no archive-side index to fall out of sync (we have no embeddings at all, D8 — the analogue of Hindsight's
+  "the archive stores no vector"). `mq_nodes` and `mq_edges` are never touched, so a bridge edge minted by
+  `quipu_link` survives the round trip and the revert never re-authors one (D24-H3). `restore` returns every column
+  it had except `updated_at`, which is rederived because the revert *is* a change. While a fact is archived
+  `quipu_trace` answers 404 and the hot totals drop, which is the point: recall reads a table that holds no archived
+  row, so no state predicate keeps an invalidated claim out of an answer. The archive is per scope and reversible; it
+  is not a delete (D25).
 
 ## 5. Reading the three extension states
 

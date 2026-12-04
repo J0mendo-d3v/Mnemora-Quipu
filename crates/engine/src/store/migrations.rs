@@ -68,6 +68,11 @@ const MIGRATIONS: &[(i64, &str, &str)] = &[
         "012_changelog_versions",
         include_str!("migrations/012_changelog_versions.sql"),
     ),
+    (
+        13,
+        "013_facts_archive",
+        include_str!("migrations/013_facts_archive.sql"),
+    ),
 ];
 
 /// Highest migration version compiled into this binary.

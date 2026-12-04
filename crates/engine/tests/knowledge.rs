@@ -21,9 +21,9 @@ use rusqlite::params;
 use tempfile::{TempDir, tempdir};
 
 use engine::knowledge::{
-    CaptureResult, ConflictClass, CuratedFact, EvidenceRef, FactObject, IdentityMatch,
-    KnowledgeError, NewNode, capture_fact, is_node_drifted, normalize_node_name, record_alias,
-    upsert_node,
+    BatchError, BatchReference, CaptureResult, ConflictClass, CuratedFact, EvidenceRef, FactObject,
+    IdentityMatch, KnowledgeError, MemoryReview, NewNode, SupersedeRef, capture_fact,
+    is_node_drifted, normalize_node_name, plan_batch, record_alias, upsert_node,
 };
 use engine::scope::ScopeId;
 use engine::store::Store;
@@ -363,7 +363,7 @@ fn node_identity_precedence_is_explicit_id_then_name_then_alias() {
 #[test]
 fn migration_004_backstops_node_name_and_operation_identity() {
     let (_dir, store) = open_store();
-    assert_eq!(store.schema_version().expect("schema version"), 12);
+    assert_eq!(store.schema_version().expect("schema version"), 13);
 
     let scope_row = store.write(|tx| ensure_scope(tx, &acme())).expect("scope row");
     let insert_node = |node_type: &'static str| {
@@ -867,4 +867,157 @@ fn evidence_sources_and_episode_refs_bind_without_duplicates() {
     let error = capture(&store, &scope, dangling).expect_err("dangling episode ref");
     assert!(matches!(error, KnowledgeError::EpisodeRefNotInScope(9999)));
     assert_eq!(count(&store, "mq_facts"), 1);
+}
+
+// ---------------------------------------------------------------------------
+// Write boundary with a per-item verdict (round hindsight-adoption-r2, T1
+// [S1,S3]) — HSI-011/012/013 at the engine side of the contract.
+// ---------------------------------------------------------------------------
+
+fn review(index: usize, keep: bool) -> MemoryReview {
+    MemoryReview { index, keep }
+}
+
+/// HSI-011 (S1): a rejected item is not written and the kept ones are, and the
+/// verdict that decides it is the index-tagged one — not "the n-th accepted is
+/// the n-th item".
+#[test]
+fn hsi_011_a_rejected_item_is_not_written_while_the_others_are() {
+    let (_dir, store) = open_store();
+    let scope = acme();
+    let subject = create_node(&store, &scope, "SQLite");
+
+    let plan = plan_batch(3, Some(&[review(0, true), review(1, false), review(2, true)]), &[])
+        .expect("a complete set of verdicts is a plan");
+    assert_eq!(
+        plan.reviews.iter().map(|review| review.keep).collect::<Vec<_>>(),
+        vec![true, false, true]
+    );
+    assert_eq!(plan.write_order, vec![0, 2], "only the kept items are written");
+
+    // Executing the plan is the writer's loop: item 1 never reaches the store.
+    let rows = ["row zero", "row one", "row two"];
+    let mut written: Vec<Option<i64>> = vec![None; 3];
+    for &item in &plan.write_order {
+        let curated = fact(subject, "persists", FactObject::Value(rows[item]));
+        written[item] = Some(capture(&store, &scope, curated).expect("write a kept item").fact_id);
+    }
+    assert_eq!(count(&store, "mq_facts"), 2, "the rejected item wrote nothing");
+    assert!(written[1].is_none());
+}
+
+/// HSI-012 (S1): a wrong number of verdicts is an error, never an "accept the
+/// whole batch" — and the same holds for every way a verdict map can be
+/// malformed (a duplicate index, an index the batch does not have).
+#[test]
+fn hsi_012_a_wrong_number_of_verdicts_is_an_error_not_accept_everything() {
+    let too_few = plan_batch(3, Some(&[review(0, false)]), &[]).expect_err("fewer than items");
+    assert!(
+        matches!(too_few, BatchError::VerdictCountMismatch { items: 3, verdicts: 1 }),
+        "got {too_few:?}"
+    );
+    assert!(
+        too_few.to_string().contains("one verdict per item"),
+        "the error says what the contract is: {too_few}"
+    );
+
+    let too_many = plan_batch(2, Some(&[review(0, true), review(1, true), review(2, true)]), &[])
+        .expect_err("more than items");
+    assert!(
+        matches!(too_many, BatchError::VerdictCountMismatch { items: 2, verdicts: 3 }),
+        "got {too_many:?}"
+    );
+
+    let duplicated = plan_batch(2, Some(&[review(0, true), review(0, false)]), &[])
+        .expect_err("two verdicts for one item");
+    assert!(
+        matches!(duplicated, BatchError::DuplicateVerdictIndex { index: 0 }),
+        "got {duplicated:?}"
+    );
+
+    let out_of_range = plan_batch(2, Some(&[review(0, true), review(7, false)]), &[])
+        .expect_err("an index the batch does not have");
+    assert!(
+        matches!(out_of_range, BatchError::VerdictIndexOutOfRange { index: 7, items: 2 }),
+        "got {out_of_range:?}"
+    );
+
+    // No verdicts at all keeps every item (the pre-existing behavior).
+    let unvalidated = plan_batch(2, None, &[]).expect("no verdicts keeps everything");
+    assert_eq!(unvalidated.write_order, vec![0, 1]);
+    assert!(unvalidated.reviews.iter().all(|review| review.keep));
+}
+
+/// HSI-013 (S1): a reference to a rejected item is dropped, never re-pointed at
+/// the positionally next survivor, and a reference to a kept item keeps
+/// pointing at that item (written before the one that refers to it).
+#[test]
+fn hsi_013_a_dropped_reference_never_lands_on_the_next_item() {
+    // Item 2 replaces item 0. Rejecting the middle item changes nothing about
+    // that reference.
+    let middle_rejected = plan_batch(
+        3,
+        Some(&[review(0, true), review(1, false), review(2, true)]),
+        &[BatchReference { item: 2, target: 0 }],
+    )
+    .expect("a coherent plan");
+    assert_eq!(middle_rejected.supersedes[2], Some(SupersedeRef::Kept(0)));
+    assert_eq!(middle_rejected.write_order, vec![0, 2]);
+
+    // Reject the referenced item: the reference is dropped, and item 1 (the
+    // positional neighbour) is untouched — it is neither referenced nor
+    // superseded.
+    let target_rejected = plan_batch(
+        3,
+        Some(&[review(0, false), review(1, true), review(2, true)]),
+        &[BatchReference { item: 2, target: 0 }],
+    )
+    .expect("a coherent plan");
+    assert_eq!(target_rejected.supersedes[2], Some(SupersedeRef::Dropped(0)));
+    assert_eq!(target_rejected.supersedes[1], None, "no reference is invented");
+    assert_eq!(target_rejected.write_order, vec![1, 2]);
+
+    // A rejected item's own reference never lands either.
+    let referrer_rejected = plan_batch(
+        3,
+        Some(&[review(0, true), review(1, true), review(2, false)]),
+        &[BatchReference { item: 2, target: 0 }],
+    )
+    .expect("a coherent plan");
+    assert_eq!(referrer_rejected.supersedes[2], None);
+    assert_eq!(referrer_rejected.write_order, vec![0, 1]);
+
+    // Two kept items replacing each other is a cycle, not an order.
+    let cycle = plan_batch(
+        2,
+        None,
+        &[
+            BatchReference { item: 0, target: 1 },
+            BatchReference { item: 1, target: 0 },
+        ],
+    )
+    .expect_err("a cycle has no write order");
+    assert!(matches!(cycle, BatchError::ReferenceCycle { .. }), "got {cycle:?}");
+
+    // Malformed references are refusals too, and none of them is silently
+    // repaired into a different target.
+    let self_reference =
+        plan_batch(2, None, &[BatchReference { item: 1, target: 1 }]).expect_err("self");
+    assert!(matches!(self_reference, BatchError::ReferenceToSelf { item: 1 }));
+    let dangling = plan_batch(2, None, &[BatchReference { item: 1, target: 9 }])
+        .expect_err("out of range target");
+    assert!(matches!(
+        dangling,
+        BatchError::ReferenceOutOfRange { item: 1, target: 9, items: 2 }
+    ));
+    let double = plan_batch(
+        2,
+        None,
+        &[
+            BatchReference { item: 1, target: 0 },
+            BatchReference { item: 1, target: 0 },
+        ],
+    )
+    .expect_err("two references for one item");
+    assert!(matches!(double, BatchError::DuplicateReference { item: 1 }));
 }

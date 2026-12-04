@@ -25,15 +25,20 @@ use std::path::{Path, PathBuf};
 use rusqlite::{OpenFlags, params};
 
 /// Tables every migrated Mnemora database holds: the ordinary tables of
-/// migrations 001–010 plus the three FTS5 virtual tables of migration 008.
-/// (Migration 011 added `mq_usage`; migration 010 only added a column, which
-/// the integrity check covers instead of this list.)
+/// migrations 001–010 plus the three FTS5 virtual tables of migration 008 and
+/// the three cold-archive tables of migration 013. (Migration 011 added
+/// `mq_usage` and migration 012 only added columns, which the integrity check
+/// covers instead of this list.)
+///
+/// The archive tables are listed because a copy that lost them would silently
+/// weaken every revert: `restore` would install a database whose cold storage
+/// is gone.
 ///
 /// FTS shadow tables (`*_data`, `*_idx`, `*_docsize`, `*_config`) and
 /// `sqlite_sequence` are deliberately absent: SQLite owns and recreates them,
 /// and a copy that lost one is caught by the integrity check instead of a
 /// name-by-name comparison.
-pub const CANONICAL_TABLES: [&str; 25] = [
+pub const CANONICAL_TABLES: [&str; 28] = [
     "mq_schema_migrations",
     "mq_scopes",
     "mq_nodes",
@@ -59,6 +64,9 @@ pub const CANONICAL_TABLES: [&str; 25] = [
     "mq_code_symbols_fts",
     "mq_metric_events",
     "mq_usage",
+    "mq_facts_archive",
+    "mq_fact_evidence_archive",
+    "mq_access_log_archive",
 ];
 
 #[derive(Debug, thiserror::Error)]

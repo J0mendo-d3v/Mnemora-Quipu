@@ -82,7 +82,8 @@ use engine::engram_reader::ReaderConfig;
 // copy, so the reader can never accept a relation the writer refuses.
 use engine::hook::BRIDGE_RELATIONS;
 use engine::knowledge::{
-    self, ConflictClass, CuratedFact, EvidenceRef, FactObject, NewNode,
+    self, BatchReference, ConflictClass, CuratedFact, EvidenceRef, FactObject, MemoryReview,
+    NewNode, SupersedeRef,
 };
 use engine::query::{self, Budget};
 use engine::scope::ScopeId;
@@ -206,6 +207,25 @@ fn knowledge_error(error: engine::knowledge::KnowledgeError) -> ApiError {
         | KnowledgeError::FactNotInScope(_)
         | KnowledgeError::EpisodeRefNotInScope(_)
         | KnowledgeError::CodeSymbolNotFound { .. } => ApiError::BadRequest(message),
+    }
+}
+
+/// Cold-archive rejections (S2/S4): a fact of another scope is a `404`, and
+/// every deterministic refusal (a live fact, a fact still referenced by a hot
+/// row, a revert with nothing to revert) is a `400` whose body says why.
+fn archive_error(error: engine::store::archive::ArchiveError) -> ApiError {
+    use engine::store::archive::ArchiveError;
+    let message = error.to_string();
+    match error {
+        ArchiveError::Sqlite(_) | ArchiveError::Store(_) => ApiError::Internal(message),
+        ArchiveError::FactNotFound(_) | ArchiveError::FactNotInScope(_) => {
+            ApiError::NotFound(message)
+        }
+        ArchiveError::FactNotInvalidated { .. }
+        | ArchiveError::AlreadyArchived(_)
+        | ArchiveError::NotArchived(_)
+        | ArchiveError::ReferencedByHotFact { .. }
+        | ArchiveError::ReplacementArchived { .. } => ApiError::BadRequest(message),
     }
 }
 
@@ -1282,6 +1302,10 @@ struct OwnedAnchor {
     predicate: String,
     object: OwnedObject,
     text: Option<String>,
+    /// Position of the item in this same batch whose fact this item replaces
+    /// (`supersedes_anchor`); resolved by the engine's batch plan, never by
+    /// counting survivors.
+    supersedes_anchor: Option<usize>,
 }
 
 struct CaptureRequest {
@@ -1292,6 +1316,8 @@ struct CaptureRequest {
     operation_id: Option<String>,
     evidence: Vec<OwnedEvidence>,
     anchors: Vec<OwnedAnchor>,
+    /// Per-item reviewer verdicts (S1); `None` keeps every item.
+    verdicts: Option<Vec<MemoryReview>>,
 }
 
 fn parse_object(value: &Value) -> Result<OwnedObject, ApiError> {
@@ -1351,12 +1377,23 @@ fn parse_anchor(item: &Value) -> Result<OwnedAnchor, ApiError> {
         .and_then(Value::as_str)
         .or_else(|| item.get("subject").and_then(Value::as_str))
         .map(str::to_owned);
+    let supersedes_anchor = item
+        .get("supersedes_anchor")
+        .map(|value| match value.as_u64() {
+            Some(index) => Ok(index as usize),
+            None => Err(ApiError::BadRequest(format!(
+                "supersedes_anchor must be the batch position of the item this one replaces (a non-negative integer), got {}",
+                describe_json(value)
+            ))),
+        })
+        .transpose()?;
     Ok(OwnedAnchor {
         node_id,
         node,
         predicate: predicate.to_owned(),
         object: parse_object(object)?,
         text: item.get("text").and_then(Value::as_str).map(str::to_owned),
+        supersedes_anchor,
     })
 }
 
@@ -1464,6 +1501,7 @@ fn parse_capture(body: &Value) -> Result<CaptureRequest, ApiError> {
                     .unwrap_or_else(|| "stated_as".to_owned()),
                 object,
                 text,
+                supersedes_anchor: None,
             }]
         }
     };
@@ -1476,7 +1514,54 @@ fn parse_capture(body: &Value) -> Result<CaptureRequest, ApiError> {
         operation_id: string_field(body, "operation_id"),
         evidence,
         anchors,
+        verdicts: parse_verdicts(body)?,
     })
+}
+
+/// The per-item verdicts of a batch write (S1, HSI-011/012/013).
+///
+/// Each entry is index-tagged (`{"index":N,"keep":bool}`), so the reviewer's
+/// answer is a verdict *about an item* and never a positional guess about which
+/// item survived. An absent list keeps every item; the cardinality check
+/// belongs to [`engine::knowledge::plan_batch`], so the engine owns the rule and
+/// the daemon only refuses what it cannot even read.
+fn parse_verdicts(body: &Value) -> Result<Option<Vec<MemoryReview>>, ApiError> {
+    let Some(value) = body.get("verdicts") else {
+        return Ok(None);
+    };
+    if value.is_null() {
+        return Ok(None);
+    }
+    let entries = value.as_array().ok_or_else(|| {
+        ApiError::BadRequest(format!(
+            "verdicts must be an array of {{index, keep}}, got {}",
+            describe_json(value)
+        ))
+    })?;
+    let mut verdicts = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let index = entry.get("index").and_then(Value::as_u64).ok_or_else(|| {
+            ApiError::BadRequest(format!(
+                "every verdict needs the index of the batch item it is about (e.g. {{\"index\":0,\"keep\":true}}), got {}",
+                describe_json(entry)
+            ))
+        })?;
+        let keep = match entry.get("keep") {
+            None => true,
+            Some(Value::Bool(keep)) => *keep,
+            Some(other) => {
+                return Err(ApiError::BadRequest(format!(
+                    "verdict {index} needs a boolean keep, got {}",
+                    describe_json(other)
+                )));
+            }
+        };
+        verdicts.push(MemoryReview {
+            index: index as usize,
+            keep,
+        });
+    }
+    Ok(Some(verdicts))
 }
 
 fn dedup_outcome(result: &engine::knowledge::CaptureResult) -> &'static str {
@@ -1494,6 +1579,26 @@ fn capture(request: &Request, state: &DaemonState) -> Result<Value, ApiError> {
     let scope = scope_for(request, Some(&body), state)?;
     let capture = parse_capture(&body)?;
 
+    // S1: the write boundary resolves the per-item verdicts and the intra-batch
+    // references **before** the transaction opens, so a malformed verdict map
+    // costs nothing (HSI-012: an error, never "accept the whole batch").
+    let references: Vec<BatchReference> = capture
+        .anchors
+        .iter()
+        .enumerate()
+        .filter_map(|(item, anchor)| {
+            anchor
+                .supersedes_anchor
+                .map(|target| BatchReference { item, target })
+        })
+        .collect();
+    let plan = knowledge::plan_batch(
+        capture.anchors.len(),
+        capture.verdicts.as_deref(),
+        &references,
+    )
+    .map_err(|error| ApiError::BadRequest(error.to_string()))?;
+
     let evidence: Vec<EvidenceRef<'_>> = capture
         .evidence
         .iter()
@@ -1507,11 +1612,16 @@ fn capture(request: &Request, state: &DaemonState) -> Result<Value, ApiError> {
         })
         .collect();
 
+    // Fact ids of the kept items written so far, by batch position: a reference
+    // is resolved through the plan, never by counting survivors.
+    let mut written: Vec<Option<i64>> = vec![None; capture.anchors.len()];
     let results = state
         .store
         .write_knowledge(|tx| {
-            let mut results = Vec::with_capacity(capture.anchors.len());
-            for anchor in &capture.anchors {
+            let mut results: Vec<(usize, i64, engine::knowledge::CaptureResult)> =
+                Vec::with_capacity(plan.write_order.len());
+            for &item in &plan.write_order {
+                let anchor = &capture.anchors[item];
                 let subject_node_id = match (anchor.node_id, anchor.node.as_deref()) {
                     (Some(node_id), _) => node_id,
                     (None, Some(name)) => knowledge::upsert_node(
@@ -1554,6 +1664,13 @@ fn capture(request: &Request, state: &DaemonState) -> Result<Value, ApiError> {
                     ),
                     OwnedObject::Value(value) => FactObject::Value(value.as_str()),
                 };
+                // An intra-batch reference lands on the fact the target item
+                // wrote, or it is dropped because that item was rejected — it is
+                // never re-pointed at a surviving neighbour (HSI-013).
+                let supersedes = match plan.supersedes[item] {
+                    Some(SupersedeRef::Kept(target)) => written[target],
+                    Some(SupersedeRef::Dropped(_)) | None => None,
+                };
                 let result = knowledge::capture_fact(
                     tx,
                     &scope,
@@ -1570,23 +1687,41 @@ fn capture(request: &Request, state: &DaemonState) -> Result<Value, ApiError> {
                         valid_from: None,
                         expires_at: capture.expires_at.as_deref(),
                         operation_id: capture.operation_id.as_deref(),
-                        supersedes: None,
+                        supersedes,
                     },
                 )?;
-                results.push((result, subject_node_id));
+                written[item] = Some(result.fact_id);
+                results.push((item, subject_node_id, result));
             }
             Ok(results)
         })
         .map_err(knowledge_error)?;
 
-    let created_count = results.iter().filter(|(result, _)| result.created).count();
-    let (first, first_subject) = results
-        .first()
-        .expect("parse_capture always yields at least one anchor");
+    let created_count = results
+        .iter()
+        .filter(|(_, _, result)| result.created)
+        .count();
+    let items_total = plan.reviews.len();
+    let items_kept = results.len();
     let facts: Vec<Value> = results
         .iter()
-        .map(|(result, subject_node_id)| {
+        .map(|(item, subject_node_id, result)| {
+            // Reported per item so a caller can verify the reference rule
+            // itself: "kept" carries the id it landed on, "dropped" says the
+            // item it named was rejected.
+            let supersedes = match plan.supersedes[*item] {
+                Some(SupersedeRef::Kept(target)) => json!({
+                    "anchor_index": target,
+                    "fact_id": written[target],
+                }),
+                Some(SupersedeRef::Dropped(target)) => json!({
+                    "anchor_index": target,
+                    "dropped": true,
+                }),
+                None => Value::Null,
+            };
             json!({
+                "item_index": item,
                 "fact_id": result.fact_id,
                 "class": result.class.as_str(),
                 "created": result.created,
@@ -1597,27 +1732,36 @@ fn capture(request: &Request, state: &DaemonState) -> Result<Value, ApiError> {
                 "counts_written": usize::from(result.created),
                 "dedup_outcome": dedup_outcome(result),
                 "subject_node_id": subject_node_id,
+                "supersedes": supersedes,
             })
         })
         .collect();
-    let outcome = if results.len() == 1 {
-        dedup_outcome(first).to_owned()
+    let outcome = if results.is_empty() {
+        "rejected".to_owned()
+    } else if results.len() == 1 {
+        dedup_outcome(&results[0].2).to_owned()
     } else if created_count > 0 {
         "created".to_owned()
     } else {
         "duplicate".to_owned()
     };
+    // A batch whose every item was rejected writes nothing: the per-item fields
+    // are null rather than a fact the caller would now believe in.
+    let first = results.first();
     Ok(json!({
-        "fact_id": first.fact_id,
-        "class": first.class.as_str(),
-        "created": first.created,
-        "lifecycle_state": first.lifecycle_state,
-        "derived_freshness": first.derived_freshness,
-        "occurrence_count": first.occurrence_count,
-        "review_candidate_id": first.review_candidate_id,
+        "fact_id": first.map(|(_, _, result)| Value::from(result.fact_id)).unwrap_or(Value::Null),
+        "class": first.map(|(_, _, result)| Value::from(result.class.as_str())).unwrap_or(Value::Null),
+        "created": first.map(|(_, _, result)| Value::from(result.created)).unwrap_or(Value::Null),
+        "lifecycle_state": first.map(|(_, _, result)| Value::from(result.lifecycle_state.clone())).unwrap_or(Value::Null),
+        "derived_freshness": first.map(|(_, _, result)| Value::from(result.derived_freshness.clone())).unwrap_or(Value::Null),
+        "occurrence_count": first.map(|(_, _, result)| Value::from(result.occurrence_count)).unwrap_or(Value::Null),
+        "review_candidate_id": first.map(|(_, _, result)| Value::from(result.review_candidate_id)).unwrap_or(Value::Null),
         "counts_written": created_count,
         "dedup_outcome": outcome,
-        "subject_node_id": first_subject,
+        "subject_node_id": first.map(|(_, subject, _)| Value::from(*subject)).unwrap_or(Value::Null),
+        "items_total": items_total,
+        "items_kept": items_kept,
+        "items_rejected": items_total - items_kept,
         "facts": facts,
     }))
 }
@@ -2596,10 +2740,15 @@ fn lifecycle(
         ApiError::BadRequest("lifecycle needs fact_id (the id a capture returned)".to_owned())
     })?;
     let action = action
-        .filter(|action| matches!(*action, "expire" | "revalidate" | "supersede"))
+        .filter(|action| {
+            matches!(
+                *action,
+                "expire" | "revalidate" | "supersede" | "archive" | "restore"
+            )
+        })
         .ok_or_else(|| {
             ApiError::BadRequest(
-                "lifecycle needs action expire|revalidate|supersede".to_owned(),
+                "lifecycle needs action expire|revalidate|supersede|archive|restore".to_owned(),
             )
         })?
         .to_owned();
@@ -2609,6 +2758,51 @@ fn lifecycle(
         ));
     }
     let target = scope.clone();
+    // S2/S4: the cold archive is engine-owned (one move, one revert, both in
+    // the caller's transaction), so the daemon only routes the action. Our D25
+    // ordering is kept: a fact is invalidated first (the verdict stays readable
+    // through /trace) and archiving is the reversible storage move that follows.
+    if matches!(action.as_str(), "archive" | "restore") {
+        let reason = note.unwrap_or("lifecycle").to_owned();
+        let archived = action == "archive";
+        let outcome = if archived {
+            state
+                .store
+                .write_archive(|tx| {
+                    engine::store::archive::archive_fact(tx, &target, fact_id, &reason)
+                })
+                .map(|archived| {
+                    json!({
+                        "fact_id": archived.fact_id,
+                        "action": action,
+                        "archived": true,
+                        "lifecycle_state": archived.lifecycle_state,
+                        "evidence_rows": archived.evidence_rows,
+                        "access_rows": archived.access_rows,
+                        "archived_at": archived.archived_at,
+                        "archive_reason": archived.archive_reason,
+                    })
+                })
+        } else {
+            state
+                .store
+                .write_archive(|tx| engine::store::archive::restore_fact(tx, &target, fact_id))
+                .map(|restored| {
+                    json!({
+                        "fact_id": restored.fact_id,
+                        "action": action,
+                        "archived": false,
+                        "lifecycle_state": restored.lifecycle_state,
+                        "evidence_rows": restored.evidence_rows,
+                        "access_rows": restored.access_rows,
+                    })
+                })
+        };
+        return match outcome {
+            Ok(fact) => Ok(json!({"reviewed": 1, "fact": fact})),
+            Err(error) => Err(archive_error(error)),
+        };
+    }
     let value = state.store.write(|tx| {
         let scope_row = engine::store::scope_bindings::ensure_scope(tx, &target)?;
         let stored_scope: Option<i64> = tx
