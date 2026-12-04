@@ -31,6 +31,17 @@
 //! no row, or a fact of another scope all leave every fact exactly as it was.
 //! Re-deciding stays last-wins, so the fact follows the latest decision.
 //!
+//! ## Cross-commit coalescing (S1)
+//!
+//! A producer that re-derives the same proposal from a newer observation of the
+//! world does not duplicate the reviewer's work: [`pending_proposal_for`] finds
+//! the open proposal of the same `(fact, symbol, relation)` triple (read out of
+//! the versioned payload, no extra column) and
+//! [`restamp_pending_candidate`] updates it in place — the newest commit replaces
+//! the stamped one and the payload's `affected_commits` counter records how many
+//! commits the proposal absorbed. Only `pending` rows ever coalesce: a decided
+//! candidate keeps its verdict and the next observation queues a fresh one.
+//!
 //! RED STEP (done): the API shapes below shipped with stub bodies returning
 //! `rusqlite::Error::InvalidQuery` first, so `tests/freshness.rs` observed the
 //! intended failures before these implementations landed.
@@ -223,6 +234,96 @@ pub fn propose_review_candidate(
     read_candidate(conn, conn.last_insert_rowid())
 }
 
+/// One open `fact_revalidation` proposal as the S1 coalescing step reads it:
+/// the row a later touch updates, the commit it currently stamps, and how many
+/// commits it already records.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingProposal {
+    /// `mq_review_candidates.id` of the open proposal (the same row a later
+    /// commit of the same triple updates — never a new one).
+    pub id: i64,
+    /// The commit hash the payload currently stamps: the newest touch the hook
+    /// folded into this proposal.
+    pub commit: String,
+    /// Commits the proposal records. A first-touch payload carries no counter
+    /// and counts as one.
+    pub affected_commits: i64,
+}
+
+/// The oldest `pending` `fact_revalidation` proposal of `scope` whose payload
+/// already covers `(fact_id, symbol, relation)` — the S1 coalescing lookup.
+///
+/// The triple lives inside the versioned `payload_json` (no column and no unique
+/// key: the queue table is keyed by scope/kind/status only), so this scans the
+/// scope's pending `fact_revalidation` rows — exactly the prefix
+/// `idx_mq_review_candidates_queue` indexes — and compares the parsed payload.
+/// That set is bounded by the human review queue, not by the store, so the
+/// lookup needs no new index; a payload that does not name an integer `fact_id`
+/// plus string `symbol`/`relation` names no triple and never matches.
+///
+/// A decided proposal (`approved`/`rejected`/`dismissed`) is never returned:
+/// after a review the next touch of the same triple is a fresh candidate.
+pub fn pending_proposal_for(
+    conn: &Connection,
+    scope: &ScopeId,
+    fact_id: i64,
+    symbol: &str,
+    relation: &str,
+) -> rusqlite::Result<Option<PendingProposal>> {
+    let mut statement = conn.prepare(
+        "SELECT id, payload_json FROM mq_review_candidates
+          WHERE scope_id = ?1 AND kind = ?2 AND status = 'pending'
+          ORDER BY id",
+    )?;
+    let rows = statement.query_map(
+        params![scope.to_string(), CandidateKind::FactRevalidation.as_str()],
+        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+    )?;
+    for row in rows {
+        let (id, payload_json) = row?;
+        let Some(proposal) = proposal_fields(&payload_json) else {
+            continue;
+        };
+        if proposal.fact_id != fact_id
+            || proposal.symbol != symbol
+            || proposal.relation != relation
+        {
+            continue;
+        }
+        return Ok(Some(PendingProposal {
+            id,
+            commit: proposal.commit,
+            affected_commits: proposal.affected_commits,
+        }));
+    }
+    Ok(None)
+}
+
+/// Restamp one open proposal with the payload and reason of the commit it just
+/// absorbed (S1): the newest commit replaces the stamped one and the payload
+/// carries the raised `affected_commits` counter.
+///
+/// The `status = 'pending'` guard *is* the coalescing boundary: a decided
+/// proposal is never rewritten, so a caller that lost the pending race is told
+/// instead of silently overwriting a verdict.
+pub fn restamp_pending_candidate(
+    conn: &Connection,
+    candidate_id: i64,
+    payload_json: &str,
+    reason: &str,
+) -> rusqlite::Result<ReviewCandidate> {
+    let changed = conn.execute(
+        "UPDATE mq_review_candidates
+            SET payload_json = ?2, reason = ?3
+          WHERE id = ?1 AND status = 'pending'",
+        params![candidate_id, payload_json, reason],
+    )?;
+    if changed == 0 {
+        return Err(rusqlite::Error::QueryReturnedNoRows);
+    }
+    read_candidate(conn, candidate_id)
+}
+
 /// Apply a review decision to one candidate, stamping `decided_at` and
 /// `decided_by`. Re-deciding is allowed and last-wins.
 ///
@@ -371,6 +472,32 @@ fn apply_fact_decision(
 fn payload_fact_id(payload_json: &str) -> Option<i64> {
     let payload: ureq::serde_json::Value = ureq::serde_json::from_str(payload_json).ok()?;
     payload.get("fact_id")?.as_i64()
+}
+
+/// The coalescing fields one proposal payload names (S1). Only the exact shapes
+/// the hook writes are accepted: an integer `fact_id`, string
+/// `symbol`/`relation`/`commit`, and the optional `affected_commits` counter
+/// (absent on a first-touch payload, which therefore counts as one commit).
+struct ProposalFields {
+    fact_id: i64,
+    symbol: String,
+    relation: String,
+    commit: String,
+    affected_commits: i64,
+}
+
+fn proposal_fields(payload_json: &str) -> Option<ProposalFields> {
+    let payload: ureq::serde_json::Value = ureq::serde_json::from_str(payload_json).ok()?;
+    Some(ProposalFields {
+        fact_id: payload.get("fact_id")?.as_i64()?,
+        symbol: payload.get("symbol")?.as_str()?.to_owned(),
+        relation: payload.get("relation")?.as_str()?.to_owned(),
+        commit: payload.get("commit")?.as_str()?.to_owned(),
+        affected_commits: payload
+            .get("affected_commits")
+            .and_then(ureq::serde_json::Value::as_i64)
+            .unwrap_or(1),
+    })
 }
 
 /// Read one review-queue row back as the database renders it.

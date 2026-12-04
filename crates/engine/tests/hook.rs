@@ -7,10 +7,13 @@
 //!   outside a repository;
 //! - `hook::enqueue_commit_candidates` maps those paths to code symbols, follows
 //!   the bridge edges that touch them to the facts on the other end, and queues
-//!   one typed `fact_revalidation` candidate per `(fact, symbol, relation,
-//!   commit)` — inside the caller's single write transaction, idempotently, and
-//!   without mutating the graph (D24-H3: the hook proposes, `quipu_review`
-//!   decides).
+//!   one typed `fact_revalidation` candidate per `(fact, symbol, relation)` —
+//!   inside the caller's single write transaction, idempotently, and without
+//!   mutating the graph (D24-H3: the hook proposes, `quipu_review` decides);
+//! - S1 coalescing: a later commit that touches a triple the queue already holds
+//!   as *pending* updates that proposal (the newer commit stamped, the
+//!   `affected_commits` counter raised) instead of queueing a duplicate, while a
+//!   decided proposal never coalesces and replaying one commit changes nothing.
 //!
 //! Contracts: `odd/tasks/usage-metrics-and-hooks.md` S2/S4; D4 bridge
 //! vocabulary; D27-PA7 typed candidates; D27-PA3 (nothing here enqueues or
@@ -28,6 +31,7 @@ use engine::gitmeta::{GitError, LastCommit, last_commit};
 use engine::hook::enqueue_commit_candidates;
 use engine::scope::ScopeId;
 use engine::store::Store;
+use engine::store::freshness::{Decision, decide_candidate};
 use engine::store::scope_bindings::ensure_scope;
 
 // ---------------------------------------------------------------------------
@@ -151,15 +155,25 @@ fn bridge(fixture: &Fixture, source: i64, target: i64, relation: &str) -> i64 {
         .expect("author the bridge edge")
 }
 
+/// The commit the single-commit tests read (a real git oid has 40 hex chars).
+const FIRST_OID: &str = "0123456789abcdef0123456789abcdef01234567";
+
+/// The commit that follows it in the two-commit (S1 coalescing) histories.
+const SECOND_OID: &str = "89abcdef0123456789abcdef0123456789abcdef";
+
 /// A commit value the engine accepts as "the last commit" — no git binary
 /// involved, so the enqueue tests stay pure store tests.
-fn commit(paths: &[&str]) -> LastCommit {
+fn commit_at(oid: &str, paths: &[&str]) -> LastCommit {
     LastCommit {
-        oid: "0123456789abcdef0123456789abcdef01234567".to_owned(),
-        short_oid: "0123456".to_owned(),
+        oid: oid.to_owned(),
+        short_oid: oid[..7].to_owned(),
         root: PathBuf::from("/work/hook-fixture"),
         paths: paths.iter().map(|path| (*path).to_owned()).collect(),
     }
+}
+
+fn commit(paths: &[&str]) -> LastCommit {
+    commit_at(FIRST_OID, paths)
 }
 
 /// One stored candidate row, read with the columns the queue caller sees.
@@ -196,6 +210,21 @@ fn candidates(fixture: &Fixture) -> Vec<StoredCandidate> {
             rows.collect()
         })
         .expect("read the review queue")
+}
+
+/// The versioned payload of one stored candidate, parsed for assertions.
+fn payload(candidate: &StoredCandidate) -> ureq::serde_json::Value {
+    ureq::serde_json::from_str(&candidate.payload_json).expect("payload is JSON")
+}
+
+/// `(fact_id, relation)` of one stored candidate's payload — the coalescing
+/// identity a proposal records (S1).
+fn triple(candidate: &StoredCandidate) -> (i64, String) {
+    let payload = payload(candidate);
+    (
+        payload["fact_id"].as_i64().expect("fact id"),
+        payload["relation"].as_str().expect("relation").to_owned(),
+    )
 }
 
 /// Row count of one schema table (test-only trusted literals).
@@ -656,4 +685,181 @@ fn hook_commit_matches_paths_exactly() {
         .expect("both paths in one commit");
     assert_eq!(two.enqueued.len(), 2, "one proposal per symbol/relation");
     assert_eq!(two.facts.len(), 1, "the summary names the fact once");
+}
+
+// ---------------------------------------------------------------------------
+// S1 cross-commit coalescing: one open proposal per (fact, symbol, relation)
+// ---------------------------------------------------------------------------
+
+/// S1: a second commit touching the same bridged symbol does not queue a
+/// duplicate — the *pending* proposal is updated in place (same id), its payload
+/// stamps the newer commit and its `affected_commits` counter reads two. A
+/// replay of the newest commit is still a replay: nothing is restamped.
+#[test]
+fn hook_commit_coalesces_a_pending_candidate_across_commits() {
+    let fixture = fixture();
+    let file_id = index_file(&fixture, "src/a.ts", &[("alpha", "alpha")]);
+    let symbol_node = projected_symbol_node(&fixture, file_id, "alpha");
+    let (fact_id, subject_node) = fact_about(&fixture, "Alpha Subject");
+    bridge(&fixture, subject_node, symbol_node, "implemented_as");
+    let enqueue = |oid: &str| {
+        fixture
+            .store
+            .write(|tx| {
+                enqueue_commit_candidates(tx, &fixture.scope, &commit_at(oid, &["src/a.ts"]))
+            })
+            .expect("enqueue the candidates")
+    };
+
+    let first = enqueue(FIRST_OID);
+    assert_eq!(first.enqueued.len(), 1, "{first:?}");
+    let second = enqueue(SECOND_OID);
+    assert_eq!(
+        second.enqueued,
+        Vec::<i64>::new(),
+        "the open proposal absorbs the touch instead of duplicating it: {second:?}"
+    );
+    assert_eq!(
+        second.already_proposed, 0,
+        "a new commit is a new touch, not a replay: {second:?}"
+    );
+    assert_eq!(second.facts, vec![fact_id], "the touched fact is still named");
+
+    let rows = candidates(&fixture);
+    assert_eq!(rows.len(), 1, "one open proposal for one triple: {rows:?}");
+    assert_eq!(
+        rows[0].id, first.enqueued[0],
+        "the pending row was updated, no second row was created"
+    );
+    assert_eq!(rows[0].kind, "fact_revalidation");
+    assert_eq!(rows[0].status, "pending", "a proposal stays unreviewed");
+    assert_eq!(rows[0].proposed_a.as_deref(), Some("alpha"));
+    assert_eq!(
+        rows[0].reason.as_deref(),
+        Some("hook_commit 89abcde implemented_as alpha"),
+        "the reviewer sees the latest commit of the open proposal"
+    );
+    let stamps = payload(&rows[0]);
+    assert_eq!(stamps["commit"], SECOND_OID, "the latest commit is stamped");
+    assert_eq!(stamps["affected_commits"], 2, "two commits, one proposal");
+    assert_eq!(stamps["fact_id"], fact_id);
+    assert_eq!(stamps["symbol"], "alpha");
+    assert_eq!(stamps["relation"], "implemented_as");
+    assert_eq!(stamps["path"], "src/a.ts");
+    assert_eq!(stamps["payload_version"], 1);
+
+    // Replaying the commit the proposal already stamps changes nothing: the
+    // counter does not move and no row appears (the C2 idempotency pin, in the
+    // coalesced state).
+    let replay = enqueue(SECOND_OID);
+    assert_eq!(replay.enqueued, Vec::<i64>::new(), "{replay:?}");
+    assert_eq!(replay.already_proposed, 1, "the replay is reported, not hidden");
+    let rows = candidates(&fixture);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(payload(&rows[0])["affected_commits"], 2);
+}
+
+/// S1 boundary: coalescing is only ever a *pending* proposal's fate. Once the
+/// reviewer decided candidate A, the next commit on the same triple queues a
+/// fresh pending candidate instead of rewriting the verdict.
+#[test]
+fn hook_commit_never_coalesces_a_decided_candidate() {
+    let fixture = fixture();
+    let file_id = index_file(&fixture, "src/a.ts", &[("alpha", "alpha")]);
+    let symbol_node = projected_symbol_node(&fixture, file_id, "alpha");
+    let (fact_id, subject_node) = fact_about(&fixture, "Alpha Subject");
+    bridge(&fixture, subject_node, symbol_node, "implemented_as");
+    let enqueue = |oid: &str| {
+        fixture
+            .store
+            .write(|tx| {
+                enqueue_commit_candidates(tx, &fixture.scope, &commit_at(oid, &["src/a.ts"]))
+            })
+            .expect("enqueue the candidates")
+    };
+
+    let first = enqueue(FIRST_OID);
+    assert_eq!(first.enqueued.len(), 1, "{first:?}");
+    let decided = fixture
+        .store
+        .write(|tx| decide_candidate(tx, first.enqueued[0], Decision::Approve, "reviewer"))
+        .expect("decide the first proposal");
+    assert_eq!(decided.status, "approved");
+
+    let second = enqueue(SECOND_OID);
+    assert_eq!(
+        second.enqueued.len(),
+        1,
+        "a commit after the review queues a fresh proposal: {second:?}"
+    );
+    assert_ne!(second.enqueued[0], first.enqueued[0], "a new row, not the decided one");
+    assert_eq!(second.already_proposed, 0);
+
+    let rows = candidates(&fixture);
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!(rows[0].id, first.enqueued[0]);
+    assert_eq!(rows[0].status, "approved", "the verdict is untouched");
+    assert_eq!(
+        payload(&rows[0])["commit"], FIRST_OID,
+        "the approved proposal keeps the commit the reviewer saw"
+    );
+    assert_eq!(rows[1].id, second.enqueued[0]);
+    assert_eq!(rows[1].status, "pending");
+    assert_eq!(
+        payload(&rows[1])["commit"], SECOND_OID,
+        "the fresh proposal names its own commit"
+    );
+    assert!(
+        payload(&rows[1]).get("affected_commits").is_none(),
+        "a fresh proposal is a first touch, not a coalesced one: {}",
+        rows[1].payload_json
+    );
+    assert_eq!(payload(&rows[1])["fact_id"], fact_id);
+}
+
+/// S1 identity: coalescing keys on the whole `(fact_id, symbol, relation)`
+/// triple, so one symbol bridged to two facts (and two relations) keeps two
+/// proposals, each coalesced on its own.
+#[test]
+fn hook_commit_keeps_distinct_triples_as_separate_candidates() {
+    let fixture = fixture();
+    let file_id = index_file(&fixture, "src/a.ts", &[("alpha", "alpha")]);
+    let symbol_node = projected_symbol_node(&fixture, file_id, "alpha");
+    let (implemented_fact, implemented_subject) = fact_about(&fixture, "Alpha Subject");
+    bridge(&fixture, implemented_subject, symbol_node, "implemented_as");
+    let (justifies_fact, justifies_subject) = fact_about(&fixture, "Alpha Rationale");
+    bridge(&fixture, justifies_subject, symbol_node, "justifies");
+    let enqueue = |oid: &str| {
+        fixture
+            .store
+            .write(|tx| {
+                enqueue_commit_candidates(tx, &fixture.scope, &commit_at(oid, &["src/a.ts"]))
+            })
+            .expect("enqueue the candidates")
+    };
+
+    let first = enqueue(FIRST_OID);
+    assert_eq!(first.enqueued.len(), 2, "one proposal per triple: {first:?}");
+    let second = enqueue(SECOND_OID);
+    assert_eq!(second.enqueued, Vec::<i64>::new(), "{second:?}");
+    assert_eq!(second.already_proposed, 0, "{second:?}");
+
+    let rows = candidates(&fixture);
+    assert_eq!(rows.len(), 2, "two triples, two proposals: {rows:?}");
+    let mut identities = rows.iter().map(triple).collect::<Vec<_>>();
+    identities.sort();
+    assert_eq!(
+        identities,
+        vec![
+            (implemented_fact, "implemented_as".to_owned()),
+            (justifies_fact, "justifies".to_owned()),
+        ],
+        "the triples never merge across facts or relations"
+    );
+    for row in &rows {
+        assert_eq!(row.status, "pending");
+        let stamps = payload(row);
+        assert_eq!(stamps["commit"], SECOND_OID, "{stamps}");
+        assert_eq!(stamps["affected_commits"], 2, "{stamps}");
+    }
 }

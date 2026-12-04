@@ -99,7 +99,9 @@ Run it after a commit and it fills the review queue instead of writing anything 
 canonical scope (default: the cwd, fail-closed like every command, §2), reads the paths the last commit touched
 (`git log -1 --name-only -z`, under `LC_ALL=C`), finds the code symbols stored under them, follows the bridge edges
 that touch them on **either** end (`mq_edges`, the frozen four relations) and queues one `fact_revalidation`
-candidate per fact/symbol/relation/commit. The human decides it in `quipu_review`
+candidate per fact/symbol/relation, and a later commit that touches the same triple updates that pending
+candidate instead of queueing a duplicate (its payload stamps the newest commit and counts `affected_commits`;
+a decided candidate never coalesces — a new touch after a review starts a fresh candidate). The human decides it in `quipu_review`
 ([`install.md`](install.md) §4) — the hook writes no fact, enqueues no job and executes none, and needs no daemon
 restart (one write transaction on the store's single writer, so a running daemon is fine). Replaying a commit is
 idempotent, so `candidates enqueued: 0` with a `facts: […]` list means that proposal was already queued; a

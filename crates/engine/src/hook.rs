@@ -36,6 +36,15 @@
 //!   in the queue (whatever its status) is reported as `already_proposed`
 //!   instead of being queued twice, so replaying the hook for one commit never
 //!   duplicates the reviewer's work.
+//! - **Coalesced across commits.** One open proposal per `(fact_id, symbol,
+//!   relation)` (S1): a later commit that touches the same triple does not queue
+//!   a duplicate, it updates the pending proposal — the payload stamps the newer
+//!   commit and counts the touches in `affected_commits`, together with the
+//!   reason the reviewer reads. Only a *pending* proposal coalesces; after a
+//!   review the next touch of that triple is a fresh candidate, and replaying a
+//!   commit the proposal already stamps changes nothing at all. The payload
+//!   shape stays the versioned v1 one: the counter is an additive key, and
+//!   `commit` is defined as the newest commit the proposal recorded.
 //!
 //! Everything takes `&rusqlite::Connection`, so it composes inside
 //! [`crate::store::Store::write`]: the candidates of one hook run commit
@@ -49,7 +58,8 @@ use crate::gitmeta::LastCommit;
 use crate::knowledge::json_string;
 use crate::scope::ScopeId;
 use crate::store::freshness::{
-    CandidateKind, CandidateProvenance, NewCandidate, propose_review_candidate,
+    CandidateKind, CandidateProvenance, NewCandidate, pending_proposal_for,
+    propose_review_candidate, restamp_pending_candidate,
 };
 use crate::store::scope_bindings::ensure_scope;
 
@@ -73,7 +83,8 @@ pub struct HookOutcome {
     pub facts: Vec<i64>,
     /// Ids of the candidates this run created.
     pub enqueued: Vec<i64>,
-    /// Proposals an earlier run with the same payload already queued.
+    /// Proposals an earlier run already queued: an identical payload, or the
+    /// open proposal that already stamps this commit.
     pub already_proposed: usize,
 }
 
@@ -98,30 +109,38 @@ pub fn enqueue_commit_candidates(
         for bridged in bridged_symbols(conn, &canonical, scope_row, path)? {
             for fact_id in facts_through(conn, scope_row, bridged.other_node_id)? {
                 facts.insert(fact_id);
-                let payload = proposal_payload(commit, path, &bridged, fact_id);
                 // Proposal identity is the payload itself: the same commit,
                 // fact, symbol, relation and path is one candidate, ever.
-                let existing: Option<i64> = conn
-                    .query_row(
-                        "SELECT id FROM mq_review_candidates
-                          WHERE scope_id = ?1 AND kind = ?2 AND payload_json = ?3
-                          ORDER BY id LIMIT 1",
-                        params![
-                            canonical,
-                            CandidateKind::FactRevalidation.as_str(),
-                            payload
-                        ],
-                        |row| row.get(0),
-                    )
-                    .optional()?;
-                if existing.is_some() {
+                let payload = proposal_payload(commit, path, &bridged, fact_id, None);
+                if payload_queued(conn, &canonical, &payload)? {
                     already_proposed += 1;
                     continue;
                 }
-                let reason = format!(
-                    "hook_commit {} {} {}",
-                    commit.short_oid, bridged.relation, bridged.symbol
-                );
+                let reason = proposal_reason(commit, &bridged);
+                // S1: one open proposal per (fact, symbol, relation). A later
+                // commit of the same triple updates the pending row; the commit
+                // it already stamps is a replay, not a new touch.
+                if let Some(open) = pending_proposal_for(
+                    conn,
+                    scope,
+                    fact_id,
+                    &bridged.symbol,
+                    &bridged.relation,
+                )? {
+                    if open.commit == commit.oid {
+                        already_proposed += 1;
+                        continue;
+                    }
+                    let payload = proposal_payload(
+                        commit,
+                        path,
+                        &bridged,
+                        fact_id,
+                        Some(open.affected_commits + 1),
+                    );
+                    restamp_pending_candidate(conn, open.id, &payload, &reason)?;
+                    continue;
+                }
                 let candidate = propose_review_candidate(
                     conn,
                     scope,
@@ -227,14 +246,24 @@ fn facts_through(conn: &Connection, scope_row: i64, node_id: i64) -> rusqlite::R
 /// The versioned payload of one proposal: keys in a fixed (alphabetical) order
 /// so the same proposal always renders the same bytes — which is what makes the
 /// payload identity usable for idempotency.
+///
+/// `affected_commits` is written only when the proposal already absorbed an
+/// earlier commit (S1 coalescing): a first-touch payload stays the v1 shape and
+/// therefore counts as one commit, which is why the counter sorts before
+/// `commit` and both shapes keep the alphabetical order.
 fn proposal_payload(
     commit: &LastCommit,
     path: &str,
     bridged: &BridgedSymbol,
     fact_id: i64,
+    affected_commits: Option<i64>,
 ) -> String {
+    let counter = match affected_commits {
+        Some(count) => format!("\"affected_commits\":{count},"),
+        None => String::new(),
+    };
     format!(
-        "{{\"commit\":{},\"fact_id\":{},\"path\":{},\"payload_version\":{},\"relation\":{},\"symbol\":{}}}",
+        "{{{counter}\"commit\":{},\"fact_id\":{},\"path\":{},\"payload_version\":{},\"relation\":{},\"symbol\":{}}}",
         json_string(&commit.oid),
         fact_id,
         json_string(path),
@@ -242,4 +271,32 @@ fn proposal_payload(
         json_string(&bridged.relation),
         json_string(&bridged.symbol),
     )
+}
+
+/// The reviewer-facing rationale of one proposal (which commit and edge raised
+/// it); a coalesced proposal carries the newest commit, like its payload.
+fn proposal_reason(commit: &LastCommit, bridged: &BridgedSymbol) -> String {
+    format!(
+        "hook_commit {} {} {}",
+        commit.short_oid, bridged.relation, bridged.symbol
+    )
+}
+
+/// Whether a candidate with exactly this payload is already queued, whatever its
+/// status (the payload-identity idempotency rule).
+fn payload_queued(conn: &Connection, canonical: &str, payload: &str) -> rusqlite::Result<bool> {
+    let existing: Option<i64> = conn
+        .query_row(
+            "SELECT id FROM mq_review_candidates
+              WHERE scope_id = ?1 AND kind = ?2 AND payload_json = ?3
+              ORDER BY id LIMIT 1",
+            params![
+                canonical,
+                CandidateKind::FactRevalidation.as_str(),
+                payload
+            ],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(existing.is_some())
 }

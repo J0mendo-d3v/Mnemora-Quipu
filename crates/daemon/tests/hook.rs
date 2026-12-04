@@ -9,6 +9,10 @@
 //! S4 placement honesty is asserted too: the hook only runs when it is invoked,
 //! and the CLI says so — nothing watches the filesystem.
 //!
+//! S1 coalescing is pinned at the CLI too: a second commit on the same bridged
+//! symbol updates the open proposal (one row, `affected_commits` = 2, the newer
+//! commit stamped) instead of queueing a duplicate.
+//!
 //! Scratch state lives in the system temp dir, never in the worktree.
 
 mod common;
@@ -291,6 +295,73 @@ fn hook_commit_enqueues_a_candidate_and_prints_the_summary() {
         "a replay queues nothing and names the same fact: {replay_text:?}"
     );
     assert_eq!(candidates(&harness).len(), 1, "no duplicate candidate");
+}
+
+/// S1: a second commit touching the same bridged symbol coalesces into the open
+/// proposal instead of queueing a duplicate — the CLI keeps its documented
+/// summary, the queue stays at one pending row, the newer commit is stamped and
+/// the `affected_commits` counter reads two.
+#[test]
+fn hook_commit_coalesces_a_second_commit_on_the_same_symbol() {
+    let Some(harness) = harness() else {
+        eprintln!(
+            "SKIP hook_commit_coalesces_a_second_commit_on_the_same_symbol: git unavailable"
+        );
+        return;
+    };
+    let first_oid = harness.commit_symbol_change();
+    let first_short = git(&harness.repo.root, &["rev-parse", "--short", "HEAD"]);
+    let first = harness.hook_commit();
+    assert!(first.status.success(), "first hook commit failed: {first:?}");
+    assert!(
+        stdout(&first).contains(&format!(
+            "hook commit: candidates enqueued: 1, facts: [{}], commit: {first_short}",
+            harness.fact_id
+        )),
+        "the first touch queues one proposal: {:?}",
+        stdout(&first)
+    );
+    let rows = candidates(&harness);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    let first_payload: Value = serde_json::from_str(&rows[0].3).expect("payload is JSON");
+    assert_eq!(first_payload["commit"], first_oid, "{first_payload}");
+    assert!(
+        first_payload.get("affected_commits").is_none(),
+        "a first touch carries no counter: {first_payload}"
+    );
+
+    // The next commit touches the same file, so the same (fact, symbol,
+    // relation) triple: the open proposal absorbs it.
+    fs::write(
+        harness.repo.root.join("src/a.ts"),
+        "export function alpha(x: number): number { return x + 3; }\n",
+    )
+    .expect("edit the bridged file again");
+    let second_oid = commit_all(&harness.repo.root, "touch alpha again", "2026-01-01T00:00:03+0000");
+    let second_short = git(&harness.repo.root, &["rev-parse", "--short", "HEAD"]);
+    let second = harness.hook_commit();
+    assert!(second.status.success(), "second hook commit failed: {second:?}");
+    assert!(
+        stdout(&second).contains(&format!(
+            "hook commit: candidates enqueued: 0, facts: [{}], commit: {second_short}",
+            harness.fact_id
+        )),
+        "nothing new is queued, the fact is still named: {:?}",
+        stdout(&second)
+    );
+
+    let rows = candidates(&harness);
+    assert_eq!(rows.len(), 1, "one open proposal, never a duplicate: {rows:?}");
+    let (kind, status, provenance, payload_json) = &rows[0];
+    assert_eq!(kind, "fact_revalidation");
+    assert_eq!(status, "pending", "the coalesced proposal stays unreviewed");
+    assert_eq!(provenance, "deterministic");
+    let payload: Value = serde_json::from_str(payload_json).expect("payload is JSON");
+    assert_eq!(payload["commit"], second_oid, "the newer commit is stamped");
+    assert_eq!(payload["affected_commits"], 2, "two commits, one proposal");
+    assert_eq!(payload["fact_id"], harness.fact_id);
+    assert_eq!(payload["symbol"], "alpha");
+    assert_eq!(payload["relation"], "implemented_as");
 }
 
 /// S2 edge case: a commit that touches only unbridged symbols queues nothing and
