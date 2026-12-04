@@ -61,7 +61,7 @@ impl Walker<'_, '_> {
         &mut self,
         node: Node<'_>,
         kind: SymbolKind,
-        containers: &mut Vec<String>,
+        containers: &mut [String],
         member_sep: &str,
     ) {
         let Some(name) = node
@@ -117,7 +117,7 @@ impl Walker<'_, '_> {
 
     /// A call is either an attribute macro (`attr_accessor :name` — one property
     /// per symbol argument) or a require (`require 'json'` — one deferred ref).
-    fn record_call(&mut self, node: Node<'_>, containers: &mut Vec<String>) {
+    fn record_call(&mut self, node: Node<'_>, containers: &mut [String]) {
         let Some(method) = node.child_by_field_name("method") else {
             return;
         };

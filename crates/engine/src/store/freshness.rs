@@ -8,6 +8,7 @@
 //! - PA7 — review candidates carry a typed kind from a frozen v1 vocabulary.
 //! - PA9 — an episode ref keeps the Engram observation id (API lookup,
 //!   installed truth `GET /observations/{id}`) *and* the stable sync id.
+//!
 //! S9's delicacy mandate: freshness bookkeeping never deletes graph data by
 //! itself; a derived candidate is a proposal row, never an applied change.
 //!

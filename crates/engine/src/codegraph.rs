@@ -679,7 +679,7 @@ impl Walker<'_> {
 
     /// `const|let|var` statement: one symbol per declarator. A function or class
     /// initializer takes its declaration kind (and name) from the binding.
-    fn push_variables(&mut self, node: Node<'_>, containers: &mut Vec<String>, exported: bool) {
+    fn push_variables(&mut self, node: Node<'_>, containers: &mut [String], exported: bool) {
         let kind_node = node.child_by_field_name("kind");
         let statement_kind = match kind_node.map(|kind| self.text(kind)) {
             Some("const") => SymbolKind::Constant,
@@ -728,7 +728,7 @@ impl Walker<'_> {
     ) {
         let name = self.declaration_name(node);
         let body = body_of(node);
-        self.push_symbol(node.clone(), kind, name.clone(), containers, exported, body);
+        self.push_symbol(node, kind, name.clone(), containers, exported, body);
         let Some(body) = body else {
             return;
         };

@@ -98,7 +98,7 @@ impl Walker<'_, '_> {
         }
     }
 
-    fn declaration(&mut self, node: Node<'_>, kind: SymbolKind, containers: &mut Vec<String>) {
+    fn declaration(&mut self, node: Node<'_>, kind: SymbolKind, containers: &mut [String]) {
         let name = self.name(node);
         let qualified = self.pack.qualified(containers, ".", ".", &name);
         let visibility = self.pack.modifier_visibility(node, Visibility::Private);

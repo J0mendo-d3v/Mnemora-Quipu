@@ -606,7 +606,7 @@ pub(crate) fn simple_name(text: &str) -> String {
     let text = text.trim();
     let text = text.split('<').next().unwrap_or(text);
     let tail = text
-        .rsplit(|ch: char| matches!(ch, ':' | '\\' | '.' | '/'))
+        .rsplit([':', '\\', '.', '/'])
         .next()
         .unwrap_or(text);
     tail.trim().to_owned()

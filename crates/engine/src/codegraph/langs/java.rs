@@ -73,7 +73,7 @@ impl Walker<'_, '_> {
         self.walk_children(node, containers, depth);
     }
 
-    fn declaration(&mut self, node: Node<'_>, kind: SymbolKind, containers: &mut Vec<String>) {
+    fn declaration(&mut self, node: Node<'_>, kind: SymbolKind, containers: &mut [String]) {
         let name = node
             .child_by_field_name("name")
             .map(|name| self.pack.text(name).trim().to_owned())

@@ -131,7 +131,7 @@ impl Walker<'_, '_> {
         node: Node<'_>,
         kind: SymbolKind,
         name: String,
-        containers: &mut Vec<String>,
+        containers: &mut [String],
         body: Option<Node<'_>>,
     ) {
         let (exported, visibility) = go_visibility(&name);

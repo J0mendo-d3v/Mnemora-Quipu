@@ -114,7 +114,7 @@ impl Walker<'_, '_> {
         }
     }
 
-    fn declaration(&mut self, node: Node<'_>, kind: SymbolKind, containers: &mut Vec<String>) {
+    fn declaration(&mut self, node: Node<'_>, kind: SymbolKind, containers: &mut [String]) {
         let name = node
             .child_by_field_name("declarator")
             .and_then(|declarator| self.declarator_name(declarator))

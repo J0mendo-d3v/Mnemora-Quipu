@@ -85,7 +85,7 @@ impl Walker<'_, '_> {
         &mut self,
         node: Node<'_>,
         kind: SymbolKind,
-        containers: &mut Vec<String>,
+        containers: &mut [String],
         body: Option<Node<'_>>,
     ) {
         let Some(name) = node

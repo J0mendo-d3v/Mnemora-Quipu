@@ -264,7 +264,8 @@ impl LexicalGate {
         hits.into_iter()
             .filter(|hit| {
                 let scale = best[hit.key.kind.slot()];
-                !(scale > 0.0) || relevance(hit) >= floor * scale
+                let positive = scale.partial_cmp(&0.0) == Some(std::cmp::Ordering::Greater);
+                !positive || relevance(hit) >= floor * scale
             })
             .collect()
     }

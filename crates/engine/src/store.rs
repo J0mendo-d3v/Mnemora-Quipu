@@ -194,16 +194,17 @@ impl Store {
         // silently narrow or break it (JD-A-001). Creation is detected by
         // checking existence before the create; a directory created between
         // the check and the create is simply left at its creator's mode.
-        if let Some(data_dir) = db_path.parent() {
-            if !data_dir.as_os_str().is_empty() && !data_dir.exists() {
-                if let Err(err) = fs::create_dir_all(data_dir) {
-                    return Err(StoreError::Io(std::io::Error::other(format!(
-                        "create_dir_all {}: {err}",
-                        data_dir.display()
-                    ))));
-                }
-                restrict_dir_permissions(data_dir)?;
+        if let Some(data_dir) = db_path.parent()
+            && !data_dir.as_os_str().is_empty()
+            && !data_dir.exists()
+        {
+            if let Err(err) = fs::create_dir_all(data_dir) {
+                return Err(StoreError::Io(std::io::Error::other(format!(
+                    "create_dir_all {}: {err}",
+                    data_dir.display()
+                ))));
             }
+            restrict_dir_permissions(data_dir)?;
         }
 
         let mut conn = rusqlite::Connection::open(db_path)?;

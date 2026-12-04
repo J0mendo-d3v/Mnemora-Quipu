@@ -83,7 +83,7 @@ impl Walker<'_, '_> {
         }
     }
 
-    fn declaration(&mut self, node: Node<'_>, kind: SymbolKind, containers: &mut Vec<String>) {
+    fn declaration(&mut self, node: Node<'_>, kind: SymbolKind, containers: &mut [String]) {
         let Some(name) = node
             .child_by_field_name("name")
             .map(|name| self.pack.text(name).trim().to_owned())
