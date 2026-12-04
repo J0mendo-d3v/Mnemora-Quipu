@@ -50,6 +50,20 @@
 //!   `systemctl --user` copy-paste lines for that unit; they run no process
 //!   management behind systemd's back. The install is the caller's redirect:
 //!   `mnemora service > ~/.config/systemd/user/mnemora.service`.
+//! - `install [--port N] [--bind ADDR] [--data-dir DIR] [--log-level L]
+//!   [--check]` — the automated form of the manual deployment in
+//!   `docs/install.md` §9: it renders the same unit `service` prints (always
+//!   with the absolute `--data-dir`), writes it to the standard per-user unit
+//!   directory (`$XDG_CONFIG_HOME/systemd/user`, else
+//!   `$HOME/.config/systemd/user` — never a system path, so no sudo), and
+//!   prints the `systemctl --user` lines and the extension's `pnpm install` /
+//!   `pi install` commands instead of running them: zero network, no process
+//!   management. It owns the file it writes ([`install::UNIT_MARKER`] is its
+//!   first line), so a re-run leaves a current unit untouched (`unchanged`)
+//!   and rewrites a stale one (`updated`); a unit it did not write, a relative
+//!   `--data-dir` and a missing user home are refused with one legible line
+//!   and nothing written. `--check` reports and prints the unit it would
+//!   write, writing nothing.
 //! - `--version` / `-V` / `version` — print the crate version.
 //!
 //! Observability (T12 hardening): every log line is
@@ -91,6 +105,7 @@
 
 mod api;
 mod http;
+mod install;
 mod pipeline;
 
 use std::collections::BTreeMap;
@@ -465,6 +480,7 @@ fn usage() -> &'static str {
      \x20 mnemora hook commit [--root DIR] [--data-dir DIR]\n\
      \x20 mnemora service [--port N] [--bind ADDR] [--data-dir DIR] [--log-level LEVEL] [--unit-path FILE]\n\
      \x20 mnemora service start|stop [--port N] [--bind ADDR] [--data-dir DIR] [--log-level LEVEL]\n\
+     \x20 mnemora install [--port N] [--bind ADDR] [--data-dir DIR] [--log-level LEVEL] [--check]\n\
      \x20 mnemora --version\n\
      \n\
      run flags:\n\
@@ -496,7 +512,16 @@ fn usage() -> &'static str {
      service (systemd --user):\n\
      \x20 no verb         print the unit; redirect it into ~/.config/systemd/user/mnemora.service\n\
      \x20 start|stop      print the systemctl --user lines that install/remove that unit\n\
-     \x20 --unit-path F   write the unit to F instead of stdout (absolute; parent must exist)\n"
+     \x20 --unit-path F   write the unit to F instead of stdout (absolute; parent must exist)\n\
+     install (systemd --user, no sudo: one file, then commands to copy):\n\
+     \x20 no verb         write the unit `service` renders (this binary + the absolute\n\
+     \x20                 --data-dir) to $XDG_CONFIG_HOME/systemd/user/mnemora.service,\n\
+     \x20                 else $HOME/.config/systemd/user/mnemora.service, then print\n\
+     \x20                 the systemctl --user lines and the extension's pnpm install\n\
+     \x20                 and pi install commands (printed, never run: no network)\n\
+     \x20 --check         print the report and the unit it would write; write nothing\n\
+     \x20 a unit without the mnemora install marker, a relative --data-dir and a\n\
+     \x20 missing HOME/XDG_CONFIG_HOME are refused with one line and nothing written\n"
 }
 
 /// `--port`: a TCP port, or `None` when the flag was not given (each command
@@ -590,6 +615,7 @@ fn dispatch(args: Vec<String>) -> Result<i32, String> {
         Some("doctor") => cmd_doctor(parse_flags(&args[1..])?),
         Some("hook") => cmd_hook(&args[1..]),
         Some("service") => cmd_service(&args[1..]),
+        Some("install") => install::install(&args[1..]),
         Some("--version") | Some("-V") | Some("version") => {
             println!("mnemora {}", env!("CARGO_PKG_VERSION"));
             Ok(0)

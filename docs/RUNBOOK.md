@@ -126,13 +126,16 @@ with no commits yet).
 ```bash
 systemctl --user disable --now mnemora.service
 rm -rf ~/.mnemora    # every scope's facts, graph, log and pidfile — all of it is gone
-mnemora service > ~/.config/systemd/user/mnemora.service && systemctl --user daemon-reload && systemctl --user enable --now mnemora.service
+mnemora install && systemctl --user daemon-reload && systemctl --user enable --now mnemora.service
 ```
 
 `~/.mnemora` holds only this daemon's state (`data/mnemora.db`, `mnemora.pid`, `mnemora.log`) plus a hand-written
 `config.toml` ([`install.md`](install.md) §11) — this reset drops that file too. The unit's `ExecStart` embeds this
-binary's `current_exe()`, so re-render after the binary moves. Uninstall commands and the Engram note:
-[`install.md`](install.md) §6.
+binary's `current_exe()`, so re-render after the binary moves:
+`mnemora install` does that (it rewrites only the unit it wrote, and says `updated`), or
+`mnemora install --check` prints the unit it would write and writes nothing — the same one
+`mnemora service > ~/.config/systemd/user/mnemora.service` renders by hand
+([`install.md`](install.md) §9). Uninstall commands and the Engram note: [`install.md`](install.md) §6.
 
 ## 10. The job queue drains at startup (S2)
 
