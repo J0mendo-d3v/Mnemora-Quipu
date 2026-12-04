@@ -73,6 +73,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use engine::engram_reader::ReaderConfig;
+// The frozen bridge vocabulary (D4; the sole author is `quipu_link`) lives in
+// the engine because the hook reads the same set this handler authorizes: one
+// copy, so the reader can never accept a relation the writer refuses.
+use engine::hook::BRIDGE_RELATIONS;
 use engine::knowledge::{
     self, ConflictClass, CuratedFact, EvidenceRef, FactObject, NewNode,
 };
@@ -89,9 +93,6 @@ use crate::Logger;
 use crate::Level;
 use crate::http::{Request, Response};
 use crate::pipeline;
-
-/// Frozen bridge vocabulary (D4; the sole author is `quipu_link`).
-const BRIDGE_RELATIONS: &[&str] = &["justifies", "affects", "implemented_as", "observed_in"];
 
 /// Shared daemon state: one engine store (single writer, D18) and the
 /// canonical scope this process serves.
