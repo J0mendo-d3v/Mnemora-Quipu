@@ -1,0 +1,75 @@
+# CI for Mnemora-Quipu: exactly the suites this repository runs locally.
+#
+# Rust: `cargo clippy --workspace --all-targets -- -D warnings` (the repo holds
+# zero warnings) and `cargo test --workspace` over crates/{engine,daemon,context7}.
+# The docs drift verifier is crates/daemon/tests/docs_drift.rs, so the workspace
+# test run covers it.
+#
+# tools/typescript: pnpm only. docs/install.md §3 documents `pnpm install` +
+# `pnpm test`, and tools/typescript/package.json carries a `preinstall` guard
+# that rejects npm and yarn — CI must never install with either.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  # A new push to the same branch or PR cancels the run it superseded.
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust:
+    name: rust — clippy -D warnings + workspace tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # The repository ships no rust-toolchain.toml, so the toolchain is pinned
+      # here to the version these suites are verified on locally (rustc 1.100.0).
+      - name: Pin Rust 1.100.0
+        run: |
+          rustup set profile minimal
+          rustup toolchain install 1.100.0 --component clippy
+          rustup default 1.100.0
+
+      # Cargo.lock is committed; this only caches the crates index and build
+      # artifacts between runs. It fetches nothing the lockfile does not pin.
+      - uses: Swatinem/rust-cache@v2
+
+      - name: clippy (zero warnings)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: cargo test
+        run: cargo test --workspace
+
+  tools:
+    name: tools/typescript — node --test via pnpm
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: tools/typescript
+    steps:
+      - uses: actions/checkout@v4
+
+      # The version mirrors `packageManager` in tools/typescript/package.json.
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12.25.1
+
+      # `engines` requires node >=20; 26 is the runtime the suite is verified on
+      # locally (v26.14.0).
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "26"
+
+      - name: pnpm install
+        run: pnpm install --frozen-lockfile
+
+      - name: pnpm test
+        run: pnpm test
