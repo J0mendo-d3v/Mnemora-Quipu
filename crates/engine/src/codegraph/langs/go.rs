@@ -34,7 +34,7 @@ struct Walker<'a, 'p> {
 }
 
 impl Walker<'_, '_> {
-    fn walk(&mut self, node: Node<'_>, containers: &mut Vec<String>, depth: usize) {
+    fn walk(&mut self, node: Node<'_>, containers: &mut [String], depth: usize) {
         if depth > MAX_WALK_DEPTH {
             return;
         }
@@ -100,7 +100,7 @@ impl Walker<'_, '_> {
         }
     }
 
-    fn declaration(&mut self, node: Node<'_>, kind: SymbolKind, containers: &mut Vec<String>) {
+    fn declaration(&mut self, node: Node<'_>, kind: SymbolKind, containers: &mut [String]) {
         let name = node
             .child_by_field_name("name")
             .map(|name| self.pack.text(name).trim().to_owned())
@@ -115,7 +115,7 @@ impl Walker<'_, '_> {
         spec: Node<'_>,
         kind: SymbolKind,
         name_node: Node<'_>,
-        containers: &mut Vec<String>,
+        containers: &mut [String],
     ) {
         let name = self.pack.text(name_node).trim().to_owned();
         if name.is_empty() {
@@ -184,7 +184,7 @@ impl Walker<'_, '_> {
         self.pack.push_import(ref_name, Some(qualifier), path);
     }
 
-    fn walk_children(&mut self, node: Node<'_>, containers: &mut Vec<String>, depth: usize) {
+    fn walk_children(&mut self, node: Node<'_>, containers: &mut [String], depth: usize) {
         for child in named_children(node) {
             self.walk(child, containers, depth + 1);
         }
