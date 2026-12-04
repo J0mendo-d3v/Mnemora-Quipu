@@ -61,6 +61,11 @@
 //! `LOG_ROTATE_BYTES` (8 MiB; `MNEMORA_LOG_MAX_BYTES` operator override). One
 //! previous file is kept, a second rotation replaces it.
 //!
+//! Startup job drain (S2, D27-PA3): `run` drains the post-commit job queue
+//! once before it announces its listening URL — at most [`DRAIN_JOB_CAP`] jobs,
+//! the network outside every transaction, and a refused fetch left `queued` for
+//! the next drain or a manual `POST /jobs/run`.
+//!
 //! Durable layout (D20, PA10): data under `--data-dir` (default
 //! `~/.mnemora/data`), pidfile/log/stop-flag in the data directory's parent
 //! (`~/.mnemora/mnemora.pid`, `~/.mnemora/mnemora.log`,
@@ -123,6 +128,8 @@ const LOG_ROTATE_SUFFIX: &str = ".1";
 const SERVICE_UNIT_NAME: &str = "mnemora.service";
 /// Unit description (F1: fixed text, not derived from the flags).
 const SERVICE_DESCRIPTION: &str = "Mnemora Quipu — graph second brain daemon";
+/// Upper bound of one automatic startup job drain, in jobs (S2).
+const DRAIN_JOB_CAP: usize = 8;
 
 /// Process-wide graceful-shutdown flag set by SIGTERM/SIGINT.
 static SIGNAL_STOP: AtomicBool = AtomicBool::new(false);
@@ -677,6 +684,22 @@ fn cmd_run(flags: BTreeMap<String, String>) -> Result<i32, String> {
         logger,
     });
 
+    // S2: the post-commit queue drains once here, before the process announces
+    // its listening URL, so a client that reads readiness never sees a
+    // half-drained queue. Bounded, offline-safe and outside every write
+    // transaction (`pipeline::run_next_job` owns the PA3 shape).
+    let drain = drain_pending_jobs(&state, DRAIN_JOB_CAP);
+    state.logger.log(&format!(
+        "jobs drain: executed={} retried={} cap={}{}",
+        drain.executed,
+        drain.retried,
+        DRAIN_JOB_CAP,
+        match &drain.error {
+            Some(error) => format!(" error={error}"),
+            None => String::new(),
+        }
+    ));
+
     println!("mnemora pid {}", std::process::id());
     println!("mnemora listening on {url}");
     let _ = io::stdout().flush();
@@ -693,6 +716,84 @@ fn cmd_run(flags: BTreeMap<String, String>) -> Result<i32, String> {
     state.logger.log("stopped");
     result.map_err(|error| format!("HTTP server stopped: {error}"))?;
     Ok(0)
+}
+
+/// What one [`drain_pending_jobs`] pass did (the daemon logs it verbatim).
+#[derive(Default)]
+struct DrainReport {
+    /// Jobs the pass dequeued and executed (one attempt each).
+    executed: usize,
+    /// Of those, the ones returned to `queued` because their fetch was refused.
+    retried: usize,
+    /// The store error that stopped the pass early, if any.
+    error: Option<String>,
+}
+
+/// Drain the post-commit job queue ONCE at startup (S2, D27-PA3 outbox).
+///
+/// The queue rows are already durable at COMMIT — whichever request enqueued
+/// them (`/sync` through `registry::sync_manifest`) wrote them inside its own
+/// write transaction — so what a restart could still lose is the *execution*:
+/// nothing used to call `run_next_job` except a manual `POST /jobs/run`. This
+/// pass is that missing trigger.
+///
+/// The PA3 shape holds on every iteration: [`pipeline::run_next_job`] claims the
+/// row in one write transaction, performs the network work outside every
+/// transaction, and closes the row in another. The configured context7 base
+/// ([`api::context7_probe_url`]: `MNEMORA_CONTEXT7_URL`, else the documented
+/// production URL) is the only base a request-less drain can use, `/jobs/run`
+/// takes its own per request.
+///
+/// Offline-safe and idempotent by construction: a refused fetch moves its row
+/// back to `queued` AFTER the loop — never deleted, never terminally `failed` —
+/// so the next drain or a manual `POST /jobs/run` retries it, the requeued row
+/// cannot be executed twice by this same pass, and the claim state
+/// (`queued` → `running`) keeps a concurrent HTTP request from claiming it too.
+/// The pass is bounded to `cap` jobs and stops at the first store error, which
+/// it reports instead of failing the start.
+fn drain_pending_jobs(state: &api::DaemonState, cap: usize) -> DrainReport {
+    let mut report = DrainReport::default();
+    let body = json!({"base_url": api::context7_probe_url()});
+    let mut refused = Vec::new();
+    while report.executed < cap {
+        match pipeline::run_next_job(state, &state.scope, &body) {
+            // An empty queue is the normal end of the drain.
+            Ok(outcome) if outcome["executed"].as_u64() == Some(0) => break,
+            Ok(outcome) => {
+                report.executed += 1;
+                if outcome["job"]["status"] == json!("failed") {
+                    if let Some(job_id) = outcome["job"]["id"].as_i64() {
+                        refused.push(job_id);
+                    }
+                }
+            }
+            Err(error) => {
+                report.error = Some(error.message().to_owned());
+                break;
+            }
+        }
+    }
+    if refused.is_empty() {
+        return report;
+    }
+    // One write transaction after the loop, so this pass cannot re-dequeue the
+    // rows it just requeued and the retry history stays in `attempts`.
+    let requeued = state.store.write(|tx| {
+        for job_id in &refused {
+            engine::registry::requeue_failed_job(tx, *job_id)?;
+        }
+        Ok(())
+    });
+    match requeued {
+        Ok(()) => report.retried = refused.len(),
+        Err(error) => {
+            report.error = Some(format!(
+                "cannot requeue {} drained job(s): {error}",
+                refused.len()
+            ));
+        }
+    }
+    report
 }
 
 fn shutdown_requested(stop_path: &Path) -> bool {

@@ -160,7 +160,7 @@ impl ApiError {
         }
     }
 
-    fn message(&self) -> &str {
+    pub(crate) fn message(&self) -> &str {
         match self {
             ApiError::BadRequest(message)
             | ApiError::NotFound(message)
@@ -913,11 +913,13 @@ impl Check {
     }
 }
 
-/// Base URL the `/doctor` context7 probe targets: the documented production
-/// base unless an operator points `MNEMORA_CONTEXT7_URL` at a local mirror.
+/// Base URL the `/doctor` context7 probe and the startup job drain target: the
+/// documented production base unless an operator points `MNEMORA_CONTEXT7_URL`
+/// at a local mirror.
 ///
-/// context7 has no daemon-wide base in v1 (`/jobs/run` takes `base_url` per
-/// request), so this is the only configured value to probe.
+/// context7 has no per-scope base in v1 (`/jobs/run` takes `base_url` per
+/// request), so this is the only configured value the two request-less callers
+/// can resolve.
 pub fn context7_probe_url() -> String {
     std::env::var(CONTEXT7_URL_ENV)
         .map(|value| value.trim().to_owned())

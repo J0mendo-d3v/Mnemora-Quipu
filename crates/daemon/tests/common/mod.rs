@@ -20,6 +20,10 @@ use serde_json::Value;
 /// The binary under test (Cargo builds it for integration tests).
 pub const BIN: &str = env!("CARGO_BIN_EXE_mnemora");
 
+/// Local port nothing listens on: the default peer base for every spawn, so no
+/// test ever reaches a real network.
+pub const REFUSING_PEER: &str = "http://127.0.0.1:1";
+
 /// Live daemon subprocess plus its ephemeral port and state paths.
 pub struct Daemon {
     child: Child,
@@ -36,27 +40,40 @@ impl Daemon {
 
     /// Spawn with state files directly inside `home` (`home/data` holds the DB).
     pub fn spawn_at(home: &Path) -> Daemon {
-        // Zero real network: the Engram reader is pointed at a refusing local
-        // port unless a test injects its own mock through `spawn_with_engram`.
-        Daemon::spawn_with_engram(home, "http://127.0.0.1:1")
+        // Zero real network: the Engram reader and the context7 job drain are
+        // both pointed at a refusing local port unless a test injects its own
+        // mock through `spawn_with_engram` / `spawn_with_context7`.
+        Daemon::spawn_with_engram(home, REFUSING_PEER)
     }
 
     /// Spawn the daemon *from* `cwd`, so its canonical scope resolves from that
     /// directory exactly like a real install started there (the hook tests need
     /// the daemon and `mnemora hook commit` to describe one scope).
     pub fn spawn_in(home: &Path, cwd: &Path) -> Daemon {
-        Daemon::spawn_configured(home, Some(cwd), "http://127.0.0.1:1")
+        Daemon::spawn_configured(home, Some(cwd), REFUSING_PEER, REFUSING_PEER)
     }
 
     /// Spawn with an explicit Engram base URL (`ENGRAM_URL`), so the reader
     /// trigger can be pinned against a local mock instead of the installed
     /// daemon.
     pub fn spawn_with_engram(home: &Path, engram_url: &str) -> Daemon {
-        Daemon::spawn_configured(home, None, engram_url)
+        Daemon::spawn_configured(home, None, engram_url, REFUSING_PEER)
     }
 
-    /// Shared spawn body: optional working directory plus the Engram base URL.
-    fn spawn_configured(home: &Path, cwd: Option<&Path>, engram_url: &str) -> Daemon {
+    /// Spawn with an explicit context7 base (`MNEMORA_CONTEXT7_URL`), so the
+    /// startup job drain can be pinned against a local mock instead of the
+    /// documented production URL.
+    pub fn spawn_with_context7(home: &Path, context7_url: &str) -> Daemon {
+        Daemon::spawn_configured(home, None, REFUSING_PEER, context7_url)
+    }
+
+    /// Shared spawn body: optional working directory plus the two peer bases.
+    fn spawn_configured(
+        home: &Path,
+        cwd: Option<&Path>,
+        engram_url: &str,
+        context7_url: &str,
+    ) -> Daemon {
         let data_dir = home.join("data");
         let mut command = Command::new(BIN);
         command
@@ -68,6 +85,7 @@ impl Daemon {
             .arg("--data-dir")
             .arg(&data_dir)
             .env("ENGRAM_URL", engram_url)
+            .env("MNEMORA_CONTEXT7_URL", context7_url)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         if let Some(cwd) = cwd {
