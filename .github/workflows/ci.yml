@@ -28,7 +28,7 @@ jobs:
     name: rust — clippy -D warnings + workspace tests
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       # The repository ships no rust-toolchain.toml, so the toolchain is pinned
       # here to the version these suites are verified on locally (rustc 1.100.0).
@@ -55,16 +55,16 @@ jobs:
       run:
         working-directory: tools/typescript
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       # The version mirrors `packageManager` in tools/typescript/package.json.
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@v6
         with:
           version: 12.25.1
 
       # `engines` requires node >=20; 26 is the runtime the suite is verified on
       # locally (v26.14.0).
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: "26"
 
