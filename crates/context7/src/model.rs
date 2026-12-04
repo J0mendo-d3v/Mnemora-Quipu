@@ -46,21 +46,22 @@ pub const LOCATOR_TEMPLATE: &str = "context7://{library_id}/{topic}#{ordinal}";
 /// doc comment, asserted as exact strings in tests) instead of guessing —
 /// version-unknown is captured as latest-at-fetch, not pinned (D25
 /// version_drift input).
-// ---- documented banner template -----------------------------------------
-//
-// The version-unknown banner MUST be read as exactly this string, filled by
-// `VersionedDoc::served_version_banner`:
-//
-//   "context7 {library_id} [{topic}]: VERSION UNKNOWN - provider did not
-//   report a served version (requested {requested|any}); treat contents as
-//   latest-at-fetch, not pinned"
-//
-// (ASCII inside the template so telemetry/log pipelines stay plain.)
-
+///
+/// Banner template (documented, asserted as exact strings in tests):
+///
+/// The version-unknown banner MUST be read as exactly this string, filled by
+/// `VersionedDoc::served_version_banner`:
+///
+///   "context7 {library_id} [{topic}]: VERSION UNKNOWN - provider did not
+///   report a served version (requested {requested|any}); treat contents as
+///   latest-at-fetch, not pinned"
+///
+/// (ASCII inside the template so telemetry/log pipelines stay plain.)
+///
 /// Filled banner for present `served_version`:
 ///   "context7 {library_id} [{topic}]: served version {v} (requested
 ///   {requested|any})"
-
+///
 /// Wire `{"results":[...]}` (resolved search, adopted contract above).
 #[derive(serde::Deserialize)]
 struct SearchWire {
