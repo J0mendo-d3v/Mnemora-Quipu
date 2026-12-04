@@ -84,7 +84,7 @@ fn persist_one(store: &Store, scope: &ScopeId, root: &Path, rel: &str, lang: Lan
     let outcome = store
         .write_codegraph(|tx| persist(tx, scope, &file, &parsed))
         .expect("persist one file");
-    assert_eq!(outcome.file_id > 0, true, "persist returns the mq_files row id");
+    assert!(outcome.file_id > 0, "persist returns the mq_files row id");
     parsed
 }
 
