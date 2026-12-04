@@ -84,3 +84,20 @@ No ML/embeddings · no learned parameters · no wiki compiler (curated-pages can
 S2/S3 git graph · RWR ranking α=0.25 · KAG knowledge units/multi-index/solver · curated LLM-free wiki compilation · breaking-change watch (label/topic diff) · release-notes ingestion · monorepo duplicate canonicalization (`duplicate_of`) · gentle-pi INTEGRATIONS-card public API enhancement (if upstream publishes one).
 
 **Mnemosyne-derived candidates (RE doc verified, user-approved registration 2026-12-04)**: (1) lexical admission gate before RRF fusion — floor on rank + multi-word coverage, config-driven, kill-switchable, graded not binary (RE doc §8 item 4; test MNE-008: single-word below-floor hit not returned, strong multi-word hit unchanged; must not regress the P2 keyword-bag fix bea575c) · (2) durable network-job outbox — evidence_fetch rows survive restart and drain automatically without manual POST /jobs/run; probe existing PA3 durability first (§8 item 10; test MNE-015: drop after enqueue, restart, job executes; refused fetch retries next drain, idempotency per job) · (3) docs drift verifier — tools-suite test parsing RUNBOOK §8 hook claims against real CLI --help/flags/summary-line, failing on divergence (§8 item 12; test MNE-018: verifier fails when doc lies, passes when updated; NO doc-generation pipeline in this candidate).
+
+## 10. Project policies (frozen)
+
+Frozen = in force now, not aspirational; each policy cites its decision or commit.
+
+- **pnpm everywhere, never npm or yarn** — user security directive; `tools/typescript` preinstall guard rejects both; encoded in CI since `582fd2f`.
+- **Zero ML / zero embeddings at runtime** — retrieval = FTS5 + graph RRF + ACT-R, all deterministic, entity resolution 100% deterministic (D8); embeddings are a roadmap candidate only, with an explicit trigger (>50k facts or cross-repo lexical failure; hash-embedding as a D8-variant candidate) — never a default.
+- **Reasoning engine stays out** — no reasoning-engine role in the pipeline (D8, double-locked).
+- **Human-curated only** — bridge edges minted solely by `quipu_link` (D4/D16/D24-H3); the review queue never auto-merges; binding management only via `mnemora bind-scope`, never auto-rules (D15 letter).
+- **Legible refusals everywhere** — daemon 4xx bodies are written for the caller and the body's error *is* the failure (R2); CLI refusals state path + reason + remedy.
+- **Offline semantics live at the edge client** — the `offline:` prefix appears only on transport-down (`f47f69b`); timeouts are not offline; non-2xx bodies speak in their own words, never through the prefix.
+- **Byte budgets transversal** — bytes served are a first-class metric on every reading surface (D28-P5).
+- **Zero-warnings discipline enforced by CI** — `clippy -D warnings` + `RUSTFLAGS` warnings green (since `582fd2f`); test-suite counts stay inline in docs and move with the suite (docs_drift verifier pattern, §9 candidate 3).
+- **Workspace/install confinement** — `mnemora install` writes only user-scope config, never system paths, never sudo; `--check` first; refusals carry the `mv` remedy (`4a63663`).
+- **Root `CHANGELOG.md` deliberately absent** — release-notes ingestion gets its first dogfood when v1.3 cuts the changelog (user decision 2026-12-04).
+
+10 policies frozen.
