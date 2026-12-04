@@ -31,9 +31,12 @@ curl -s "localhost:7461/metrics?since=2026-12-01T00:00:00Z"
 ```
 
 `/health` is liveness only (`{ok, version, schema_version}`). `/status` adds `daemon`, `db_path`, `scope`,
-`healthy`, `port`, `uptime`, `migrations_applied`, `jobs{queued,running,failed}`, `engram.last_run_at`.
+`healthy`, `port`, `uptime`, `migrations_applied`, `jobs{queued,running,failed}`, `engram.last_run_at` and
+`usage{calls,bytes_served,label}`.
 `/status` and `/summary` name their scope in the payload and accept `?scope=<id>` (an unnamed request answers the
-daemon's own scope, §9).
+daemon's own scope, §9). `usage` (both payloads) counts the reads the daemon served for that scope and the bytes
+they carried, and its `label` says so in words (`served 12 reads · 3402 bytes`): the counters accrue from served
+reads only, and no "tokens saved" estimate is invented.
 `/doctor` is `{ok, scope, checks:[{name,status,detail}]}` over eight checks: `db_integrity`, `migrations`,
 `stale_lock`, `orphan_refs`, `stuck_jobs`, `engram`, `context7`, `disk`. `/metrics?since=<rfc3339>` returns
 per-operation `count/avg/p50/p95/max` for the window (`since` defaults to the last 24 h; at most 40 series).
@@ -54,7 +57,7 @@ determinism rationale, and a `preinstall` guard rejects npm/yarn. Runtime depend
 ```bash
 cd tools/typescript
 pnpm install
-pnpm test        # 61 tests
+pnpm test        # 76 tests
 ```
 
 Install it into pi — the local path is what works today:
@@ -99,6 +102,11 @@ Run the daemon in the repo to index, then let the agent drive the tools (`quipu_
 
   A `fact_revalidation` candidate can also be queued from a promoted Engram episode ref (§10): it names the ref and
   Engram's preview as suggested text, carries no `fact_id`, and deciding it writes no fact.
+
+  A `fact_revalidation` candidate can also be queued by `mnemora hook commit`, which a git `post-commit` hook calls
+  after each commit: it reads the paths that commit touched and proposes the facts whose bridge points at that code,
+  for the same human decision — it runs only when invoked, and a merge commit proposes nothing. Sample hook, the
+  `post-rewrite` line for rebase and the placement note: [`RUNBOOK.md`](RUNBOOK.md) §8.
 
 ## 5. Reading the three extension states
 
