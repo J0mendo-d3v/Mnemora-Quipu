@@ -120,7 +120,9 @@ fn read_fact(store: &Store, fact_id: i64) -> FactRow {
 }
 
 /// `(role, source_locator, excerpt_hash, episode_ref_id)` per evidence row.
-fn evidence_rows(store: &Store, fact_id: i64) -> Vec<(String, Option<String>, Option<String>, Option<String>)> {
+type EvidenceRow = (String, Option<String>, Option<String>, Option<String>);
+
+fn evidence_rows(store: &Store, fact_id: i64) -> Vec<EvidenceRow> {
     store
         .with_connection(|conn| {
             let mut stmt = conn.prepare(
