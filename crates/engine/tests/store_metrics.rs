@@ -180,13 +180,13 @@ fn metric_retention_keeps_the_newest_rows_per_series() {
 
 /// (4) Migration 009 stores what the contract promises: the event table with
 /// the five columns and the `(scope_id, name, recorded_at)` index, applied as
-/// version 9 on top of 001-008 (the store's latest is 010).
+/// version 9 on top of 001-008 (the store's latest is 011).
 #[test]
 fn migration_009_creates_the_metric_table_and_series_index() {
     let (_dir, path) = temp_db();
     let store = Store::open(&path).expect("open");
-    assert_eq!(store.schema_version().expect("schema version"), 10);
-    assert_eq!(store.latest_schema_version(), 10);
+    assert_eq!(store.schema_version().expect("schema version"), 11);
+    assert_eq!(store.latest_schema_version(), 11);
 
     let (columns, index, recorded) = store
         .with_connection(|conn| {

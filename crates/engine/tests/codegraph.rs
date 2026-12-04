@@ -276,14 +276,15 @@ fn sync_once(store: &Store, scope: &ScopeId, root: &Path) -> (SyncPlan, SyncAppl
 
 /// Migration 005 applies on top of 004 and adds the code-graph DDL with its
 /// frozen vocabularies (D13: `fileDrift` states, deferred-ref lifecycle).
-/// Migration 010 adds the scan's stat column on top of it.
+/// Migrations 010/011 add the scan's stat column and the usage counters on top
+/// of it.
 #[test]
 fn migration_005_lands_on_top_of_004() {
     let (_dir, store) = open_store();
     assert_eq!(
         store.schema_version().expect("schema version"),
-        10,
-        "005 is applied (later additive migrations such as 006/007/008/009/010 also land on this open)"
+        11,
+        "005 is applied (later additive migrations such as 006/007/008/009/010/011 also land on this open)"
     );
 
     let (migrations, tables, mutation_indexes, stat_columns) = store
@@ -314,7 +315,7 @@ fn migration_005_lands_on_top_of_004() {
             Ok((migrations, tables, mutation_indexes, stat_columns))
         })
         .expect("inspect code-graph schema");
-    assert_eq!(migrations, 10, "001 through 010 are each recorded once");
+    assert_eq!(migrations, 11, "001 through 011 are each recorded once");
     assert_eq!(tables, 3, "migration 005 created mq_files, mq_code_symbols, mq_unresolved_refs");
     assert_eq!(mutation_indexes, 4, "migration 005 created its four lookup indexes");
     assert_eq!(

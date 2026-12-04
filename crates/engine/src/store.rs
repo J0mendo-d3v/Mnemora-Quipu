@@ -18,10 +18,11 @@
 //! - Re-entrancy (JD-B-003): that one connection mutex is not reentrant, so
 //!   every channel reachable through `&Store` that takes it — `read`,
 //!   `read_codegraph`, `write`, `write_knowledge`, `write_codegraph`,
-//!   `schema_version`, `record_metric`, `metric_summary`, `metric_names` and
-//!   `with_raw_connection` (including its `with_connection` alias) — records on
-//!   the calling thread that an access is in progress and refuses a second
-//!   access started from inside the first with `StoreError::ReentrantAccess`
+//!   `schema_version`, `record_metric`, `metric_summary`, `metric_names`,
+//!   `record_usage` and `with_raw_connection` (including its `with_connection`
+//!   alias) — records on the calling thread that an access is in progress and
+//!   refuses a second access started from inside the first with
+//!   `StoreError::ReentrantAccess`
 //!   instead of waiting forever on a lock the same thread holds. The mark is
 //!   cleared on every exit path, unwinding included. `Store::close` consumes
 //!   the store, so it cannot be reached from inside a closure holding `&Store`,
@@ -45,6 +46,12 @@
 //!   [`Store::metric_summary`] aggregates in Rust over a bounded fetch (no SQL
 //!   percentile functions) and [`Store::metric_names`] bounds the series
 //!   discovery of `GET /metrics`.
+//! - Migration 011 adds the usage counters ([`usage`], task C1 · S1): one
+//!   upsert row per `(scope_id, kind)` holding the served `calls` and
+//!   `bytes_served` of the reading endpoints, written by [`Store::record_usage`]
+//!   on the same single writer channel and read by [`usage::usage_totals`]. No
+//!   retention rule rides along: the table is bounded by scopes × the closed
+//!   kind vocabulary, not by traffic.
 //! - Local privacy: on Unix a data directory the store itself creates is
 //!   restricted to `0o700` and the database file (plus any `-wal`/`-shm`
 //!   sidecar) to `0o600`, so the private scopes are not world-readable under
@@ -68,6 +75,7 @@ pub mod backup;
 pub mod freshness;
 pub(crate) mod migrations;
 pub mod scope_bindings;
+pub mod usage;
 
 pub use backup::{BackupError, CANONICAL_TABLES, VerifyReport};
 

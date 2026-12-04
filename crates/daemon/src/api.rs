@@ -53,6 +53,12 @@
 //!   error response appends `error.<endpoint> = 1`; `/sync`, `/search` and
 //!   `/jobs/run` add their own series. Every append is best-effort — a metrics
 //!   failure never changes the answer the caller already earned.
+//! - usage accounting (C1/S1): every served reading endpoint also accrues
+//!   `calls` / `bytes_served` for its scope through
+//!   [`engine::store::Store::record_usage`] — the same single writer channel —
+//!   with the bytes measured on the returned payload by the D28-P5 rule
+//!   ([`payload_bytes`]). `/summary` and `/status` report the totals of the
+//!   scope they resolved, and an accounting failure never fails a read.
 //!
 //! Concurrency: all handlers share one [`engine::Store`], whose single
 //! `BEGIN IMMEDIATE` writer connection serializes every write (D18
@@ -74,6 +80,7 @@ use engine::query::{self, Budget};
 use engine::scope::ScopeId;
 use engine::store::Store;
 use engine::store::freshness::Decision;
+use engine::store::usage::{UsageKind, UsageTotals, usage_totals};
 use engine::trace;
 use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
@@ -109,6 +116,25 @@ impl DaemonState {
     pub(crate) fn record_metric(&self, name: &str, value: f64) {
         let scope = self.scope.to_string();
         let _ = self.store.record_metric(&scope, name, value);
+    }
+
+    /// Account one served read for `scope` (C1/S1), best-effort.
+    ///
+    /// `payload` is the exact value the caller receives — [`Response::ok`]
+    /// writes `serde_json::to_vec` of it — so the byte count is measured on the
+    /// returned payload by the same rule the D28-P5 budget checks use
+    /// ([`payload_bytes`]).
+    ///
+    /// Fail-open is the whole contract: the append is `let _ = …` on the store's
+    /// single writer channel, its outcome is never returned, and the read answer
+    /// is already built by the time it runs, so a busy writer, a read-only store
+    /// or a refused counter write leaves the counter untouched and the answer
+    /// byte-identical.
+    pub(crate) fn record_usage(&self, scope: &ScopeId, kind: UsageKind, payload: &Value) {
+        let Some(bytes) = payload_bytes(payload) else {
+            return;
+        };
+        let _ = self.store.record_usage(&scope.to_string(), kind, bytes as i64);
     }
 }
 
@@ -349,6 +375,49 @@ fn string_field(value: &Value, key: &str) -> Option<String> {
     value.get(key).and_then(Value::as_str).map(str::to_owned)
 }
 
+/// Byte length of one returned payload, measured exactly once for the whole
+/// daemon: the D28-P5 budget rule (`serde_json::to_vec` of the value) is also
+/// what [`Response::json`] writes as the body, so a budget check, a `bytes`
+/// field and the `bytes_served` counter all mean the same thing.
+/// `None` is "could not serialise": callers that trim fall back to their own
+/// sentinel and usage accounting skips the append rather than recording a
+/// number it did not measure.
+fn payload_bytes(value: &Value) -> Option<usize> {
+    serde_json::to_vec(value).ok().map(|encoded| encoded.len())
+}
+
+/// The same measurement for a row page: the budget loops trim a `[Value]`
+/// page, which serialises as the JSON array the caller receives, so the
+/// truncated page and the served payload are measured by one rule.
+fn rows_bytes(rows: &[Value]) -> Option<usize> {
+    serde_json::to_vec(rows).ok().map(|encoded| encoded.len())
+}
+
+/// The `usage` section of `/summary` and `/status` (C1/S1): the served-read
+/// totals of the scope the request resolved, plus the S4 label that says in
+/// words what those numbers are.
+fn usage_json(totals: UsageTotals) -> Value {
+    json!({
+        "calls": totals.calls,
+        "bytes_served": totals.bytes_served,
+        "label": usage_label(totals),
+    })
+}
+
+/// S4 / `/status` usage label: served reads and the bytes they carried, in the
+/// `·`-joined style of the existing chip/summary copy. It deliberately says
+/// "served", never "saved": no counter measures a saving, and a counterfactual
+/// estimate is a deferred decision (L2).
+fn usage_label(totals: UsageTotals) -> String {
+    format!(
+        "served {} {} · {} {}",
+        totals.calls,
+        if totals.calls == 1 { "read" } else { "reads" },
+        totals.bytes_served,
+        if totals.bytes_served == 1 { "byte" } else { "bytes" },
+    )
+}
+
 /// The value a `400` rejected, described in bounded form: a scalar is echoed,
 /// a container is counted instead of dumped, so every refusal can name what it
 /// got without repeating an arbitrarily large body.
@@ -390,6 +459,11 @@ fn summary(request: &Request, state: &DaemonState) -> Result<Value, ApiError> {
     let canonical = scope.to_string();
     let value = state.store.write(|tx| {
         let scope_row = engine::store::scope_bindings::ensure_scope(tx, &scope)?;
+        // C1/S1: the usage totals of the same scope, read inside the transaction
+        // this handler already opens (one scope, one read). They cover the reads
+        // served BEFORE this one: the payload is built first and the counter
+        // appended afterwards, so the numbers match the bytes they counted.
+        let usage = usage_totals(tx, &canonical)?;
 
         let facts_total: i64 = tx.query_row(
             "SELECT COUNT(*) FROM mq_facts WHERE scope_id = ?1",
@@ -498,6 +572,7 @@ fn summary(request: &Request, state: &DaemonState) -> Result<Value, ApiError> {
 
         Ok(json!({
             "scope": canonical,
+            "usage": usage_json(usage),
             "totals": {
                 // T12 aggregate names.
                 "facts_total": facts_total,
@@ -525,6 +600,7 @@ fn summary(request: &Request, state: &DaemonState) -> Result<Value, ApiError> {
             },
         }))
     })?;
+    state.record_usage(&scope, UsageKind::Summary, &value);
     Ok(value)
 }
 
@@ -573,7 +649,12 @@ fn status(request: &Request, state: &DaemonState) -> Result<Value, ApiError> {
             .flatten();
         Ok((queued, running, failed, last_run_at))
     })?;
-    Ok(json!({
+    // C1/S1: the same scope's served-read totals, so `quipu_status` reports
+    // usage beside the health facts it already carries.
+    let usage = state
+        .store
+        .with_connection(|conn| usage_totals(conn, &canonical))?;
+    let value = json!({
         "ok": true,
         "daemon": "mnemora",
         "version": env!("CARGO_PKG_VERSION"),
@@ -586,7 +667,10 @@ fn status(request: &Request, state: &DaemonState) -> Result<Value, ApiError> {
         "migrations_applied": schema_version,
         "jobs": {"queued": queued, "running": running, "failed": failed},
         "engram": {"last_run_at": last_run_at},
-    }))
+        "usage": usage_json(usage),
+    });
+    state.record_usage(&scope, UsageKind::Status, &value);
+    Ok(value)
 }
 
 // ---------------------------------------------------------------------------
@@ -692,9 +776,7 @@ fn decisions(request: &Request, state: &DaemonState) -> Result<Value, ApiError> 
     // dropped, never sliced, and `truncated` reports every drop.
     let mut truncated = false;
     while !facts.is_empty() {
-        let bytes = serde_json::to_vec(&facts)
-            .map(|encoded| encoded.len())
-            .unwrap_or(usize::MAX);
+        let bytes = rows_bytes(&facts).unwrap_or(usize::MAX);
         if bytes <= max_bytes {
             break;
         }
@@ -702,12 +784,14 @@ fn decisions(request: &Request, state: &DaemonState) -> Result<Value, ApiError> 
         truncated = true;
     }
 
-    Ok(json!({
+    let value = json!({
         "scope": canonical,
         "count": facts.len(),
         "facts": facts,
         "truncated": truncated,
-    }))
+    });
+    state.record_usage(&scope, UsageKind::Decisions, &value);
+    Ok(value)
 }
 
 // ---------------------------------------------------------------------------
@@ -1841,22 +1925,23 @@ fn search(request: &Request, state: &DaemonState) -> Result<Value, ApiError> {
     // budget. Rows are dropped whole, never sliced.
     let mut truncated = report.truncated || rows.len() < report.rows.len();
     loop {
-        let bytes = serde_json::to_vec(&rows)
-            .map(|encoded| encoded.len())
-            .unwrap_or(usize::MAX);
+        let bytes = rows_bytes(&rows).unwrap_or(usize::MAX);
         if bytes <= max_bytes || rows.is_empty() {
             let row_count = rows.len();
             // Recorded after every store access finished: `record_metric` takes
             // the same writer mutex, so it must not run inside one.
             state.record_metric("search.duration_ms", started.elapsed().as_millis() as f64);
             state.record_metric("search.rows", row_count as f64);
-            return Ok(json!({
+            let value = json!({
                 "rows": rows,
                 "truncated": truncated,
                 "bytes": bytes,
                 "max_bytes": max_bytes,
                 "max_rows": max_rows,
-            }));
+            });
+            // C1/S1: the searched scope's usage, measured on this payload.
+            state.record_usage(&scope, UsageKind::Search, &value);
+            return Ok(value);
         }
         rows.pop();
         truncated = true;
@@ -1956,9 +2041,7 @@ fn code_map_listing(
     // The richer row shape may exceed the caller's budget even when the engine
     // row cap did not: drop trailing rows whole until the page fits (D28-P5).
     while !symbols.is_empty() {
-        let bytes = serde_json::to_vec(&symbols)
-            .map(|encoded| encoded.len())
-            .unwrap_or(usize::MAX);
+        let bytes = rows_bytes(&symbols).unwrap_or(usize::MAX);
         if bytes <= max_bytes {
             break;
         }
@@ -1966,14 +2049,18 @@ fn code_map_listing(
         truncated = true;
     }
 
-    Ok(json!({
+    let value = json!({
         "kind": "code",
         "root": state.root.to_string_lossy(),
         "path": prefix,
         "count": symbols.len(),
         "symbols": symbols,
         "truncated": truncated,
-    }))
+    });
+    // C1/S1: `quipu_code_map` reads this endpoint, so its served reads accrue
+    // under the endpoint's own kind, measured on the returned listing.
+    state.record_usage(scope, UsageKind::GraphQuery, &value);
+    Ok(value)
 }
 
 fn graph_query(request: &Request, state: &DaemonState) -> Result<Value, ApiError> {
@@ -2041,9 +2128,7 @@ fn graph_query(request: &Request, state: &DaemonState) -> Result<Value, ApiError
             })
             .collect();
         let truncated = neighbors.len() > rows.len();
-        let bytes = serde_json::to_vec(&rows)
-            .map(|encoded| encoded.len())
-            .unwrap_or(0);
+        let bytes = rows_bytes(&rows).unwrap_or(0);
         Ok(Some(json!({
             "rows": rows,
             "node_id": node_id,
@@ -2053,12 +2138,15 @@ fn graph_query(request: &Request, state: &DaemonState) -> Result<Value, ApiError
             "bytes": bytes,
         })))
     })?;
-    value.ok_or_else(|| {
+    let value = value.ok_or_else(|| {
         ApiError::NotFound(format!(
             "node name {:?} not found in scope",
             name.unwrap_or_default()
         ))
-    })
+    })?;
+    // C1/S1: only a served walk accrues; a 404 above is not a served read.
+    state.record_usage(&scope, UsageKind::GraphQuery, &value);
+    Ok(value)
 }
 
 fn trace_fact(request: &Request, state: &DaemonState, raw_id: &str) -> Result<Value, ApiError> {
@@ -2121,7 +2209,7 @@ fn trace_fact(request: &Request, state: &DaemonState, raw_id: &str) -> Result<Va
             })
         })
         .collect();
-    Ok(json!({
+    let value = json!({
         "fact_id": report.fact_id,
         "predicate": report.predicate,
         "fact_text": report.fact_text,
@@ -2135,7 +2223,11 @@ fn trace_fact(request: &Request, state: &DaemonState, raw_id: &str) -> Result<Va
         "bridge": bridge,
         "verdict": report.verdict.as_str(),
         "reason": report.reason,
-    }))
+    });
+    // C1/S1: the trace a caller received is a served read of this scope; the
+    // `not found` paths above returned early and accrued nothing.
+    state.record_usage(&scope, UsageKind::Trace, &value);
+    Ok(value)
 }
 
 // ---------------------------------------------------------------------------
@@ -2372,11 +2464,16 @@ fn review(request: &Request, state: &DaemonState) -> Result<Value, ApiError> {
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     })?;
-    Ok(json!({
+    let value = json!({
         "reviewed": 0,
         "candidates": candidates,
         "rows": candidates,
-    }))
+    });
+    // C1/S1: listing the queue is `quipu_review`'s read side, so it accrues as a
+    // served read; the decision and lifecycle branches above are writes and
+    // return before here.
+    state.record_usage(&scope, UsageKind::Review, &value);
+    Ok(value)
 }
 
 fn candidate_json(candidate: &engine::store::freshness::ReviewCandidate) -> Value {
