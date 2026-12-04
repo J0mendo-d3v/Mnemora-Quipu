@@ -85,6 +85,8 @@ S2/S3 git graph · RWR ranking α=0.25 · KAG knowledge units/multi-index/solver
 
 **Mnemosyne-derived candidates (RE doc verified, user-approved registration 2026-12-04)**: (1) lexical admission gate before RRF fusion — floor on rank + multi-word coverage, config-driven, kill-switchable, graded not binary (RE doc §8 item 4; test MNE-008: single-word below-floor hit not returned, strong multi-word hit unchanged; must not regress the P2 keyword-bag fix bea575c) · (2) durable network-job outbox — evidence_fetch rows survive restart and drain automatically without manual POST /jobs/run; probe existing PA3 durability first (§8 item 10; test MNE-015: drop after enqueue, restart, job executes; refused fetch retries next drain, idempotency per job) · (3) docs drift verifier — tools-suite test parsing RUNBOOK §8 hook claims against real CLI --help/flags/summary-line, failing on divergence (§8 item 12; test MNE-018: verifier fails when doc lies, passes when updated; NO doc-generation pipeline in this candidate).
 
+**Hindsight-derived candidates (RE doc §9.2, user-approved round 1 on 2026-12-04)**: (1) token budget spent in rank order with `truncated` + floor-of-one · (2) the same budget over the provenance map · (3) `cap_per_source` before RRF fusion (default `0`, disabled until our own distribution is measured) — **closed** in `7de4b5a` (engine, HSI-001…008 RED-first) plus the round close-out unit (the daemon surfaces it: `/search` `tokens`, `/trace` `provenance`, and the three keys documented in install.md §11). Round 2 (RE doc §9.2 candidates 5+6) stays queued behind it.
+
 ## 10. Project policies (frozen)
 
 Frozen = in force now, not aspirational; each policy cites its decision or commit.

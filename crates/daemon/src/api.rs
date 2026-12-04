@@ -2002,6 +2002,11 @@ fn search(request: &Request, state: &DaemonState) -> Result<Value, ApiError> {
                 "rows": rows,
                 "truncated": truncated,
                 "bytes": bytes,
+                // S1: what the delivered page cost in estimated tokens, so the
+                // caller can tell "there is no more" from "it did not fit".
+                // Additive to the D28-P5 byte/row ceiling above, never instead
+                // of it; the engine is the one that spends the budget.
+                "tokens": report.tokens,
                 "max_bytes": max_bytes,
                 "max_rows": max_rows,
             });
@@ -2275,6 +2280,22 @@ fn trace_fact(request: &Request, state: &DaemonState, raw_id: &str) -> Result<Va
             })
         })
         .collect();
+    let provenance = json!({
+        "entries": report
+            .provenance
+            .entries
+            .iter()
+            .map(|entry| json!({
+                "source_id": entry.source_id,
+                "uri": entry.uri,
+                "tokens": entry.tokens,
+            }))
+            .collect::<Vec<Value>>(),
+        "omitted": report.provenance.omitted,
+        "missing": report.provenance.missing,
+        "tokens": report.provenance.tokens,
+        "truncated": report.provenance.truncated,
+    });
     let value = json!({
         "fact_id": report.fact_id,
         "predicate": report.predicate,
@@ -2287,6 +2308,9 @@ fn trace_fact(request: &Request, state: &DaemonState, raw_id: &str) -> Result<Va
         "attributes_json": report.attributes_json,
         "evidences": evidences,
         "bridge": bridge,
+        // S2: the budgeted provenance map, mirroring the engine's three states
+        // apart (resolved / did not fit / does not exist) plus its own cost.
+        "provenance": provenance,
         "verdict": report.verdict.as_str(),
         "reason": report.reason,
     });

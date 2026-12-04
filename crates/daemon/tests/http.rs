@@ -15,6 +15,23 @@ fn capture_fact(daemon: &Daemon, payload: Value) -> Value {
     expect_ok(daemon.post("/capture", payload))
 }
 
+/// A fact citing two sources in payload order (`src/a.rs`, then `src/b.rs`),
+/// each uri costing one estimated token: the fixture the provenance budget
+/// tests need on both sides of the budget.
+fn capture_two_source_fact(daemon: &Daemon) -> i64 {
+    let capture = capture_fact(
+        daemon,
+        json!({
+            "anchors": [{"node": "Provenance Fixture", "predicate": "cites", "object": "two sources"}],
+            "evidence": [
+                {"source_type": "file", "uri": "src/a.rs", "locator": "L1", "excerpt": "first"},
+                {"source_type": "file", "uri": "src/b.rs", "locator": "L2", "excerpt": "second"},
+            ],
+        }),
+    );
+    capture["fact_id"].as_i64().expect("fact_id")
+}
+
 /// (3) `/summary` carries the exact totals shape (knowledge aggregates the
 /// widget renders) plus the T9 widget key aliases it reads.
 #[test]
@@ -244,6 +261,10 @@ fn search_honors_the_configured_token_budget() {
         "the query matched and nothing was shown: {report}"
     );
     assert_eq!(report["bytes"], 2, "the empty payload: {report}");
+    assert_eq!(
+        report["tokens"], 0,
+        "a page carrying no facts cost no tokens: {report}"
+    );
 
     // Control: the same corpus and query with no config file in `HOME` returns
     // the facts, so the empty answer above is the budget and not the fixture.
@@ -265,6 +286,46 @@ fn search_honors_the_configured_token_budget() {
         "the shipped budget returns the matching facts: {report}"
     );
     assert_eq!(report["truncated"], false, "every match fitted: {report}");
+    assert!(
+        report["tokens"].as_u64().is_some_and(|tokens| tokens > 0),
+        "the shipped budget reports what the page cost: {report}"
+    );
+}
+
+/// (6c) S1 + S5 (hindsight RE doc §9.2-1, HSI-003): `/search` reports what its
+/// page cost in estimated tokens **next to** — never instead of — the D28-P5
+/// byte/row ceiling the daemon has always answered with. `HOME` is the test's
+/// own empty dir, so no machine config can decide the assertion.
+#[test]
+fn search_reports_the_token_cost_of_the_page() {
+    let home = tempfile::tempdir().expect("temp dir");
+    let daemon = Daemon::spawn_with_home(home.path());
+    for index in 0..3 {
+        capture_fact(
+            &daemon,
+            json!({
+                "text": format!("trigram marker number {index}"),
+                "predicate": format!("rel_{index}"),
+            }),
+        );
+    }
+
+    let report = expect_ok(daemon.get(&format!("/search?q={}", urlencode("trigram marker"))));
+    let rows = report["rows"].as_array().expect("rows");
+    assert_eq!(rows.len(), 3, "the shipped budget returns the matches: {report}");
+    assert!(
+        report["tokens"].as_u64().is_some_and(|tokens| tokens > 0),
+        "the page reports its cost in estimated tokens: {report}"
+    );
+
+    // The D28-P5 primary budget fields stay exactly what they always were.
+    assert_eq!(report["truncated"], false, "{report}");
+    assert_eq!(report["max_bytes"], 8192, "{report}");
+    assert_eq!(report["max_rows"], 25, "{report}");
+    assert!(
+        report["bytes"].as_u64().is_some_and(|bytes| bytes > 2),
+        "the payload is measured, not estimated: {report}"
+    );
 }
 
 /// (7) `/trace/{id}` mirrors the engine `TraceReport` (verdict present) and
@@ -297,6 +358,71 @@ fn trace_mirrors_the_engine_report_and_404s_unknown_ids() {
         error["error"].as_str().is_some_and(|text| text.contains("not found")),
         "{error}"
     );
+}
+
+/// (7b) S2 (hindsight RE doc §9.2-2, HSI-006): `/trace/{id}` carries the
+/// budgeted provenance map — the resolved references, what the budget omitted,
+/// what does not exist, what the map cost and whether it was cut. `HOME` is the
+/// test's own, so `[retrieval] provenance_max_tokens` decides the assertion.
+#[test]
+fn trace_exposes_the_budgeted_provenance_map() {
+    let home = tempfile::tempdir().expect("temp dir");
+    std::fs::create_dir_all(home.path().join(".mnemora")).expect("config dir");
+    std::fs::write(
+        home.path().join(".mnemora").join("config.toml"),
+        "[retrieval]\nprovenance_max_tokens = 1\n",
+    )
+    .expect("write config");
+    let capped = Daemon::spawn_with_home(home.path());
+    let fact_id = capture_two_source_fact(&capped);
+
+    let trace = expect_ok(capped.get(&format!("/trace/{fact_id}")));
+    let provenance = trace["provenance"].as_object().expect("provenance object");
+    let expected: BTreeSet<&str> = ["entries", "omitted", "missing", "tokens", "truncated"]
+        .into_iter()
+        .collect();
+    assert_eq!(
+        provenance.keys().map(String::as_str).collect::<BTreeSet<_>>(),
+        expected,
+        "provenance shape: {trace}"
+    );
+
+    let entries = provenance["entries"].as_array().expect("entries");
+    assert_eq!(entries.len(), 1, "one token carries one reference: {trace}");
+    assert_eq!(entries[0]["uri"], "src/a.rs", "reference order: {trace}");
+    assert_eq!(entries[0]["tokens"], 1, "the entry's own cost: {trace}");
+    assert!(entries[0]["source_id"].as_i64().is_some(), "{trace}");
+    assert_eq!(
+        provenance["omitted"].as_array().map(Vec::len),
+        Some(1),
+        "the second reference did not fit: {trace}"
+    );
+    assert!(
+        provenance["omitted"][0].as_i64().is_some(),
+        "an omitted reference is an id: {trace}"
+    );
+    assert_eq!(provenance["missing"], json!([]), "no dangling reference: {trace}");
+    assert_eq!(provenance["tokens"], 1, "what the map cost: {trace}");
+    assert_eq!(
+        provenance["truncated"], true,
+        "the budget discarded a reference: {trace}"
+    );
+
+    // Control: the shipped budget carries both references, so the omission
+    // above is the budget and not the fixture.
+    let plain_home = tempfile::tempdir().expect("temp dir");
+    let plain = Daemon::spawn_with_home(plain_home.path());
+    let fact_id = capture_two_source_fact(&plain);
+    let trace = expect_ok(plain.get(&format!("/trace/{fact_id}")));
+    let provenance = &trace["provenance"];
+    assert_eq!(
+        provenance["entries"].as_array().map(Vec::len),
+        Some(2),
+        "both references fit the shipped budget: {trace}"
+    );
+    assert_eq!(provenance["omitted"], json!([]), "{trace}");
+    assert_eq!(provenance["truncated"], false, "{trace}");
+    assert_eq!(provenance["tokens"], 2, "{trace}");
 }
 
 /// (8) `/graph/query` respects the traversal depth cap (engine default 2).

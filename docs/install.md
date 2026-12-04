@@ -107,9 +107,10 @@ Run the daemon in the repo to index, then let the agent drive the tools (`quipu_
   → `{fact_id, class, created, lifecycle_state, derived_freshness, …}`; `operation_id` is the idempotency key, so
   a retry never duplicates.
 - `quipu_search` — previews and ids first (`GET /search`): `{"query":"stale lock"}` →
-  `{rows:[{kind,id,label,score}],truncated,bytes}`.
+  `{rows:[{kind,id,label,score}],truncated,bytes,tokens}`.
 - `quipu_trace` — provenance plus the freshness verdict (`GET /trace/{id}`): `{"fact_id":1}` → `verdict`
-  (`active|needs_review|orphaned|superseded`), `reason`, `evidences[]`, `bridge[]`.
+  (`active|needs_review|orphaned|superseded`), `reason`, `evidences[]`, `bridge[]`,
+  `provenance{entries[{source_id,uri,tokens}],omitted,missing,tokens,truncated}`.
 - `quipu_review` — the queue (`POST /review`): `{"action":"list"}` → `{candidates:[…]}`; decide with
   `{"action":"accept","candidate_id":1}` or `"reject"` (it never auto-merges).
 
@@ -327,12 +328,15 @@ Engram offline is not a sync failure: `/sync` still answers 200, logs one line a
 
 ## 11. Retrieval gate (opt-in)
 
-`~/.mnemora/config.toml` is hand-written — the daemon never creates or rewrites it — and one knob lives there:
+`~/.mnemora/config.toml` is hand-written — the daemon never creates or rewrites it — and one section lives there:
 
 ```toml
 [retrieval]
 min_lexical_fraction = 0.5   # 0 < f <= 1; enables the gate
 lexical_gate = false         # explicit off, wins over the floor
+max_tokens = 2048            # fact page budget; 0 = no facts
+provenance_max_tokens = 1000 # provenance map budget; 0 = empty map
+cap_per_source = 0           # per-arm cap before fusion; 0 = disabled
 ```
 
 `min_lexical_fraction` is a **relative** lexical admission gate on the FTS5 page, applied before RRF fusion (and before
@@ -348,3 +352,25 @@ cached, so an edit takes effect on the next retrieval.
 Honest limitation: `bm25()` magnitude is not a quality score. A word that appears in most rows has its idf clamped (FTS5
 floors a non-positive idf at `1e-6`), so it carries almost no absolute lexical weight — the fraction is a relative
 threshold over the candidates of one page, never a promise that whatever survives is relevant.
+
+The other three keys of the same section are the hindsight budgets — D28-P5's config-driven side, each shipped with a
+default so no read ever runs without one:
+
+- `max_tokens` (default `2048`) — the token budget of a `/search` page, spent in **rank order**: a fact whose cost does
+  not fit steps aside for the shorter facts ranked behind it instead of evicting them, and a floor of one returns the
+  top-ranked fact whole (deliberately over budget, because that is the answer that was returned) rather than an empty
+  page that reads as "this scope knows nothing about that". `0` means **no facts** — the explicit "references only"
+  request — so the page answers `rows: []` with `tokens: 0` and `truncated: true` when the query did match. The page
+  always reports what it cost (`tokens`) next to the byte/row ceiling (`bytes`, `truncated`, `max_bytes`, `max_rows`),
+  which stays the primary budget.
+- `provenance_max_tokens` (default `1000`) — the same budget over the `/trace` provenance map, spent in reference order
+  with the same skip rule. Its `truncated` is exactly "the budget discarded something", which is why `omitted` (the row
+  exists, it did not fit) and `missing` (nothing to resolve, not a budget cut) are separate arrays: a dangling reference
+  never reads as a budget verdict, nor the reverse. `0` yields an empty map, with every resolved reference in `omitted`.
+- `cap_per_source` (default `0`, **disabled**) — a per-arm cap applied at the RRF fusion point, so an expanding graph
+  walk cannot crowd the lexical arm out of the merged pool. Off by default on purpose (RE doc §4.3): until our own
+  distribution of arms per query is measured, a cap would tune a constant nothing observed.
+
+The unit is one **estimated token = `ceil(words / 4)`** of the text the payload actually carries — a row's preview, a
+provenance uri — a deterministic heuristic, never a tokenizer: no model, no table, no network (D8), and the same text
+always costs the same.
