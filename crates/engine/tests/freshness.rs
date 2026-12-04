@@ -569,13 +569,11 @@ fn review_candidate_typed_kinds_payload_and_check_vocabulary() {
         let rejected = store
             .write(|tx| {
                 tx.execute(
-                    &format!(
-                        "INSERT INTO mq_review_candidates (scope_id, kind, provenance, payload_json)
-                         VALUES (?1,
-                                 CASE WHEN ?2 = 'kind' THEN ?3 ELSE 'dedup' END,
-                                 CASE WHEN ?2 = 'provenance' THEN ?3 ELSE 'derived' END,
-                                 '{{}}')"
-                    ),
+                    "INSERT INTO mq_review_candidates (scope_id, kind, provenance, payload_json)
+                     VALUES (?1,
+                             CASE WHEN ?2 = 'kind' THEN ?3 ELSE 'dedup' END,
+                             CASE WHEN ?2 = 'provenance' THEN ?3 ELSE 'derived' END,
+                             '{}')",
                     params![scope.to_string(), column, value],
                 )?;
                 if column == "status" {
