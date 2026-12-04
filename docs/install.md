@@ -37,13 +37,14 @@ curl -s "localhost:7461/metrics?since=2026-12-01T00:00:00Z"
 daemon's own scope, §9). `usage` (both payloads) counts the reads the daemon served for that scope and the bytes
 they carried, and its `label` says so in words (`served 12 reads · 3402 bytes`): the counters accrue from served
 reads only, and no "tokens saved" estimate is invented.
-`/doctor` is `{ok, scope, checks:[{name,status,detail}]}` over eight checks: `db_integrity`, `migrations`,
-`stale_lock`, `orphan_refs`, `stuck_jobs`, `engram`, `context7`, `disk`. `/metrics?since=<rfc3339>` returns
+`/doctor` is `{ok, scope, checks:[{name,status,detail}]}` over nine checks: `db_integrity`, `migrations`,
+`stale_lock`, `orphan_refs`, `stuck_jobs`, `changelog_parse`, `engram`, `context7`, `disk`. `/metrics?since=<rfc3339>`
+returns
 per-operation `count/avg/p50/p95/max` for the window (`since` defaults to the last 24 h; at most 40 series).
 
 **`fail`** means the store or schema is broken (today only `db_integrity` and `migrations` fail): `/doctor` reports
-`ok:false` and `mnemora doctor` exits 1. **`warn`** means degraded but usable (`orphan_refs`, `stuck_jobs`, an
-unreachable optional dependency, low disk): `ok:true`, exit 0.
+`ok:false` and `mnemora doctor` exits 1. **`warn`** means degraded but usable (`orphan_refs`, `stuck_jobs`, a
+release-notes file the last sync could not read, an unreachable optional dependency, low disk): `ok:true`, exit 0.
 
 ## 3. Install the pi extension
 
@@ -80,6 +81,27 @@ Run the daemon in the repo to index, then let the agent drive the tools (`quipu_
 - `quipu_sync` — index the code graph (`POST /sync`). `{"mode":"incremental"}` (or `"full"`: both run the same
   content-hash reconcile today); the root defaults to the daemon's cwd, `{"root":"/abs/path"}` overrides it. The
   schema also accepts `paths`, but `/sync` ignores it today: it syncs the whole root.
+
+  The same run also reads **release notes**, and only from the root: `CHANGELOG`, `CHANGELOG*.md`, `RELEASES` and
+  `RELEASES.md` that are regular files of the root itself — matched case-sensitively, one `read_dir`, no descent,
+  no symlink followed, so `sub/dir/CHANGELOG.md` is never ingested and nothing is ever fetched (the stage opens no
+  socket). Each version block becomes a provenance row, never a paraphrase (D9): the file's SHA-256, the block's
+  1-based line range, the version string exactly as the heading wrote it (`v1.2.3` keeps its `v`; `Unreleased` is
+  kept as a block) and the body's bullet count, plus a keep-a-changelog footer destination (`[1.2.3]: https://…`)
+  as evidence only. Re-syncing unchanged content adds no row; an edited file appends a new observation instead of
+  rewriting the old one (append-only, D25).
+
+  Those versions are then coupled to the adoptions the same sync just recorded (the stage runs after the manifest
+  stage). A latest version equal to an adopted one is freshness OK — no candidate and no write; a latest version
+  numerically above an adoption surfaces ONE `fact_revalidation` candidate per library (the summary's
+  `drift_candidates`; the kind already exists, with `version_drift <library> <adopted>→<seen>` as its reason)
+  carrying the adopted version(s), the seen version, the changelog path, the block's line range and its verbatim
+  heading; a changelog behind every adoption drifts nothing, and a file with no numeric version is not an error.
+  Groups compare as integers (`18.2` equals `18.2.0`), an adoption that states no exact version (`^18.2.0`,
+  `latest`) is skipped, `Unreleased` is never the latest numeric version — so it never reads as drift — and
+  pre-release **ordering** is out of scope: the suffix is dropped before comparing, so `2.0.0-rc.1` equals `2.0.0`.
+  `/summary` reports the run as `release_notes {files_seen, versions_found, drift_candidates}` and `doctor`'s
+  `changelog_parse` row reports the last file it read — no new tool and no new route ([`RUNBOOK.md`](RUNBOOK.md) §11).
 - `quipu_capture` — record one decision (`POST /capture`):
   `{"text":"…","why":"…","where":"crates/daemon/src/api.rs","evidence":["docs/plan.md"],"operation_id":"dec-1"}`
   → `{fact_id, class, created, lifecycle_state, derived_freshness, …}`; `operation_id` is the idempotency key, so
@@ -132,7 +154,7 @@ leaves your screen untouched.
   `timeout after 60000ms — daemon may still be working; check /quipu doctor or quipu_brief` and leaves the chip
   and widget exactly as they were: a slow sync never turns a healthy daemon `offline`.
 
-`/quipu doctor` opens the panel with the eight checks (`↑↓` move, `q` close); `/quipu` alone (or `ctrl+q`) opens
+`/quipu doctor` opens the panel with the nine checks (`↑↓` move, `q` close); `/quipu` alone (or `ctrl+q`) opens
 the review queue. Routine refreshes never call `/doctor`.
 
 Back up and restore: `mnemora backup ~/mnemora-backup.db` writes a `VACUUM INTO` copy and prints the bytes written

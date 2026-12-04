@@ -17,7 +17,7 @@ curl -s http://127.0.0.1:7461/health         # → {"ok":true,"schema_version":1
 
 `active` is the unit, `/health` is the daemon answering: `ok:true` plus a `schema_version` that matches your binary
 means the store and the build agree (an upgrade interrupted halfway shows the old number — restart, §4). This is
-liveness only; `/status` adds scope, uptime and jobs, `/doctor` the eight checks ([`install.md`](install.md) §2).
+liveness only; `/status` adds scope, uptime and jobs, `/doctor` the nine checks ([`install.md`](install.md) §2).
 
 ## 2. Which scope am I in?
 
@@ -156,3 +156,31 @@ daemon failure. **A deterministically failing payload requeues forever**: there 
 grows), so a payload that can never succeed comes back on every start. **A crashed daemon's `running` job is not reclaimed** — nothing
 returns it to `queued`, so that job's fetch never runs again and `/doctor`'s `stuck_jobs` keeps warning about a `running`
 row older than 10 minutes ([`install.md`](install.md) §2).
+
+## 11. Release notes: the counter and the `changelog_parse` row (S4)
+
+```bash
+curl -s "http://127.0.0.1:7461/summary?scope=<id>"   # → …, "release_notes":{"files_seen":1,"versions_found":3,"drift_candidates":1}
+mnemora doctor                                       # → ok    changelog_parse CHANGELOG.md: 3 version(s) from 1 file(s), hash <sha256>
+```
+
+Both read the same record the release-notes stage of the last `/sync` wrote (one writer, two readers, so the two
+surfaces cannot disagree). `release_notes` is that **run's** outcome, not a cumulative count: `files_seen` is the
+root-level `CHANGELOG`/`CHANGELOG*.md`/`RELEASES`/`RELEASES.md` files it found, `versions_found` the version blocks
+they yielded — parsed, not necessarily new, since re-parsing identical content stores nothing — and
+`drift_candidates` the version-drift candidates it raised or reused. A scope that never had such a file holds no
+record and reports zeros; `changelog_parse` then says so in words and stays `ok`, because a project may ship no
+release notes at all. Only a run that could not read a file it found turns that row `warn`, naming the file and the
+error.
+
+Four things worth knowing, honestly. **Nothing is deleted.** The version rows are append-only (D25), so deleting the
+changelog leaves the stored blocks in place and the previous record behind them: `/summary` and `changelog_parse`
+keep naming the last file they parsed until a later run finds one. **The coupling sees this run's adoptions**,
+because the stage runs after the manifest stage of the same `/sync` — a manifest and a changelog edited in one
+commit agree immediately, while a changed adoption that reached the store another way is only compared on the next
+sync. **The stage makes no network call**: it never fetches a changelog URL and never requests a keep-a-changelog
+footer destination (`[1.2.3]: https://…`), which is captured as evidence only; the `evidence_fetch` jobs stay the
+manifest stage's (§10). **A database that already holds duplicates refuses to migrate**: migration 012's identity
+index is created on open, so a store with two rows for the same `(source, hash, version)` — a hand-edited or foreign
+file, never one this binary wrote — fails the migration and does not open, instead of the migration deduplicating
+rows behind your back.
