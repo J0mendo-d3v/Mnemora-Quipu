@@ -787,10 +787,10 @@ fn drain_pending_jobs(state: &api::DaemonState, cap: usize) -> DrainReport {
             Ok(outcome) if outcome["executed"].as_u64() == Some(0) => break,
             Ok(outcome) => {
                 report.executed += 1;
-                if outcome["job"]["status"] == json!("failed") {
-                    if let Some(job_id) = outcome["job"]["id"].as_i64() {
-                        refused.push(job_id);
-                    }
+                if outcome["job"]["status"] == json!("failed")
+                    && let Some(job_id) = outcome["job"]["id"].as_i64()
+                {
+                    refused.push(job_id);
                 }
             }
             Err(error) => {
@@ -1473,7 +1473,7 @@ fn cmd_service(args: &[String]) -> Result<i32, String> {
         Some(ServiceVerb::Start) => {
             // The unit is printed first: the documented install is a redirect,
             // and `start` is the form that also tells the caller what to run.
-            print!("{unit}\n");
+            println!("{unit}");
             print!("{}", service_commands(ServiceVerb::Start));
         }
         Some(ServiceVerb::Stop) => print!("{}", service_commands(ServiceVerb::Stop)),

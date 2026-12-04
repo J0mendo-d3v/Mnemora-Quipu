@@ -118,12 +118,12 @@ impl Daemon {
         while Instant::now() < deadline {
             match ports.recv_timeout(Duration::from_millis(200)) {
                 Ok(line) => {
-                    if let Some(rest) = line.split("mnemora listening on ").nth(1) {
-                        if let Some(raw_port) = rest.rsplit(':').next() {
-                            port = raw_port.trim().parse::<u16>().ok();
-                            if port.is_some() {
-                                break;
-                            }
+                    if let Some(rest) = line.split("mnemora listening on ").nth(1)
+                        && let Some(raw_port) = rest.rsplit(':').next()
+                    {
+                        port = raw_port.trim().parse::<u16>().ok();
+                        if port.is_some() {
+                            break;
                         }
                     }
                 }

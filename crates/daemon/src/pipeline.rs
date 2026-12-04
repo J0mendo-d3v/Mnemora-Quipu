@@ -17,6 +17,7 @@
 //! 4. Every manifest the registry parses is synced through
 //!    [`registry::sync_manifest`] — adoption history plus the in-transaction
 //!    `version_drift` propagation and the post-commit `evidence_fetch` enqueue.
+//!
 //! 4b. Release notes (S4, round `release-notes-ingestion`): the repo-root
 //!    release-notes files are parsed by the deterministic changelog parser and
 //!    coupled to the adoptions the step above just recorded. No new tool, no

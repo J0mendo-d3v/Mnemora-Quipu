@@ -997,7 +997,7 @@ fn git_attribution_reads_real_history_in_one_pass() {
     assert_eq!(b.last_commit.oid, v2);
     assert_eq!(b.commit_count, 1, "b.txt exists only since the second commit");
     assert!(
-        attribution.per_path.get(Path::new("untracked.txt")).is_none(),
+        !attribution.per_path.contains_key(Path::new("untracked.txt")),
         "an untracked path has no attribution"
     );
     assert_eq!(attribution.commits_walked, 2, "two commits exist");
