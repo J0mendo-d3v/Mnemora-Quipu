@@ -41,12 +41,25 @@ impl Daemon {
         Daemon::spawn_with_engram(home, "http://127.0.0.1:1")
     }
 
+    /// Spawn the daemon *from* `cwd`, so its canonical scope resolves from that
+    /// directory exactly like a real install started there (the hook tests need
+    /// the daemon and `mnemora hook commit` to describe one scope).
+    pub fn spawn_in(home: &Path, cwd: &Path) -> Daemon {
+        Daemon::spawn_configured(home, Some(cwd), "http://127.0.0.1:1")
+    }
+
     /// Spawn with an explicit Engram base URL (`ENGRAM_URL`), so the reader
     /// trigger can be pinned against a local mock instead of the installed
     /// daemon.
     pub fn spawn_with_engram(home: &Path, engram_url: &str) -> Daemon {
+        Daemon::spawn_configured(home, None, engram_url)
+    }
+
+    /// Shared spawn body: optional working directory plus the Engram base URL.
+    fn spawn_configured(home: &Path, cwd: Option<&Path>, engram_url: &str) -> Daemon {
         let data_dir = home.join("data");
-        let mut child = Command::new(BIN)
+        let mut command = Command::new(BIN);
+        command
             .arg("run")
             .arg("--port")
             .arg("0")
@@ -56,7 +69,11 @@ impl Daemon {
             .arg(&data_dir)
             .env("ENGRAM_URL", engram_url)
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stderr(Stdio::piped());
+        if let Some(cwd) = cwd {
+            command.current_dir(cwd);
+        }
+        let mut child = command
             .spawn()
             .expect("spawn the mnemora daemon");
 

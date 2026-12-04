@@ -89,7 +89,37 @@ Flags: `--port N`, `--bind ADDR`, `--data-dir DIR`, `--mnemora-url URL`, `--log-
 it off the service's store with its own `--data-dir` (and `--port`): one SQLite writer per database — stop it with
 `mnemora stop --data-dir /tmp/mnemora-debug` or Ctrl-C. Its scope is the directory you launch it from.
 
-## 8. Full reset (destructive)
+## 8. Post-commit hook (opt-in, S2/S4)
+
+```bash
+mnemora hook commit --root "$PWD"   # → hook commit: candidates enqueued: 2, facts: [14, 22], commit: 8913e32
+```
+
+Run it after a commit and it fills the review queue instead of writing anything itself: it resolves `--root`'s
+canonical scope (default: the cwd, fail-closed like every command, §2), reads the paths the last commit touched
+(`git log -1 --name-only -z`, under `LC_ALL=C`), finds the code symbols stored under them, follows the bridge edges
+that touch them on **either** end (`mq_edges`, the frozen four relations) and queues one `fact_revalidation`
+candidate per fact/symbol/relation/commit. The human decides it in `quipu_review`
+([`install.md`](install.md) §4) — the hook writes no fact, enqueues no job and executes none, and needs no daemon
+restart (one write transaction on the store's single writer, so a running daemon is fine). Replaying a commit is
+idempotent, so `candidates enqueued: 0` with a `facts: […]` list means that proposal was already queued; a
+`--data-dir` without an installed database and an ambiguous root are refused with nothing written; positional
+arguments after `commit` are ignored (git passes its own). Flags: `--root DIR` (default: cwd), `--data-dir DIR`.
+
+Install it as a git hook — one line each, nothing watches the filesystem:
+
+```bash
+echo 'exec ~/.local/bin/mnemora hook commit --root "$PWD"' > .git/hooks/post-commit && chmod +x .git/hooks/post-commit
+echo 'exec ~/.local/bin/mnemora hook commit --root "$PWD"' > .git/hooks/post-rewrite && chmod +x .git/hooks/post-rewrite
+```
+
+`post-commit` covers each commit, `post-rewrite` the rebase/amend rewrite (both read `HEAD`, so the rewritten tip is
+what gets inspected). Placement is honest by design: **explicit invocation only** — no daemon watches the
+filesystem, and a commit made where the hook is not installed proposes nothing; and a **merge commit's combined
+diff names no paths**, so it enqueues nothing (`candidates enqueued: 0, facts: []`, `commit: none` in a repository
+with no commits yet).
+
+## 9. Full reset (destructive)
 
 ```bash
 systemctl --user disable --now mnemora.service

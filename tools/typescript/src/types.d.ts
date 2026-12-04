@@ -73,12 +73,35 @@ export interface Totals {
   pending_reviews_by_kind?: Record<string, number>;
 }
 
+/**
+ * `usage` section of `/summary` and `/status` (C1/S1, migration 011): the
+ * served reads of the scope the payload describes. The counters are persisted
+ * per scope and measured on the returned payload (the D28-P5 byte rule), and
+ * they cover the reads served BEFORE the answer that carries them: the payload
+ * is built first and the counter appended afterwards, which is also why a read
+ * never depends on its own accounting succeeding.
+ */
+export interface UsageSection {
+  /** Served reads of this scope (one per successful reading-tool answer). */
+  calls: number;
+  /** Bytes of those payloads, summed (the D28-P5 measurement). */
+  bytes_served: number;
+  /**
+   * S4 label for the two numbers, e.g. `served 3 reads · 1024 bytes` — the
+   * wording `quipu_status` shows. It says "served", never "saved": no counter
+   * measures a saving and the counterfactual estimate is a deferred decision.
+   */
+  label: string;
+}
+
 /** GET /summary — widget/brief snapshot (totals only, H1). */
 export interface SummaryPayload {
   /** The scope the totals count: the requested one, or the daemon's own when unnamed. */
   scope: string;
   totals: Totals;
   last_sync: { at: string; age_seconds: number } | null;
+  /** S1: served-read totals of the same scope (present since migration 011). */
+  usage: UsageSection;
 }
 
 /** POST /capture — `CaptureResult` from crates/engine/src/knowledge.rs. */
@@ -212,6 +235,8 @@ export interface StatusPayload {
    * the frozen `mq_scope_bindings` vocabulary, a different question.
    */
   scope_origin?: "named" | "daemon_default";
+  /** S1: served-read totals of the same scope, with the S4 wording in `label`. */
+  usage?: UsageSection;
   healthy?: boolean;
   [key: string]: unknown;
 }

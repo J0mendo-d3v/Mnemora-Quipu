@@ -43,10 +43,18 @@
 //! salience term behind one `Budget` (D8, D12, D28-P4/P5) — and the
 //! `quipu_trace` core in [`trace`] that explains a fact's freshness verdict
 //! from its stored evidence and edges (D25).
+//!
+//! C2 (round `usage-metrics-and-hooks` [S2]) adds [`hook`], the deterministic
+//! post-commit hook: the paths one commit changed → the code symbols indexed
+//! under them → the bridge edges that touch those symbols → one typed
+//! `fact_revalidation` review candidate per affected fact. [`gitmeta`] grows the
+//! single `git` read it needs ([`gitmeta::last_commit`]). No LLM, no job queue,
+//! no watcher: the hook runs only when a human or a git hook invokes it.
 
 pub mod codegraph;
 pub mod engram_reader;
 pub mod gitmeta;
+pub mod hook;
 pub mod knowledge;
 pub mod query;
 pub mod registry;

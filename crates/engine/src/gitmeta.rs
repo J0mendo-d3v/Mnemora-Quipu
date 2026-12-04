@@ -39,6 +39,14 @@
 //! the developer's locale: the empty-repository case is recognized by message,
 //! and every other failure carries the (now deterministic) stderr.
 //!
+//! ## The last commit (C2/S2)
+//!
+//! [`last_commit`] is the hook's read: the commit `HEAD` names plus every path
+//! it changed, in the same one-process, `LC_ALL=C` style as [`attribute`] and
+//! with the same emptiness rule. It exists beside the attribution walk instead
+//! of as a second git layer: both are thin readers of the git binary, and the
+//! engine keeps nothing else about git.
+//!
 //! ## Dependency note (engine requirement)
 //!
 //! D1 names gitoxide as the long-term git backend, but S1 only needs a commit
@@ -99,8 +107,23 @@ pub enum GitError {
     Unavailable(#[source] std::io::Error),
     #[error("`git log` failed in {root}: {stderr}")]
     Failed { root: PathBuf, stderr: String },
+    #[error("not a git repository: {root} (git: {stderr})")]
+    NotARepository { root: PathBuf, stderr: String },
     #[error("io: {0}")]
     Io(#[from] std::io::Error),
+}
+
+/// One commit read from the repository's `HEAD` (C2/S2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LastCommit {
+    /// Full commit id.
+    pub oid: String,
+    /// Abbreviated commit id (git's own abbreviation).
+    pub short_oid: String,
+    /// Absolute path of the repository top level the paths are relative to.
+    pub root: PathBuf,
+    /// Paths the commit changed, repo-relative, sorted and deduplicated.
+    pub paths: Vec<String>,
 }
 
 /// Attribute every path in `paths` (relative to `root`, or absolute under it)
@@ -205,6 +228,148 @@ pub fn attribute(root: &Path, paths: &[PathBuf]) -> Result<GitAttribution, GitEr
         return Err(GitError::Failed { root: root.to_path_buf(), stderr: stderr.trim().to_owned() });
     }
     Ok(attribution)
+}
+
+/// The last commit of the repository containing `root`, read in one
+/// locale-independent `git` pass (C2/S2).
+///
+/// One child process, two questions: [`repository_root`] resolves the top level
+/// with `git rev-parse --show-toplevel` (which is also the honest "is this a
+/// repository?" check), then `git log -1 --name-only -z --no-renames
+/// --format=%H␉%h` reports the commit and the paths it changed. The child
+/// runs under `LC_ALL=C` (deterministic diagnostics, exactly like
+/// [`attribute`]), paths are reported repo-relative and sorted, and a
+/// repository without commits is `Ok(None)` — the emptiness rule this module
+/// already applies to the attribution walk.
+///
+/// A merge commit's combined diff names no paths, so such a commit surfaces
+/// nothing: the hook proposes no candidate rather than inventing one.
+pub fn last_commit(root: &Path) -> Result<Option<LastCommit>, GitError> {
+    let top = repository_root(root)?;
+    let mut child = Command::new("git")
+        .current_dir(&top)
+        .args([
+            "log",
+            "-1",
+            "--name-only",
+            "-z",
+            // A rename is a delete plus an add, so both paths surface: the old
+            // path's symbols were touched too.
+            "--no-renames",
+            // No revision argument on purpose: `HEAD` as a pathspec-free
+            // revision makes an unborn branch fail as an unknown revision,
+            // while the bare default reports the empty-repository message this
+            // module already recognizes (`does not have any commits`).
+            "--format=%H%x09%h",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .env("LC_ALL", "C")
+        .spawn()
+        .map_err(|error| match error.kind() {
+            std::io::ErrorKind::NotFound => GitError::Unavailable(error),
+            _ => GitError::Io(error),
+        })?;
+
+    let stdout = child.stdout.take().expect("stdout is piped");
+    let mut reader = BufReader::new(stdout);
+    let mut record = Vec::new();
+    let mut header: Option<(String, String)> = None;
+    let mut paths: BTreeSet<String> = BTreeSet::new();
+    loop {
+        record.clear();
+        if reader.read_until(0, &mut record)? == 0 {
+            break;
+        }
+        let token = trim_record(&record);
+        if token.is_empty() {
+            continue;
+        }
+        if header.is_none() {
+            header = parse_last_commit_header(token);
+            if header.is_none() {
+                // The first record is never a path: a stream without a commit
+                // header is a failure, not an empty commit.
+                break;
+            }
+            continue;
+        }
+        paths.insert(token.to_owned());
+    }
+
+    let mut stderr = String::new();
+    if let Some(mut handle) = child.stderr.take() {
+        let _ = handle.read_to_string(&mut stderr);
+    }
+    let status = child.wait()?;
+    if !status.success() {
+        // Same emptiness rule as the attribution walk: a repository without
+        // commits has nothing to read, which is not a failure.
+        if stderr.contains("does not have any commits") {
+            return Ok(None);
+        }
+        return Err(GitError::Failed {
+            root: root.to_path_buf(),
+            stderr: stderr.trim().to_owned(),
+        });
+    }
+    let Some((oid, short_oid)) = header else {
+        return Err(GitError::Failed {
+            root: root.to_path_buf(),
+            stderr: "`git log -1` printed no commit header".to_owned(),
+        });
+    };
+    Ok(Some(LastCommit {
+        oid,
+        short_oid,
+        root: top,
+        paths: paths.into_iter().collect(),
+    }))
+}
+
+/// Repository top level of `root` — the base the reported paths are relative
+/// to — or [`GitError::NotARepository`] when `root` is not inside one.
+///
+/// A root *below* the top level is accepted and resolves upward, which is what
+/// a hook installed in a subdirectory would pass; the paths stay repo-relative,
+/// the form `mq_files.path` stores.
+fn repository_root(root: &Path) -> Result<PathBuf, GitError> {
+    let output = Command::new("git")
+        .current_dir(root)
+        .args(["rev-parse", "--show-toplevel"])
+        .stdin(Stdio::null())
+        .env("LC_ALL", "C")
+        .output()
+        .map_err(|error| match error.kind() {
+            std::io::ErrorKind::NotFound => GitError::Unavailable(error),
+            _ => GitError::Io(error),
+        })?;
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+    if !output.status.success() {
+        return Err(GitError::NotARepository {
+            root: root.to_path_buf(),
+            stderr,
+        });
+    }
+    let top = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    if top.is_empty() {
+        return Err(GitError::NotARepository {
+            root: root.to_path_buf(),
+            stderr,
+        });
+    }
+    Ok(PathBuf::from(top))
+}
+
+/// Parse the `%H␉%h` header record of [`last_commit`]'s stream.
+fn parse_last_commit_header(token: &str) -> Option<(String, String)> {
+    let (oid, short_oid) = token.split_once('\t')?;
+    let is_hex = |text: &str| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_hexdigit());
+    if oid.len() != 40 || !is_hex(oid) || !is_hex(short_oid) {
+        return None;
+    }
+    Some((oid.to_owned(), short_oid.to_owned()))
 }
 
 /// One NUL-terminated record of the `-z` stream: drop the terminator and the

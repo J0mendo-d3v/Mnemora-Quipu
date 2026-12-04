@@ -34,6 +34,13 @@
 //!   recorded in that data directory's pidfile answers (`stop` it first — the
 //!   store is single-writer SQLite). `--show <scope>` is the read half: it
 //!   prints the scope's active bindings and writes nothing.
+//! - `hook commit [--root DIR] [--data-dir DIR]` — the deterministic
+//!   post-commit trigger (S2): resolve the repository's canonical scope, read
+//!   HEAD's changed paths (locale-independent git), map them to bridged code
+//!   symbols and queue one typed `fact_revalidation` review candidate per
+//!   affected fact — one write transaction, no LLM, no job, no watcher. The
+//!   summary line names the count, the affected fact ids and the commit; a
+//!   replay of the same commit queues nothing new.
 //! - `doctor [--data-dir DIR] [--json]` — the same diagnostic payload as
 //!   `GET /doctor`; exit 0 when no check fails, 1 otherwise.
 //! - `service [--port N] [--bind ADDR] [--data-dir DIR] [--log-level L]
@@ -448,6 +455,7 @@ fn usage() -> &'static str {
      \x20 mnemora bind-scope <scope> --project <engram-project> [--force] [--data-dir DIR]\n\
      \x20 mnemora bind-scope --show <scope> [--data-dir DIR]\n\
      \x20 mnemora doctor [--data-dir DIR] [--json]\n\
+     \x20 mnemora hook commit [--root DIR] [--data-dir DIR]\n\
      \x20 mnemora service [--port N] [--bind ADDR] [--data-dir DIR] [--log-level LEVEL] [--unit-path FILE]\n\
      \x20 mnemora service start|stop [--port N] [--bind ADDR] [--data-dir DIR] [--log-level LEVEL]\n\
      \x20 mnemora --version\n\
@@ -470,6 +478,14 @@ fn usage() -> &'static str {
      \x20 --show SCOPE    print the active bindings of SCOPE and write nothing\n\
      doctor flags:\n\
      \x20 --json          print the raw `GET /doctor` payload instead of a summary\n\
+     hook (deterministic post-commit trigger, S2):\n\
+     \x20 commit          queue fact_revalidation review candidates for the facts whose\n\
+     \x20                 bridge points at code the last commit touched\n\
+     \x20 --root DIR      repository to read HEAD from (default: the current directory)\n\
+     \x20                 positional arguments after commit are ignored (git hook\n\
+     \x20                 conventions); no job is enqueued or executed\n\
+     \x20 nothing watches the filesystem: mnemora hook commit runs only when it is\n\
+     \x20 invoked (e.g. from a git post-commit hook)\n\
      service (systemd --user):\n\
      \x20 no verb         print the unit; redirect it into ~/.config/systemd/user/mnemora.service\n\
      \x20 start|stop      print the systemctl --user lines that install/remove that unit\n\
@@ -565,6 +581,7 @@ fn dispatch(args: Vec<String>) -> Result<i32, String> {
         Some("restore") => cmd_restore(&args[1..]),
         Some("bind-scope") => cmd_bind_scope(&args[1..]),
         Some("doctor") => cmd_doctor(parse_flags(&args[1..])?),
+        Some("hook") => cmd_hook(&args[1..]),
         Some("service") => cmd_service(&args[1..]),
         Some("--version") | Some("-V") | Some("version") => {
             println!("mnemora {}", env!("CARGO_PKG_VERSION"));
@@ -1355,6 +1372,117 @@ fn write_unit_file(path: &Path, unit: &str) -> Result<(), String> {
     }
     fs::write(path, unit)
         .map_err(|error| format!("cannot write unit {}: {error}", path.display()))
+}
+
+/// Split `--root <dir>` / `--root=<dir>` out of a `hook` argument list.
+///
+/// The shared parser is deliberately left alone: `--root` belongs to `hook`
+/// only, and widening the global flag list would silently accept (and ignore)
+/// the flag on every other command — `mnemora run --root X` must keep saying
+/// "unknown argument". Everything else (the daemon flags and the ignored bare
+/// git arguments) goes back to [`parse_args`] unchanged.
+fn take_root_flag(args: &[String]) -> Result<(Option<String>, Vec<String>), String> {
+    let mut root = None;
+    let mut rest = Vec::with_capacity(args.len());
+    let mut index = 0;
+    while index < args.len() {
+        let arg = &args[index];
+        if arg == "--root" {
+            index += 1;
+            let value = args
+                .get(index)
+                .ok_or_else(|| "--root needs a value".to_owned())?;
+            root = Some(value.clone());
+        } else if let Some(value) = arg.strip_prefix("--root=") {
+            root = Some(value.to_owned());
+        } else {
+            rest.push(arg.clone());
+        }
+        index += 1;
+    }
+    Ok((root, rest))
+}
+
+/// Printed after every `hook commit` run: the hook is not a watcher (S4).
+const HOOK_PLACEMENT_NOTE: &str = "note: mnemora hook commit runs only when it is invoked — nothing \
+     watches the filesystem";
+
+/// `mnemora hook commit [--root DIR] [--data-dir DIR] [git args ignored]`:
+/// the deterministic post-commit trigger (S2).
+///
+/// Order is the contract: the canonical scope resolves first (the same
+/// config → git → fail-closed resolver every command uses, D10, so an
+/// ambiguous directory is refused before anything else happens), then HEAD is
+/// read, then the candidates are queued in ONE write transaction. Every
+/// decision the repository itself owns is validated before the store is
+/// opened, so a refused run leaves no trace; a data directory without an
+/// installation is refused too — a git hook never invents a database.
+///
+/// No job is enqueued or executed (PA3's queue belongs to `/sync` +
+/// `POST /jobs/run`), and the daemon may be running: the store's single-writer
+/// channel and busy timeout serialize the write, so a frequent hook never needs
+/// `mnemora stop`.
+fn cmd_hook(args: &[String]) -> Result<i32, String> {
+    let rest = match args.first().map(String::as_str) {
+        Some("commit") => &args[1..],
+        Some(other) if !other.starts_with('-') => {
+            return Err(format!("unknown hook command {other:?} (expected commit)"));
+        }
+        _ => return Err("hook needs a command (commit) (see mnemora --help)".to_owned()),
+    };
+    // Git hands hooks arguments of its own (a hook script forwarding "$@" is a
+    // documented install pattern), so bare arguments are ignored. An unknown
+    // *option* still fails closed: it is a typo, not a git convention.
+    let (root_flag, hook_args) = take_root_flag(rest)?;
+    let (flags, _git_args) = parse_args(&hook_args)?;
+    let paths = paths_for(data_dir_flag(&flags)?);
+    let root = match root_flag {
+        Some(root) => PathBuf::from(root),
+        None => std::env::current_dir().map_err(|error| format!("cannot read cwd: {error}"))?,
+    };
+    if !root.is_dir() {
+        return Err(format!("--root {} is not a directory", root.display()));
+    }
+    let scope = engine::scope::resolve(&root, &ConfigBindings::load(), None)
+        .map_err(|error| {
+            format!(
+                "cannot resolve the canonical scope of {}: {error}",
+                root.display()
+            )
+        })?;
+    let commit = engine::gitmeta::last_commit(&root).map_err(|error| {
+        format!(
+            "cannot read the last commit of {}: {error}",
+            root.display()
+        )
+    })?;
+    let Some(commit) = commit else {
+        // A repository without commits is an honest empty run, not a failure
+        // (the git layer's rule): nothing is opened, nothing is written.
+        println!("hook commit: candidates enqueued: 0, facts: [], commit: none");
+        println!("note: no commit yet in {} — nothing to revalidate", root.display());
+        println!("{HOOK_PLACEMENT_NOTE}");
+        return Ok(0);
+    };
+    require_installed_db(&paths.db_path, "record hook candidates in")?;
+    let store = Store::open(&paths.db_path)
+        .map_err(|error| format!("cannot open {}: {error}", paths.db_path.display()))?;
+    let outcome = store
+        .write(|tx| engine::hook::enqueue_commit_candidates(tx, &scope, &commit))
+        .map_err(|error| format!("cannot record the hook candidates: {error}"))?;
+    let facts = outcome
+        .facts
+        .iter()
+        .map(i64::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    println!(
+        "hook commit: candidates enqueued: {}, facts: [{facts}], commit: {}",
+        outcome.enqueued.len(),
+        outcome.short_commit
+    );
+    println!("{HOOK_PLACEMENT_NOTE}");
+    Ok(0)
 }
 
 /// SIGTERM/SIGINT → graceful shutdown (pidfile removal, bounded drain).
