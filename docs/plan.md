@@ -72,6 +72,7 @@ F1 core store+scopes+freshness tables (T1–T3) · F2 knowledge builder (T4) · 
 - **claude-mem** (repo review, session memory): review-only dedup with discriminating-token veto, capture idempotency keys, column-scoped FTS5 triggers, accept-gap-no-replay doctrine, progressive-disclosure tool shape, occurrence_count.
 - **codegraph** (repo review, session memory): code node/edge schema shape, `unresolved_refs` lifecycle, fileDrift staleness, result caps, one-pass filesystem reconcile (size/mtime→sha256), RWR ranking (v2 candidate).
 - **KAG** (RE doc): deferred entirely to post-v1 backlog (Knowledge Units, multi-index, solver) per D7 — reference preserved in `docs/plan.md` history: adoption criteria parked until v1 running.
+- **Mnemosyne RE doc** (`docs/research/MNEMORA_QUIPU_MNEMOSYNE_REVERSE_ENGINEERING.md`): adopted-pattern candidates registered in §9 (admission gate · durable network-job outbox · docs drift verifier, each with its MNE test); rejected mechanisms listed in RE doc §11 (LLM graph writes · collaborative attestation · banks/surfaces as isolation · age-only freshness replacing drift · shared-surface store · LWW sync · SHMR · similarity-based entity resolution · per-host hooks as our distribution model).
 - Explicitly rejected: OpenSPG/knext clients, KGWriter, regex logical parser, unsandboxed LLM-code execution, observer-LLM pipeline, vector search, cosine-as-resolution-rule, auto entity merges, communities-as-truth.
 
 ## 8. Non-goals v1 (explicit)

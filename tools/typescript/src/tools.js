@@ -227,7 +227,7 @@ export const TOOL_SPECS = [
     name: "quipu_status",
     label: "Quipu Status",
     description:
-      "Daemon health, canonical scope and its origin (named or daemon default), database path and model version.",
+      "Daemon health, canonical scope and its origin (named or daemon default), database path, model version, and per-scope usage (calls, bytes served).",
     // A named `scope` is what makes the answer this project's, not whichever
     // scope the daemon resolved for itself (unit P1).
     parameters: params({ scope: SCOPE, max_bytes: BUDGET }),
