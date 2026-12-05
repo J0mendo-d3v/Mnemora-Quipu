@@ -516,8 +516,8 @@ fn migration_012_adds_provenance_columns_and_identity_backstop() {
     let (_dir, store) = open_store();
     assert_eq!(
         store.schema_version().expect("schema version"),
-        14,
-        "migrations 001-014 are applied (012 added the provenance columns)"
+        15,
+        "migrations 001-015 are applied (012 added the provenance columns)"
     );
 
     let (columns, index) = store

@@ -13,8 +13,24 @@
 
 export const ARG_MAX = 32;
 
-/** First meaningful argument, whitespace-collapsed and trimmed to ARG_MAX. */
-const ARG_KEYS = ["query", "text", "ids", "id", "fact_id", "candidate_id", "node_id", "path", "name"];
+/**
+ * First meaningful argument, whitespace-collapsed and trimmed to ARG_MAX —
+ * `entity_id`/`entity` are the partnerships tool's own argument names, because
+ * the call line shows the first argument a tool was given, whatever it is called.
+ */
+const ARG_KEYS = [
+  "query",
+  "text",
+  "ids",
+  "id",
+  "fact_id",
+  "candidate_id",
+  "node_id",
+  "entity_id",
+  "entity",
+  "path",
+  "name",
+];
 
 export function summarizeArgs(args) {
   if (!args || typeof args !== "object") return "";

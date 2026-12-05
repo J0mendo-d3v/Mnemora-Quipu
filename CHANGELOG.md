@@ -13,6 +13,14 @@ describes the stage (round `v1.3-dogfood`, S1).
 
 Nothing yet — the next release writes here.
 
+## [1.5.0] - 2026-12-05
+
+### Added
+
+ * Usage counters for `/entity/<id>/partners`: free-form kind table `mq_usage_free` (migration 015, sidecar — the v1 kinds and their 011 rows untouched), single routing point `UsageKind::table()`, fail-open counting, `usage.kinds` per-kind listing on `/status` and `/summary`.
+ * `quipu_entity_partners` pi tool (twelfth): budgeted co-occurrence partner reads, name resolution via the existing node lookup, legible 404s, MCP-visible with no second registry.
+ * Backup note: a pre-1.5.0 backup restore reports the new canonical table as missing — same tradeoff migrations 013/014 made.
+
 ## [1.4.0] - 2026-12-05
 
 ### Added

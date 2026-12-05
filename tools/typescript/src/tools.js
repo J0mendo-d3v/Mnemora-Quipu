@@ -1,4 +1,4 @@
-// The eleven quipu tools (docs/plan.md §5, D28-P3 minimal surface).
+// The twelve quipu tools (docs/plan.md §5, D28-P3 minimal surface).
 //
 // Every reading tool previews first (ids + totals) and leaves detail to a
 // second call (D28-P1); budgeted tools advertise the D28-P5 byte ceiling so
@@ -91,6 +91,35 @@ function graphQueryArgs(args = {}) {
   };
 }
 
+/**
+ * `quipu_entity_partners` — "who co-occurs with X" (round v1.5.0, T2 [S2]).
+ *
+ * An id reads the daemon's page directly. A name is resolved through the ONE
+ * node lookup the graph tools already use (`/graph/query?query=`, the daemon's
+ * `normalize_node_name` + `mq_nodes` resolution), and the `node_id` that lookup
+ * answers is what the partnership read is asked for — no second resolution rule
+ * is invented here, and a name the daemon cannot resolve is its own 404, returned
+ * unchanged (never retried against the page as a name).
+ *
+ * A call with neither form fails locally, before any request: that message is
+ * the client's, so it carries no offline prefix.
+ */
+async function entityPartnersCall(client, args = {}) {
+  const query = { max_bytes: args.max_bytes, scope: args.scope };
+  if (typeof args.entity_id === "number") return client.entityPartners(args.entity_id, query);
+  const name = typeof args.entity === "string" ? args.entity.trim() : "";
+  if (name.length === 0) {
+    return { ok: false, offline: false, error: "entity_id or entity (name) is required" };
+  }
+  const resolved = await client.graphQuery({ query: name, limit: 1, scope: args.scope });
+  if (!resolved.ok) return resolved;
+  const nodeId = resolved.data?.node_id;
+  if (typeof nodeId !== "number") {
+    return { ok: false, offline: false, error: `entity ${JSON.stringify(name)} not found in scope` };
+  }
+  return client.entityPartners(nodeId, query);
+}
+
 export const TOOL_SPECS = [
   {
     name: "quipu_brief",
@@ -176,6 +205,21 @@ export const TOOL_SPECS = [
       max_bytes: BUDGET,
     }),
     run: (client, args) => client.graphQuery(graphQueryArgs(args)),
+  },
+  {
+    name: "quipu_entity_partners",
+    label: "Quipu Entity Partners",
+    description:
+      "Who co-occurs with one entity: partner names and co-occurrence counts, best first, " +
+      "budgeted and truncated-flagged. A name resolves through the graph node lookup; " +
+      "an entity this scope never saw is a legible 404.",
+    parameters: params({
+      entity_id: int("Entity node id."),
+      entity: str("Entity name (resolved through the graph node lookup)."),
+      scope: SCOPE,
+      max_bytes: BUDGET,
+    }),
+    run: (client, args) => entityPartnersCall(client, args),
   },
   {
     name: "quipu_trace",
@@ -281,7 +325,7 @@ export const TOOL_SPECS = [
 ];
 
 /**
- * Materialize the eleven pi tool definitions over one daemon client.
+ * Materialize the twelve pi tool definitions over one daemon client.
  *
  * @param {{ client: import("./types.d.ts").DaemonClient, onWrite?: () => void }} options
  * @returns {import("./types.d.ts").ToolDefinition[]}

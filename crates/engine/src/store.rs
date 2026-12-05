@@ -51,7 +51,10 @@
 //!   `bytes_served` of the reading endpoints, written by [`Store::record_usage`]
 //!   on the same single writer channel and read by [`usage::usage_totals`]. No
 //!   retention rule rides along: the table is bounded by scopes × the closed
-//!   kind vocabulary, not by traffic.
+//!   kind vocabulary, not by traffic. Migration 015 (`mq_usage_free`) adds the
+//!   free-form kind table a read kind outside 011's CHECK list accrues in — an
+//!   ADDED table, so no row of 011 is rewritten and the totals stay one number
+//!   (a `(scope, kind)` pair has exactly one home; see [`usage::usage_by_kind`]).
 //! - Local privacy: on Unix a data directory the store itself creates is
 //!   restricted to `0o700` and the database file (plus any `-wal`/`-shm`
 //!   sidecar) to `0o600`, so the private scopes are not world-readable under

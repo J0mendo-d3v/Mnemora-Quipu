@@ -33,6 +33,7 @@ const TOOL_NAMES = [
   "quipu_link",
   "quipu_search",
   "quipu_graph_query",
+  "quipu_entity_partners",
   "quipu_trace",
   "quipu_review",
   "quipu_code_map",
@@ -126,6 +127,43 @@ function graphRoutes(url, init) {
 }
 
 /**
+ * `GET /entity/<id>/partners` as the daemon answers it
+ * (crates/daemon/src/api.rs `entity_partners`): a numeric id is required, the
+ * page carries the entity, its partners ordered by count and the `truncated`
+ * flag, and an id that is not an entity of the resolved scope is a 404 naming
+ * both.
+ */
+function partnersRoute(url) {
+  const path = new URL(url).pathname;
+  const match = /^\/entity\/(\d+)\/partners$/.exec(path);
+  if (!match) return jsonResponse({ error: `unknown endpoint ${path}` }, 404);
+  const id = Number(match[1]);
+  if (id === 424242) {
+    return jsonResponse({ error: "entity 424242 does not exist in scope mnemora-quipu@0a1b2c3d" }, 404);
+  }
+  return jsonResponse({
+    scope: "mnemora-quipu@0a1b2c3d",
+    entity: { id, name: "SQLite" },
+    count: 2,
+    partners: [
+      { id: 4, name: "FTS5", cooccurrence_count: 3 },
+      { id: 5, name: "WAL", cooccurrence_count: 1 },
+    ],
+    truncated: false,
+    max_rows: 25,
+    max_bytes: 4096,
+  });
+}
+
+/** {@link routes} with the real `/entity` and node-lookup contracts in place. */
+function partnerRoutes(url, init) {
+  const path = new URL(url).pathname;
+  if (path.startsWith("/entity/")) return partnersRoute(url);
+  if (path === "/graph/query") return graphQueryRoute(url);
+  return routes(url, init);
+}
+
+/**
  * {@link routes} with the real `/link` contract in place: each end needs one of
  * its own keys, and forgetting one is the daemon's 400, not a write.
  */
@@ -151,7 +189,7 @@ function boot(t, handler = routes) {
   return { host, calls };
 }
 
-test("(1) registers the eleven quipu tools with compact JSON schemas and a byte budget", () => {
+test("(1) registers the twelve quipu tools with compact JSON schemas and a byte budget", () => {
   const { host } = boot();
   assert.deepEqual([...host.tools.keys()], TOOL_NAMES);
 
@@ -159,6 +197,7 @@ test("(1) registers the eleven quipu tools with compact JSON schemas and a byte 
     "quipu_brief",
     "quipu_search",
     "quipu_graph_query",
+    "quipu_entity_partners",
     "quipu_trace",
     "quipu_review",
     "quipu_code_map",
@@ -1271,4 +1310,136 @@ test("(38) a quipu_review decision result names the remaining pending count; a l
 
   // The write's coalesced snapshot refresh lands inside this test, not after it.
   await sleep(WAIT_MS);
+});
+
+// v1.5.0 T2 [S2,S4]: `quipu_entity_partners` — "who co-occurs with X" from
+// inside the session. The read is the daemon's `/entity/<id>/partners` page, so
+// the tool is a thin budget-carrying client plus the node lookup the graph tools
+// already use; it adds no surface of its own.
+test("(39) quipu_entity_partners reads the page by id and keeps the budget on the wire", async (t) => {
+  const { host, calls } = boot(t, partnerRoutes);
+  const partners = host.tools.get("quipu_entity_partners");
+
+  const result = await partners.execute(
+    "call-partners-id",
+    { entity_id: 3, max_bytes: 4096 },
+    undefined,
+    undefined,
+    host.ctx,
+  );
+
+  const sent = new URL(calls.at(-1).url);
+  assert.equal(calls.at(-1).method, "GET");
+  assert.equal(`${sent.pathname}${sent.search}`, "/entity/3/partners?max_bytes=4096");
+  assert.equal(result.details.ok, true);
+  assert.equal(result.details.data.entity.name, "SQLite");
+  assert.equal(result.details.data.count, 2);
+  assert.deepEqual(
+    result.details.data.partners.map((partner) => [partner.name, partner.cooccurrence_count]),
+    [
+      ["FTS5", 3],
+      ["WAL", 1],
+    ],
+  );
+  assert.equal(result.details.data.truncated, false, "the budget cut nothing");
+  assert.equal(
+    result.content[0].text,
+    JSON.stringify(result.details.data),
+    "the budgeted page is the tool's text body",
+  );
+  assert.equal(calls.length, 1, "an id read needs no resolution call");
+});
+
+test("(40) a name resolves through the existing node lookup, and the resolved id is what is read", async (t) => {
+  const { host, calls } = boot(t, partnerRoutes);
+  const partners = host.tools.get("quipu_entity_partners");
+
+  const result = await partners.execute(
+    "call-partners-name",
+    { entity: "SQLite", max_bytes: 8192 },
+    undefined,
+    undefined,
+    host.ctx,
+  );
+
+  const [lookup, read] = calls.slice(-2).map((call) => new URL(call.url));
+  assert.equal(
+    `${lookup.pathname}${lookup.search}`,
+    "/graph/query?query=SQLite&limit=1",
+    "the name travels as the graph tools send it, never as an id",
+  );
+  assert.equal(
+    `${read.pathname}${read.search}`,
+    "/entity/1/partners?max_bytes=8192",
+    "the partnership read uses the id the lookup answered",
+  );
+  assert.equal(result.details.ok, true);
+  assert.equal(result.details.data.entity.id, 1);
+
+  // A name the daemon cannot resolve is the daemon's own 404, not an invention
+  // of the tool: the message and the status reach the caller unchanged.
+  const { host: emptyHost, calls: emptyCalls } = boot(t, (url, init) => {
+    if (new URL(url).pathname === "/graph/query") {
+      return jsonResponse({ error: "node name \"Nope\" not found in scope" }, 404);
+    }
+    return routes(url, init);
+  });
+  const missing = await emptyHost.tools
+    .get("quipu_entity_partners")
+    .execute("call-partners-missing-name", { entity: "Nope" }, undefined, undefined, emptyHost.ctx);
+  assert.equal(missing.details.ok, false);
+  assert.equal(missing.details.status, 404);
+  assert.equal(
+    missing.content[0].text,
+    "node name \"Nope\" not found in scope (HTTP 404 /graph/query)",
+  );
+  assert.equal(
+    emptyCalls.filter((call) => new URL(call.url).pathname.startsWith("/entity/")).length,
+    0,
+    "an unresolved name never reads a partnership page",
+  );
+});
+
+test("(41) an unknown entity is a legible 404 with no offline prefix", async (t) => {
+  const { host } = boot(t, partnerRoutes);
+  const partners = host.tools.get("quipu_entity_partners");
+
+  const result = await partners.execute(
+    "call-partners-404",
+    { entity_id: 424242 },
+    undefined,
+    undefined,
+    host.ctx,
+  );
+
+  assert.equal(result.details.ok, false);
+  assert.equal(result.details.offline, false);
+  assert.equal(result.details.status, 404);
+  assert.equal(
+    result.content[0].text,
+    "entity 424242 does not exist in scope mnemora-quipu@0a1b2c3d (HTTP 404 /entity/424242/partners)",
+    "the daemon's own message, never dropped and never prefixed as offline",
+  );
+});
+
+test("(42) a stopped daemon is the one offline failure; a missing argument is not", async (t) => {
+  // One host, two daemon states: reachable while the argument check runs, then
+  // transport-down. A second `boot()` would stack fetch stubs.
+  let down = false;
+  const { host, calls } = boot(t, (url, init) => (down ? offlineFetch() : partnerRoutes(url, init)));
+  const partners = host.tools.get("quipu_entity_partners");
+
+  // Nothing to read: the tool says so itself, and that is not a transport
+  // failure — no offline prefix on a message the daemon never sent.
+  const bare = await partners.execute("call-partners-bare", {}, undefined, undefined, host.ctx);
+  assert.equal(bare.details.ok, false);
+  assert.equal(bare.details.offline, false);
+  assert.equal(bare.content[0].text, "entity_id or entity (name) is required");
+  assert.equal(calls.length, 0, "a call with nothing to read makes no request");
+
+  down = true;
+  const stopped = await partners.execute("call-partners-down", { entity_id: 3 }, undefined, undefined, host.ctx);
+  assert.equal(stopped.details.ok, false);
+  assert.equal(stopped.details.offline, true);
+  assert.equal(stopped.content[0].text, "offline: fetch failed", "the preserve pin: transport down stays offline");
 });

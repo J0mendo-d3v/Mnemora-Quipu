@@ -108,7 +108,7 @@ use engine::scope::ScopeId;
 use engine::store::Store;
 use engine::store::cooccurrence;
 use engine::store::freshness::Decision;
-use engine::store::usage::{UsageKind, UsageTotals, usage_totals};
+use engine::store::usage::{UsageKind, UsageTotals, usage_by_kind, usage_totals};
 use engine::trace;
 use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
@@ -479,12 +479,30 @@ fn compass_json(refresh: Option<CompassRefresh>) -> Result<Value, ApiError> {
 
 /// The `usage` section of `/summary` and `/status` (C1/S1): the served-read
 /// totals of the scope the request resolved, plus the S4 label that says in
-/// words what those numbers are.
-fn usage_json(totals: UsageTotals) -> Value {
+/// words what those numbers are, plus the per-kind listing of the same counters
+/// (`kinds`, round v1.5.0 T1 (S3)) so a caller reads where the bytes went
+/// instead of only how many there were. The kind names are the daemon's endpoint
+/// identities (`/search`, `/entity`, …), the same spelling the counters and the
+/// 009 metric series use.
+///
+/// `kinds` is ADDITIVE: every key the section had keeps its name and meaning, so
+/// a reader of the totals is unaffected by the listing.
+fn usage_json(totals: UsageTotals, by_kind: &[(String, UsageTotals)]) -> Value {
+    let mut kinds = serde_json::Map::with_capacity(by_kind.len());
+    for (kind, kind_totals) in by_kind {
+        kinds.insert(
+            kind.clone(),
+            json!({
+                "calls": kind_totals.calls,
+                "bytes_served": kind_totals.bytes_served,
+            }),
+        );
+    }
     json!({
         "calls": totals.calls,
         "bytes_served": totals.bytes_served,
         "label": usage_label(totals),
+        "kinds": Value::Object(kinds),
     })
 }
 
@@ -546,8 +564,11 @@ fn summary(request: &Request, state: &DaemonState) -> Result<Value, ApiError> {
         // C1/S1: the usage totals of the same scope, read inside the transaction
         // this handler already opens (one scope, one read). They cover the reads
         // served BEFORE this one: the payload is built first and the counter
-        // appended afterwards, so the numbers match the bytes they counted.
+        // appended afterwards, so the numbers match the bytes they counted. The
+        // per-kind listing is the same counters, so both payloads describe the
+        // same accrual (round v1.5.0 S3, including `/entity`).
         let usage = usage_totals(tx, &canonical)?;
+        let usage_kinds = usage_by_kind(tx, &canonical)?;
 
         let facts_total: i64 = tx.query_row(
             "SELECT COUNT(*) FROM mq_facts WHERE scope_id = ?1",
@@ -685,7 +706,7 @@ fn summary(request: &Request, state: &DaemonState) -> Result<Value, ApiError> {
 
         let value = json!({
             "scope": canonical,
-            "usage": usage_json(usage),
+            "usage": usage_json(usage, &usage_kinds),
             "totals": {
                 // T12 aggregate names.
                 "facts_total": facts_total,
@@ -781,10 +802,15 @@ fn status(request: &Request, state: &DaemonState) -> Result<Value, ApiError> {
         Ok((queued, running, failed, last_run_at))
     })?;
     // C1/S1: the same scope's served-read totals, so `quipu_status` reports
-    // usage beside the health facts it already carries.
-    let usage = state
-        .store
-        .with_connection(|conn| usage_totals(conn, &canonical))?;
+    // usage beside the health facts it already carries — summed and per kind, so
+    // the partnerships reads (`/entity`, round v1.5.0) are named beside the
+    // frozen ones instead of being absorbed into a single number.
+    let (usage, usage_kinds) = state.store.with_connection(|conn| {
+        Ok((
+            usage_totals(conn, &canonical)?,
+            usage_by_kind(conn, &canonical)?,
+        ))
+    })?;
     let value = json!({
         "ok": true,
         "daemon": "mnemora",
@@ -798,7 +824,7 @@ fn status(request: &Request, state: &DaemonState) -> Result<Value, ApiError> {
         "migrations_applied": schema_version,
         "jobs": {"queued": queued, "running": running, "failed": failed},
         "engram": {"last_run_at": last_run_at},
-        "usage": usage_json(usage),
+        "usage": usage_json(usage, &usage_kinds),
     });
     state.record_usage(&scope, UsageKind::Status, &value);
     Ok(value)
@@ -944,6 +970,13 @@ fn decisions(request: &Request, state: &DaemonState) -> Result<Value, ApiError> 
 /// `truncated` reports every cut, from either budget. An id that is not an
 /// entity of the resolved scope is a `404` naming both, because an empty
 /// partnership list would read as "this entity has no partners".
+///
+/// Counting (round v1.5.0, T1 (S1,S3)): a served partnership read accrues
+/// `calls` + its measured payload bytes under [`UsageKind::EntityPartners`]
+/// (`/entity`), fail-open like every other reading surface — the `404` above is
+/// not a served read and accrues nothing. The kind lives in migration 015's
+/// free-form counter table, because migration 011's CHECK list does not hold it
+/// and rewriting that list would have meant a destructive rebuild.
 fn entity_partners(
     request: &Request,
     state: &DaemonState,
@@ -1007,7 +1040,7 @@ fn entity_partners(
         truncated = true;
     }
 
-    Ok(json!({
+    let value = json!({
         "scope": canonical,
         "entity": {"id": page.node_id, "name": page.canonical_name},
         "count": partners.len(),
@@ -1015,7 +1048,13 @@ fn entity_partners(
         "truncated": truncated,
         "max_rows": max_rows,
         "max_bytes": max_bytes,
-    }))
+    });
+    // C1/S1 (round v1.5.0): the partnership read is a served read, so it accrues
+    // under its own kind, measured on the payload the caller receives. The
+    // append is the daemon's best-effort one: a counter that cannot be written
+    // never fails a read, and the 404 arms above never reach this line.
+    state.record_usage(&scope, UsageKind::EntityPartners, &value);
+    Ok(value)
 }
 
 // ---------------------------------------------------------------------------

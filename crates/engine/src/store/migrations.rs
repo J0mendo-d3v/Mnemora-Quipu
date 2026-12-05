@@ -78,6 +78,11 @@ const MIGRATIONS: &[(i64, &str, &str)] = &[
         "014_entity_cooccurrence",
         include_str!("migrations/014_entity_cooccurrence.sql"),
     ),
+    (
+        15,
+        "015_usage_kind_freedom",
+        include_str!("migrations/015_usage_kind_freedom.sql"),
+    ),
 ];
 
 /// Highest migration version compiled into this binary.

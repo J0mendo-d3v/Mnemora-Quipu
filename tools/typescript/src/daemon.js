@@ -48,17 +48,19 @@ export const ENDPOINTS = Object.freeze({
   doctor: "/doctor",
   scope: "/scope",
   decisions: "/decisions",
+  entityPartners: "/entity/{id}/partners",
 });
 
 /**
  * Endpoints whose daemon handler reads a caller-named `scope`
  * (crates/daemon/src/api.rs `named_scope`, reached through `scope_for`/`sync_scope`),
- * plus the `/trace/{id}` prefix below. `/summary` and `/status` resolve one too
- * (unit: named read surfaces), which is what makes `quipu_brief`/`quipu_status`
- * describe the caller's project instead of the service daemon's cwd. `/doctor`
- * and `/scope` stay excluded on purpose: `/doctor` answers for the daemon
- * itself, and `/scope` takes a `root` and is how a caller learns its name — a
- * scope merged there would be a parameter the daemon drops on the floor.
+ * plus the `/trace/{id}` and `/entity/{id}/partners` prefixes below. `/summary`
+ * and `/status` resolve one too (unit: named read surfaces), which is what makes
+ * `quipu_brief`/`quipu_status` describe the caller's project instead of the
+ * service daemon's cwd. `/doctor` and `/scope` stay excluded on purpose:
+ * `/doctor` answers for the daemon itself, and `/scope` takes a `root` and is how
+ * a caller learns its name — a scope merged there would be a parameter the
+ * daemon drops on the floor.
  */
 const SCOPED_PATHS = Object.freeze([
   ENDPOINTS.summary,
@@ -71,6 +73,9 @@ const SCOPED_PATHS = Object.freeze([
   ENDPOINTS.status,
   ENDPOINTS.decisions,
 ]);
+
+/** Paths whose id segment makes them a prefix rather than a fixed endpoint. */
+const SCOPED_PREFIXES = Object.freeze(["/trace/", "/entity/"]);
 
 /** A caller-named scope in a query or body bag: the only thing that overrides the session scope. */
 function explicitScope(bag) {
@@ -173,7 +178,10 @@ export function createDaemonClient(options = {}) {
     // whose daemon handler reads one. A scope the caller put in the query/body
     // itself always wins, and while nothing was resolved nothing is merged — so
     // no tool needs to know the session scope exists.
-    if (sessionScope !== undefined && (SCOPED_PATHS.includes(path) || path.startsWith("/trace/"))) {
+    if (
+      sessionScope !== undefined &&
+      (SCOPED_PATHS.includes(path) || SCOPED_PREFIXES.some((prefix) => path.startsWith(prefix)))
+    ) {
       if (method === "GET" && explicitScope(query) === undefined) {
         query = { ...(query ?? {}), scope: sessionScope };
       } else if (method !== "GET" && body !== undefined && explicitScope(body) === undefined) {
@@ -304,6 +312,14 @@ export function createDaemonClient(options = {}) {
     trace: (id, query) => request("GET", ENDPOINTS.trace.replace("{id}", encodeURIComponent(String(id))), { query }),
     /** GET /graph/query — bounded traversal (D13 caps). */
     graphQuery: (query) => request("GET", ENDPOINTS.graphQuery, { query }),
+    /**
+     * GET /entity/{id}/partners — one entity's materialized co-occurrence page
+     * (round `cooccurrence-seq4`, exposed as `quipu_entity_partners` in round
+     * v1.5.0). A numeric id only: a name is resolved through `/graph/query`
+     * before the call, so this never invents a second lookup rule.
+     */
+    entityPartners: (id, query) =>
+      request("GET", ENDPOINTS.entityPartners.replace("{id}", encodeURIComponent(String(id))), { query }),
     /** POST /sync — filesystem-first code/evidence sync (D13/D27-PA4); waits up to `syncTimeoutMs`. */
     sync: (body) => request("POST", ENDPOINTS.sync, { body, timeoutMs: syncTimeoutMs }),
     /** POST /review — typed review candidates and lifecycle transitions (D11/D27-PA7). */

@@ -164,11 +164,11 @@ fn partners(
 // ---------------------------------------------------------------------------
 
 /// Migration 014 (S1): the table exists with exactly the columns the spec
-/// names, and the schema version moved to 14.
+/// names, and the schema version moved to 15.
 #[test]
 fn migration_014_creates_the_cooccurrence_table() {
     let (_dir, store) = open_store();
-    assert_eq!(store.schema_version().expect("schema version"), 14);
+    assert_eq!(store.schema_version().expect("schema version"), 15);
     let columns: Vec<String> = store
         .with_connection(|conn| {
             let mut statement = conn.prepare("PRAGMA table_info(mq_entity_cooccurrence)")?;

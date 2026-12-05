@@ -59,7 +59,7 @@ checksum = "6e4de3bc4ea267985becf712dc6d9eed8b04c953b3fcfb339ebc87acd9804901"
 
 [[package]]
 name = "context7"
-version = "1.2.0"
+version = "1.5.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -78,7 +78,7 @@ dependencies = [
 
 [[package]]
 name = "daemon"
-version = "1.2.0"
+version = "1.5.0"
 dependencies = [
  "context7",
  "engine",
@@ -102,7 +102,7 @@ dependencies = [
 
 [[package]]
 name = "engine"
-version = "1.2.0"
+version = "1.5.0"
 dependencies = [
  "rusqlite",
  "tempfile",

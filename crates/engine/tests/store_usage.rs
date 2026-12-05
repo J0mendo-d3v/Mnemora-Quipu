@@ -1,9 +1,12 @@
-//! Usage-counter store tests (migration 011; task C1 [S1]).
+//! Usage-counter store tests (migration 011, plus the free-form kind table of
+//! migration 015; task C1 [S1], round v1.5.0 T1 [S1,S3]).
 //!
 //! Each test names the rule it covers; scratch state lives in the system temp
 //! dir, never in the worktree. Everything is asserted through the public API
-//! (`Store::record_usage` and the connection-level `usage_totals`), plus one
-//! schema check of the table's closed kind vocabulary.
+//! (`Store::record_usage`, the connection-level `usage_totals` and
+//! `usage_by_kind`), plus the one schema check of the frozen kind vocabulary
+//! migration 011 closed (015 adds no row to it: a kind outside that list lives
+//! in its own table, so 011's rows are never rewritten).
 
 use std::path::PathBuf;
 
@@ -13,13 +16,16 @@ use tempfile::{TempDir, tempdir};
 use engine::scope::ScopeId;
 use engine::store::Store;
 use engine::store::scope_bindings::ensure_scope;
-use engine::store::usage::{UsageKind, UsageTotals, usage_totals};
+use engine::store::usage::{UsageKind, UsageTotals, usage_by_kind, usage_totals};
 
 const SCOPE: &str = "quipu-fixture@0123abcd";
 const OTHER_SCOPE: &str = "other-fixture@89abcdef";
 
-/// The frozen vocabulary this unit ships (S1): one kind per reading tool's read
-/// side plus `/decisions`.
+/// The frozen vocabulary of migration 011 (S1): one kind per reading tool's read
+/// side plus `/decisions`. It is frozen *data*, not the whole shipped
+/// vocabulary: `/entity` (migration 015) accrues in the free-form table this
+/// list cannot hold, so the CHECK-list pin below still covers exactly these
+/// seven.
 const KINDS: [UsageKind; 7] = [
     UsageKind::Summary,
     UsageKind::Search,
@@ -87,6 +93,49 @@ fn usage_rows(store: &Store, scope: &str) -> i64 {
             )
         })
         .expect("count the usage rows")
+}
+
+/// `(calls, bytes_served)` of one `(scope, kind)` in the free-form kind table of
+/// migration 015 (where a kind outside 011's frozen list accrues).
+fn stored_free_row(store: &Store, scope: &str, kind: &str) -> Option<(i64, i64)> {
+    store
+        .with_connection(|conn| {
+            conn.query_row(
+                "SELECT u.calls, u.bytes_served FROM mq_usage_free u
+                   JOIN mq_scopes s ON s.id = u.scope_id
+                  WHERE s.scope_id = ?1 AND u.kind = ?2",
+                params![scope, kind],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .map(Some)
+            .or_else(|error| match error {
+                rusqlite::Error::QueryReturnedNoRows => Ok(None),
+                other => Err(other),
+            })
+        })
+        .expect("read the free-form usage row")
+}
+
+/// Counter rows the free-form kind table holds for one scope.
+fn free_usage_rows(store: &Store, scope: &str) -> i64 {
+    store
+        .with_connection(|conn| {
+            conn.query_row(
+                "SELECT COUNT(*) FROM mq_usage_free u
+                   JOIN mq_scopes s ON s.id = u.scope_id
+                  WHERE s.scope_id = ?1",
+                params![scope],
+                |row| row.get(0),
+            )
+        })
+        .expect("count the free-form usage rows")
+}
+
+/// The per-kind totals of one scope through the public read helper.
+fn kinds(store: &Store, scope: &str) -> Vec<(String, UsageTotals)> {
+    store
+        .with_connection(|conn| usage_by_kind(conn, scope))
+        .expect("read the usage totals by kind")
 }
 
 /// The DDL SQLite recorded for `mq_usage` (the CHECK list lives there).
@@ -240,4 +289,153 @@ fn usage_totals_survive_reopen() {
         "counters outlive the process that accrued them"
     );
     reopened.close().expect("close");
+}
+
+/// (5) S1/S3 of round v1.5.0 (migration 015): a read kind migration 011's CHECK
+/// list does not hold accrues in the free-form kind table — one upserted row per
+/// `(scope, kind)` like the frozen ones — and the scope totals sum both tables,
+/// so the partnership read is measured without rewriting a single 011 row.
+#[test]
+fn an_entity_partners_read_accrues_in_the_free_form_kind_table() {
+    let (_dir, path) = temp_db();
+    let store = Store::open(&path).expect("open");
+    ensure(&store, SCOPE);
+
+    assert_eq!(
+        UsageKind::EntityPartners.as_str(),
+        "/entity",
+        "the kind literal is the daemon's endpoint identity for /entity/<id>/partners"
+    );
+    store
+        .record_usage(SCOPE, UsageKind::EntityPartners, 210)
+        .expect("record a partnerships read");
+    store
+        .record_usage(SCOPE, UsageKind::EntityPartners, 90)
+        .expect("record a second partnerships read");
+    store
+        .record_usage(SCOPE, UsageKind::Search, 40)
+        .expect("record a frozen kind");
+
+    assert_eq!(
+        stored_free_row(&store, SCOPE, "/entity"),
+        Some((2, 300)),
+        "the partnerships reads accumulate in ONE upserted row of the free table"
+    );
+    assert_eq!(
+        free_usage_rows(&store, SCOPE),
+        1,
+        "one row per (scope, kind) in the free table too"
+    );
+    assert_eq!(
+        stored_row(&store, SCOPE, "/search"),
+        Some((1, 40)),
+        "a frozen kind keeps accruing in migration 011's table"
+    );
+    assert_eq!(
+        usage_rows(&store, SCOPE),
+        1,
+        "011's table never learns the new kind: no rebuild, no rewritten row"
+    );
+    assert_eq!(
+        stored_row(&store, SCOPE, "/entity"),
+        None,
+        "the free-form kind is not filed in the frozen table"
+    );
+    assert_eq!(
+        totals(&store, SCOPE),
+        UsageTotals {
+            calls: 3,
+            bytes_served: 340
+        },
+        "the scope totals are the sum of both counter tables"
+    );
+    store.close().expect("close");
+}
+
+/// (6) S3 of round v1.5.0: the per-kind listing `/status` and `/summary` carry
+/// is the union of the two counter tables — one entry per kind, ordered by kind,
+/// and another scope's counters never leak into it.
+#[test]
+fn usage_by_kind_lists_both_tables_once_per_kind() {
+    let (_dir, path) = temp_db();
+    let store = Store::open(&path).expect("open");
+    ensure(&store, SCOPE);
+    ensure(&store, OTHER_SCOPE);
+
+    store
+        .record_usage(SCOPE, UsageKind::EntityPartners, 70)
+        .expect("record a partnerships read");
+    store
+        .record_usage(SCOPE, UsageKind::Search, 30)
+        .expect("record a search");
+    store
+        .record_usage(OTHER_SCOPE, UsageKind::EntityPartners, 9)
+        .expect("record another scope's partnerships read");
+
+    assert_eq!(
+        kinds(&store, SCOPE),
+        vec![
+            (
+                "/entity".to_owned(),
+                UsageTotals {
+                    calls: 1,
+                    bytes_served: 70
+                }
+            ),
+            (
+                "/search".to_owned(),
+                UsageTotals {
+                    calls: 1,
+                    bytes_served: 30
+                }
+            ),
+        ],
+        "both tables, one entry per kind, ordered by kind"
+    );
+    assert_eq!(
+        kinds(&store, "quipu-unwritten@00112233"),
+        vec![],
+        "a scope with no served read reports no kinds (never a placeholder)"
+    );
+    store.close().expect("close");
+}
+
+/// (7) S1/D8 of round v1.5.0: kind freedom without a migration. The free table
+/// accepts a kind this binary does not ship yet — the next reading surface needs
+/// no schema change — while migration 011's table still refuses everything
+/// outside its frozen list, which is the row set 015 deliberately left alone.
+#[test]
+fn the_free_table_needs_no_migration_for_a_new_kind() {
+    let (_dir, path) = temp_db();
+    let store = Store::open(&path).expect("open");
+    ensure(&store, SCOPE);
+
+    let accepted = store.with_connection(|conn| {
+        conn.execute(
+            "INSERT INTO mq_usage_free (scope_id, kind, calls, bytes_served)
+             SELECT id, '/future/read', 1, 12 FROM mq_scopes WHERE scope_id = ?1",
+            params![SCOPE],
+        )
+    });
+    assert!(
+        accepted.is_ok(),
+        "the free-form kind table has no vocabulary CHECK: {accepted:?}"
+    );
+    let rejected = store.with_connection(|conn| {
+        conn.execute(
+            "INSERT INTO mq_usage (scope_id, kind, calls, bytes_served)
+             SELECT id, '/future/read', 1, 12 FROM mq_scopes WHERE scope_id = ?1",
+            params![SCOPE],
+        )
+    });
+    assert!(
+        rejected.is_err(),
+        "migration 011's CHECK list is untouched by 015: {rejected:?}"
+    );
+    assert_eq!(
+        stored_free_row(&store, SCOPE, "/future/read"),
+        Some((1, 12)),
+        "the kind the binary does not ship is counted, not rejected"
+    );
+    store.close().expect("close");
 }

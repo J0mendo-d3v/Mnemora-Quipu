@@ -59,6 +59,7 @@ test("summary returns the parsed payload with the documented endpoint map", asyn
     doctor: "/doctor",
     scope: "/scope",
     decisions: "/decisions",
+    entityPartners: "/entity/{id}/partners",
   });
 });
 

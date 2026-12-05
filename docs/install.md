@@ -32,11 +32,18 @@ curl -s "localhost:7461/metrics?since=2026-12-01T00:00:00Z"
 
 `/health` is liveness only (`{ok, version, schema_version}`). `/status` adds `daemon`, `db_path`, `scope`,
 `healthy`, `port`, `uptime`, `migrations_applied`, `jobs{queued,running,failed}`, `engram.last_run_at` and
-`usage{calls,bytes_served,label}`.
+`usage{calls,bytes_served,label,kinds{<kind>:{calls,bytes_served}}}`.
 `/status` and `/summary` name their scope in the payload and accept `?scope=<id>` (an unnamed request answers the
 daemon's own scope, §9). `usage` (both payloads) counts the reads the daemon served for that scope and the bytes
 they carried, and its `label` says so in words (`served 12 reads · 3402 bytes`): the counters accrue from served
-reads only, and no "tokens saved" estimate is invented.
+reads only, and no "tokens saved" estimate is invented. `usage.kinds` lists the same counters **per reading
+kind**, keyed by the daemon's endpoint identity (`/summary`, `/search`, `/graph/query`, `/trace`, `/review`,
+`/status`, `/decisions`, `/entity`), so the section says where the bytes went instead of only how many there
+were. The kind rows live in two tables: the seven v1 kinds in `mq_usage` (migration 011, whose closed kind list
+is frozen) and any later kind in `mq_usage_free` (migration 015, free-form). A `(scope, kind)` pair has exactly
+one home, so the totals — and each `kinds` entry — are the sum of two disjoint sets, never a double count; adding
+a read kind is a code change, not a migration. Neither payload mutates a counter while building it: the read
+being served is counted *after* the bytes are known, so the numbers describe the reads that came before.
 `/summary` also serves the **compass** artifact under the sibling `compass` key: the standing question ("what does
 the brain hold now") materialized as a deterministic, totals-only projection over a delta watermark on
 `mq_facts.updated_at` — the scope id, the fact/node/edge/source/symbol counts, the unvalidated and stale counts, the
@@ -86,7 +93,8 @@ the form. Default target `http://127.0.0.1:7461`; override it with `MNEMORA_QUIP
 ## 4. First real use
 
 Run the daemon in the repo to index, then let the agent drive the tools (`quipu_brief`, `quipu_link`,
-`quipu_graph_query`, `quipu_code_map`, `quipu_status`, `quipu_lifecycle` are the other six, already registered):
+`quipu_graph_query`, `quipu_code_map`, `quipu_entity_partners`, `quipu_status`, `quipu_lifecycle` are the other
+seven, already registered):
 
 - `quipu_sync` — index the code graph (`POST /sync`). `{"mode":"incremental"}` (or `"full"`: both run the same
   content-hash reconcile today); the root defaults to the daemon's cwd, `{"root":"/abs/path"}` overrides it. The
@@ -159,6 +167,18 @@ Run the daemon in the repo to index, then let the agent drive the tools (`quipu_
   populated — the S5 pin in `crates/engine/tests/cooccurrence.rs`. `/summary` grows no counter for it.
   `mq_entity_cooccurrence` is a canonical table (`mnemora backup`/`restore` carry it), and a pair fact that is
   superseded and archived keeps its pair hot: the count is a fact about the pair, not about one row.
+
+  The read has a tool: **`quipu_entity_partners`** — `{"entity_id":3,"max_bytes":4096}` reads the page for one
+  id, and `{"entity":"SQLite"}` resolves the name first through the same node lookup `quipu_graph_query` uses
+  (`/graph/query?query=`, one row) and then reads the id it answered, so no second resolution rule exists. The
+  result is the daemon's page (`entity`, `partners[{id,name,cooccurrence_count}]`, `count`, `truncated`,
+  `max_rows`, `max_bytes`), with `max_bytes` on the wire as the D28-P5 budget and `truncated` reporting every
+  cut. An entity this scope never saw is the daemon's own **404** message (`entity 42 does not exist in scope
+  …`, plus the `(HTTP 404 /entity/42/partners)` form), and an unknown name is the lookup's 404 — neither is
+  reported as `offline:`, which only a daemon that cannot be reached is. A call with neither `entity_id` nor
+  `entity` answers `entity_id or entity (name) is required` without requesting anything. Every served
+  partnership read accrues usage under the `/entity` kind (see §2), so the disclosure discipline covers this
+  surface like the other eleven.
 - `quipu_review` — the queue (`POST /review`): `{"action":"list"}` → `{candidates:[…]}`; decide with
   `{"action":"accept","candidate_id":1}` or `"reject"` (it never auto-merges).
 

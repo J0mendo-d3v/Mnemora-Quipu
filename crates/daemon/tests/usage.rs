@@ -54,6 +54,37 @@ fn stored_kinds(daemon: &Daemon, scope: &str) -> Vec<(String, i64, i64)> {
         .expect("collect the usage rows")
 }
 
+/// One served fact (a WRITE) whose object is a node, so the knowledge write
+/// boundary derives a co-occurrence pair. Returns the subject node id.
+fn capture_pair(daemon: &Daemon, scope: Option<&str>, subject: &str, predicate: &str, object: &str) -> i64 {
+    let mut body = json!({
+        "anchors": [{"node": subject, "predicate": predicate, "object": {"node": object}}],
+    });
+    if let Some(scope) = scope {
+        body["scope"] = json!(scope);
+    }
+    let captured = expect_ok(daemon.post("/capture", body));
+    captured["subject_node_id"]
+        .as_i64()
+        .expect("capture answers the subject node id")
+}
+
+/// `(calls, bytes_served)` of one `(scope, kind)` in the free-form kind table of
+/// migration 015, where a read kind migration 011's CHECK list does not hold
+/// accrues.
+fn stored_free_usage(daemon: &Daemon, scope: &str, kind: &str) -> Option<(i64, i64)> {
+    store(daemon)
+        .query_row(
+            "SELECT u.calls, u.bytes_served FROM mq_usage_free u
+               JOIN mq_scopes s ON s.id = u.scope_id
+              WHERE s.scope_id = ?1 AND u.kind = ?2",
+            params![scope, kind],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .expect("read the free-form usage row")
+}
+
 /// The canonical scope the daemon resolved for itself: the single `mq_scopes`
 /// row its first write created.
 fn daemon_scope(daemon: &Daemon) -> String {
@@ -121,7 +152,7 @@ fn a_served_read_records_calls_and_the_measured_payload_bytes() {
     );
 }
 
-/// (b) S1: every reading endpoint the eleven tools read through accrues under
+/// (b) S1: every reading endpoint the twelve tools read through accrues under
 /// its own endpoint kind, with its own payload bytes — while the observability
 /// endpoints (`/health`, `/metrics`, `/scope`, `/doctor`) are not reading tools
 /// and accrue nothing. The vocabulary is closed, so the row set is exact.
@@ -209,7 +240,9 @@ fn summary_and_status_report_usage_for_the_resolved_scope() {
         .collect();
     assert_eq!(
         keys,
-        ["calls", "bytes_served", "label"].into_iter().collect::<BTreeSet<_>>(),
+        ["calls", "bytes_served", "label", "kinds"]
+            .into_iter()
+            .collect::<BTreeSet<_>>(),
         "usage shape: {}",
         summary["usage"]
     );
@@ -250,8 +283,19 @@ fn summary_and_status_report_usage_for_the_resolved_scope() {
     )));
     assert_eq!(
         elsewhere_summary["usage"],
-        json!({"calls": 0, "bytes_served": 0, "label": "served 0 reads · 0 bytes"}),
+        json!({"calls": 0, "bytes_served": 0, "label": "served 0 reads · 0 bytes", "kinds": {}}),
         "a scope nothing was read from reports zero: {elsewhere_summary}"
+    );
+
+    // The per-kind listing names what the totals summed (S3): one entry per
+    // counter row, so a caller reads the composition instead of guessing it.
+    assert_eq!(
+        status["usage"]["kinds"],
+        json!({
+            "/search": {"calls": 1, "bytes_served": search_bytes},
+            "/summary": {"calls": 1, "bytes_served": summary_bytes},
+        }),
+        "the kinds are the rows the totals summed: {status}"
     );
 
     // The daemon's own scope is untouched by the named reads above.
@@ -339,5 +383,162 @@ fn a_failing_accounting_write_leaves_the_read_unchanged() {
         stored_usage(&daemon, &scope, "/trace"),
         None,
         "the failed append stored no row"
+    );
+}
+
+/// (f) S1/S3 of round v1.5.0 (migration 015): a partnership read is a served
+/// read, so it accrues `calls` + the measured payload bytes under the `/entity`
+/// kind — in the free-form kind table, because migration 011's CHECK list does
+/// not hold it — and `/status` shows that kind beside the frozen ones. A
+/// rejected read is not a served read and accrues nothing (the 011 rule).
+#[test]
+fn an_entity_partners_read_accrues_its_own_kind() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let daemon = Daemon::spawn(temp.path());
+    let hub = capture_pair(&daemon, None, "Usage Hub", "mentions", "Usage Partner");
+    let scope = daemon_scope(&daemon);
+    let named = urlencode(&scope);
+
+    let page = expect_ok(daemon.get(&format!("/entity/{hub}/partners")));
+    let bytes = payload_bytes(&page);
+    assert_eq!(page["count"], json!(1), "{page}");
+    assert_eq!(
+        stored_free_usage(&daemon, &scope, "/entity"),
+        Some((1, bytes)),
+        "one served partnerships read, measured on the returned payload"
+    );
+    assert_eq!(
+        stored_usage(&daemon, &scope, "/entity"),
+        None,
+        "011's frozen table never learns the new kind"
+    );
+
+    // The scope totals count it, and the per-kind listing names it (S3).
+    let status = expect_ok(daemon.get(&format!("/status?scope={named}")));
+    assert_eq!(status["usage"]["calls"], json!(1), "{status}");
+    assert_eq!(status["usage"]["bytes_served"], json!(bytes), "{status}");
+    assert_eq!(
+        status["usage"]["kinds"]["/entity"],
+        json!({"calls": 1, "bytes_served": bytes}),
+        "the partnerships kind is listed beside the frozen ones: {status}"
+    );
+
+    // A read of an entity this scope never saw is a 404, so it is not a served
+    // read: the counter stays exactly where it was.
+    let (status_code, error) = daemon.get("/entity/424242/partners");
+    assert_eq!(status_code, 404, "{error}");
+    assert_eq!(
+        stored_free_usage(&daemon, &scope, "/entity"),
+        Some((1, bytes)),
+        "a rejected read accrues nothing"
+    );
+}
+
+/// (g) S3 fail-open (v1.1 discipline, unchanged for the new kind): a counter
+/// write that fails never breaks the partnership read. The refused UPDATE (the
+/// row exists), the refused INSERT (a fresh kind row) and a counter table that
+/// is gone all answer the same bytes, and nothing is left half-counted.
+#[test]
+fn a_failing_entity_partners_counter_leaves_the_read_unchanged() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let daemon = Daemon::spawn(temp.path());
+    let hub = capture_pair(&daemon, None, "Fail Open Hub", "mentions", "Fail Open Partner");
+    let scope = daemon_scope(&daemon);
+
+    let before = expect_ok(daemon.get(&format!("/entity/{hub}/partners")));
+    let before_bytes = payload_bytes(&before);
+    assert_eq!(
+        stored_free_usage(&daemon, &scope, "/entity"),
+        Some((1, before_bytes))
+    );
+
+    // Break the accounting write at the store level: the upsert's INSERT and
+    // UPDATE arms both abort.
+    store(&daemon)
+        .execute_batch(
+            "CREATE TRIGGER mq_usage_free_insert_down BEFORE INSERT ON mq_usage_free
+             BEGIN SELECT RAISE(ABORT, 'usage accounting is down'); END;
+             CREATE TRIGGER mq_usage_free_update_down BEFORE UPDATE ON mq_usage_free
+             BEGIN SELECT RAISE(ABORT, 'usage accounting is down'); END;",
+        )
+        .expect("break the accounting write");
+
+    let after = expect_ok(daemon.get(&format!("/entity/{hub}/partners")));
+    assert_eq!(
+        serde_json::to_vec(&after).expect("serialize the answer"),
+        serde_json::to_vec(&before).expect("serialize the first answer"),
+        "a failed append never changes the served bytes"
+    );
+    assert_eq!(
+        stored_free_usage(&daemon, &scope, "/entity"),
+        Some((1, before_bytes)),
+        "the failed append left the counter exactly as it was"
+    );
+
+    // The harshest shape: the counter table itself is gone. The read is still
+    // served — accounting is telemetry, not a read path dependency.
+    store(&daemon)
+        .execute_batch("DROP TABLE mq_usage_free;")
+        .expect("drop the counter table");
+    let without_table = expect_ok(daemon.get(&format!("/entity/{hub}/partners")));
+    assert_eq!(
+        serde_json::to_vec(&without_table).expect("serialize the answer"),
+        serde_json::to_vec(&before).expect("serialize the first answer"),
+        "a missing counter table never changes the served bytes"
+    );
+}
+
+/// (h) S3 of round v1.5.0: `/summary` and `/status` list the kinds their totals
+/// summed, so `quipu_status` reports the partnerships counter beside the frozen
+/// ones — and the listing is the union of both counter tables, each kind once.
+#[test]
+fn summary_and_status_list_the_usage_kinds_of_the_scope() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let daemon = Daemon::spawn(temp.path());
+    let named = named_scope("usage-kinds");
+    let hub = capture_pair(
+        &daemon,
+        Some(&named),
+        "Kinds Hub",
+        "mentions",
+        "Kinds Partner",
+    );
+    // The pair was captured in the named scope, so the partnership read accrues
+    // there — the same scope the two usage payloads then describe.
+    let page = expect_ok(daemon.get(&format!(
+        "/entity/{hub}/partners?scope={}",
+        urlencode(&named)
+    )));
+    assert_eq!(page["scope"], json!(named), "{page}");
+
+    let search = expect_ok(daemon.get(&format!("/search?q=KindsHub&scope={}", urlencode(&named))));
+    let search_bytes = payload_bytes(&search);
+    let page_bytes = payload_bytes(&page);
+
+    let summary = expect_ok(daemon.get(&format!("/summary?scope={}", urlencode(&named))));
+    let summary_bytes = payload_bytes(&summary);
+    assert_eq!(
+        summary["usage"]["kinds"],
+        json!({
+            "/entity": {"calls": 1, "bytes_served": page_bytes},
+            "/search": {"calls": 1, "bytes_served": search_bytes},
+        }),
+        "the summary lists both counter tables: {summary}"
+    );
+    assert_eq!(
+        summary["usage"]["calls"],
+        json!(2),
+        "the totals are the sum of the listed kinds: {summary}"
+    );
+
+    let status = expect_ok(daemon.get(&format!("/status?scope={}", urlencode(&named))));
+    assert_eq!(
+        status["usage"]["kinds"],
+        json!({
+            "/entity": {"calls": 1, "bytes_served": page_bytes},
+            "/search": {"calls": 1, "bytes_served": search_bytes},
+            "/summary": {"calls": 1, "bytes_served": summary_bytes},
+        }),
+        "the status listing adds the summary it follows: {status}"
     );
 }

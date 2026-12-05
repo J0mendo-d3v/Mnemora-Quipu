@@ -19,6 +19,7 @@ const TOOL_NAMES = [
   "quipu_link",
   "quipu_search",
   "quipu_graph_query",
+  "quipu_entity_partners",
   "quipu_trace",
   "quipu_review",
   "quipu_code_map",
@@ -62,7 +63,7 @@ test("notifications/initialized produces no response frame", (t) => {
   assert.equal(server.handle({ jsonrpc: "2.0", method: "notifications/initialized" }), null);
 });
 
-test("tools/list exposes the same eleven tools with JSON schemas", (t) => {
+test("tools/list exposes the same twelve tools with JSON schemas", (t) => {
   const server = boot(t);
   const response = server.handle({ jsonrpc: "2.0", id: 2, method: "tools/list" });
   const names = response.result.tools.map((tool) => tool.name);
@@ -71,6 +72,32 @@ test("tools/list exposes the same eleven tools with JSON schemas", (t) => {
     assert.ok(tool.description.length > 0, tool.name);
     assert.equal(tool.inputSchema.type, "object", tool.name);
   }
+});
+
+test("tools/call reaches quipu_entity_partners through the same daemon client", async (t) => {
+  const server = boot(t, (url) =>
+    jsonResponse({
+      scope: "mnemora-quipu@0a1b2c3d",
+      entity: { id: 3, name: "SQLite" },
+      count: 1,
+      partners: [{ id: 4, name: "FTS5", cooccurrence_count: 3 }],
+      truncated: false,
+      max_rows: 25,
+      max_bytes: 8192,
+      url,
+    }),
+  );
+  const response = await server.handle({
+    jsonrpc: "2.0",
+    id: 7,
+    method: "tools/call",
+    params: { name: "quipu_entity_partners", arguments: { entity_id: 3 } },
+  });
+  assert.equal(response.result.isError, undefined);
+  const page = JSON.parse(response.result.content[0].text);
+  assert.equal(page.entity.name, "SQLite");
+  assert.equal(page.partners[0].name, "FTS5");
+  assert.match(page.url, /\/entity\/3\/partners$/);
 });
 
 test("tools/call proxies to the same daemon client", async (t) => {
