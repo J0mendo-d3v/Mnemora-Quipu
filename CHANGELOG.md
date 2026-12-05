@@ -13,6 +13,14 @@ describes the stage (round `v1.3-dogfood`, S1).
 
 Nothing yet — the next release writes here.
 
+## [1.5.1] - 2026-12-05
+
+### Added
+
+ * Incident ledger (migration 016 `mq_incidents`): first-party registration of what failed, gapped, or confused in daily workflow — `mnemora incident "text" [--category bug|gap|confusion|perf] | --list | --resolve | --dismiss` and the thirteenth pi tool `quipu_incident` (human-triggered, attaches tool/query/scope context).
+ * Declared-private redaction at the incident write boundary (`<private>...</private>` spans → `[REDACTED]`, unterminated span redacted to end, empty refused): one engine-side rule, no secret heuristics (D8). The note is echoed back so the writer knows the text was rewritten.
+ * `/summary` + `quipu_brief` + the compass artifact count waiting incidents (open+triaged) as the `incident` review kind, per-category `incidents_open` zeros included; resolved/dismissed leave the counts. GitHub export deliberately deferred (the gentle-shell consent/scrub/lookup discipline is the registered model).
+
 ## [1.5.0] - 2026-12-05
 
 ### Added
