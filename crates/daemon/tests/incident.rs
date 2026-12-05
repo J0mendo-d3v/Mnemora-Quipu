@@ -52,14 +52,13 @@ fn rows(daemon: &Daemon) -> Vec<(i64, String, String, String)> {
     let mut statement = conn
         .prepare("SELECT id, category, text, status FROM mq_incidents ORDER BY id")
         .expect("prepare the ledger read");
-    let rows = statement
+    statement
         .query_map([], |row| {
             Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
         })
         .expect("read the ledger")
         .collect::<rusqlite::Result<Vec<_>>>()
-        .expect("collect the ledger");
-    rows
+        .expect("collect the ledger")
 }
 
 /// A daemon whose database is migrated and then stopped, so a CLI test owns the
