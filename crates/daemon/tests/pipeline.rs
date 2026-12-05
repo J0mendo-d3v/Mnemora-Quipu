@@ -884,6 +884,40 @@ fn sync_ingests_the_root_changelog_and_the_summary_counts_its_versions() {
     );
 }
 
+/// S1 dogfood (round `v1.3-dogfood`): the stage reads THIS repository's own
+/// root `CHANGELOG.md` — the document that describes the stage — with no
+/// special case, and the `/summary` counter reports the versions it finds. The
+/// fixture repo adopts `left-pad@1.3.0`, which is our own current release, so
+/// the coupling confirms it instead of drifting: the self-ingestion is a normal
+/// ingestion.
+#[test]
+fn the_roots_own_changelog_is_dogfooded_by_the_release_notes_stage() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let repo = MiniRepo::new(temp.path());
+    std::fs::write(repo.root.join("CHANGELOG.md"), include_str!("../../../CHANGELOG.md"))
+        .expect("write our own changelog into the fixture root");
+    let daemon = Daemon::spawn(temp.path());
+    let scope = root_scope(&repo.root);
+
+    sync_scope(&daemon, &repo.root, &scope);
+
+    let counter = release_notes(&daemon, &scope);
+    assert_eq!(counter["files_seen"], 1, "{counter}");
+    assert_eq!(
+        counter["versions_found"], 4,
+        "Unreleased + 1.3.0 + 1.2.0 + 1.0.0: {counter}"
+    );
+    assert_eq!(
+        counter["drift_candidates"], 0,
+        "left-pad@1.3.0 is the release our own changelog states, so freshness is OK: {counter}"
+    );
+    let stored: Vec<(String, i64)> = stored_changelog_versions(&daemon, &scope)
+        .into_iter()
+        .map(|(path, version, _, _, _)| (version, path.len() as i64))
+        .collect();
+    assert_eq!(stored.len(), 4, "one provenance row per block: {stored:?}");
+}
+
 /// S4 (ii): a changelog with no adoption to match still stores its versions and
 /// drifts nothing — an unversioned or unmatched file is not an error.
 #[test]

@@ -391,7 +391,7 @@ impl RetrievalLimits {
         let Some(text) = config else {
             return defaults;
         };
-        let entries = retrieval_entries(text);
+        let entries = section_entries(text, LexicalGate::CONFIG_SECTION);
         RetrievalLimits {
             max_tokens: entry(&entries, Self::CONFIG_MAX_TOKENS)
                 .and_then(parse_count)
@@ -1105,7 +1105,7 @@ fn relevance(hit: &LexicalHit) -> f64 {
 /// same lenient rules as [`crate::scope::ConfigBindings::from_toml`]: unknown
 /// sections/keys, comments and malformed lines are ignored, never fatal).
 fn parse_gate_config(text: &str) -> (Option<bool>, Option<f64>) {
-    let entries = retrieval_entries(text);
+    let entries = section_entries(text, LexicalGate::CONFIG_SECTION);
     let switch = entry(&entries, LexicalGate::CONFIG_SWITCH).and_then(parse_switch);
     let fraction = entry(&entries, LexicalGate::CONFIG_FRACTION)
         .and_then(|value| value.parse::<f64>().ok())
@@ -1113,11 +1113,12 @@ fn parse_gate_config(text: &str) -> (Option<bool>, Option<f64>) {
     (switch, fraction)
 }
 
-/// `key = value` pairs of the `[retrieval]` section, in file order. One scan
-/// serves the gate keys and the [`RetrievalLimits`] keys, so the section name
-/// and the value syntax have a single implementation.
-fn retrieval_entries(text: &str) -> Vec<(String, String)> {
-    let mut section = String::new();
+/// `key = value` pairs of one config section, in file order. One scan serves the
+/// gate keys, the [`RetrievalLimits`] keys and the `[compass]` keys
+/// ([`crate::compass`]), so section matching and the value syntax have a single
+/// implementation.
+pub(crate) fn section_entries(text: &str, section: &str) -> Vec<(String, String)> {
+    let mut current = String::new();
     let mut entries: Vec<(String, String)> = Vec::new();
     for line in text.lines() {
         let line = line.trim();
@@ -1125,10 +1126,10 @@ fn retrieval_entries(text: &str) -> Vec<(String, String)> {
             continue;
         }
         if let Some(header) = line.strip_prefix('[') {
-            section = header.strip_suffix(']').unwrap_or("").trim().to_owned();
+            current = header.strip_suffix(']').unwrap_or("").trim().to_owned();
             continue;
         }
-        if section != LexicalGate::CONFIG_SECTION {
+        if current != section {
             continue;
         }
         let Some((key, value)) = line.split_once('=') else {
@@ -1141,7 +1142,7 @@ fn retrieval_entries(text: &str) -> Vec<(String, String)> {
 
 /// Value of the last occurrence of `key` (a repeated key keeps the file's last
 /// word, the same rule the gate keys follow).
-fn entry<'a>(entries: &'a [(String, String)], key: &str) -> Option<&'a str> {
+pub(crate) fn entry<'a>(entries: &'a [(String, String)], key: &str) -> Option<&'a str> {
     entries
         .iter()
         .rev()
@@ -1151,14 +1152,14 @@ fn entry<'a>(entries: &'a [(String, String)], key: &str) -> Option<&'a str> {
 
 /// A non-negative count (`max_tokens`, `cap_per_source`); anything else — a
 /// negative number, a fraction, a word — is not a budget and yields `None`.
-fn parse_count(value: &str) -> Option<usize> {
+pub(crate) fn parse_count(value: &str) -> Option<usize> {
     value.trim().parse::<usize>().ok()
 }
 
 /// `$HOME/.mnemora/config.toml` body, when the operator wrote one. The single
 /// reader of that file for this module: [`LexicalGate::load`] and
 /// [`RetrievalLimits::load`] read one section, the same way.
-fn home_config() -> Option<String> {
+pub(crate) fn home_config() -> Option<String> {
     std::env::var_os("HOME")
         .map(|home| std::path::PathBuf::from(home).join(".mnemora").join("config.toml"))
         .and_then(|path| std::fs::read_to_string(path).ok())
@@ -1180,7 +1181,7 @@ fn config_token(raw: &str) -> String {
 }
 
 /// On/off word for the config switch; anything else is not a decision.
-fn parse_switch(value: &str) -> Option<bool> {
+pub(crate) fn parse_switch(value: &str) -> Option<bool> {
     match value.trim().to_ascii_lowercase().as_str() {
         "true" | "on" | "yes" | "1" => Some(true),
         "false" | "off" | "no" | "0" => Some(false),
@@ -1202,7 +1203,7 @@ fn is_off_switch(value: &str) -> bool {
 /// rejected (`None`) instead of being approximated. Month/day ranges are only
 /// checked for gross validity (1..=12, 1..=31), which is sufficient because the
 /// producer is SQLite's own `strftime` — this is not a general date parser.
-fn rfc3339_millis(stamp: &str) -> Option<i64> {
+pub(crate) fn rfc3339_millis(stamp: &str) -> Option<i64> {
     let bytes = stamp.as_bytes();
     if bytes.len() < 20
         || bytes[4] != b'-'

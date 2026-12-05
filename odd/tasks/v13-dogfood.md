@@ -1,0 +1,22 @@
+# v1.3 — dogfood round: root changelog + standing question (deterministic projection)
+
+Status: registered · Registered 2026-12-05 on top of `5d3b113` · Sources: release-notes stage (own round, 2026-12-04), hindsight RE doc §9.2-8 (compass candidate), deferred-wiki decision (memory, 2026-12-04)
+
+## Specs
+
+- **S1** (user decision 2026-12-04, dogfood plan): root `CHANGELOG.md` is created when v1.3 cuts — «el changelog se crea cuando haya release v1.3»; the release-notes ingestion stage must parse OUR OWN repo's changelog on next sync and surface the v1.3 block as the first dogfooded ingestion.
+- **S2** (hindsight RE doc §9.2-8, candidate 8 — ADAPTAR): standing question as a REFRESHED ARTIFACT over a delta watermark: the question is declared once (`source_query` equivalent), the answer is a DETERMINISTIC projection of the graph (no LLM text — D8/D9), refreshed by delta against `updated_at` (a memory written after the watermark enters the next delta), and the full-refresh degradation reasons are enumerated and named. The compass artifact materializes `quipu_brief`'s totals-only scope state so a new session reads it in one bounded payload.
+- **S3** (hindsight §11 HSI-018/019 tests as RED-first criteria): (018) a delta whose watermark did not move does not rewrite the document; a memory written after the watermark does enter the next delta; (019) each named degradation reason produces mode full with the reason recorded.
+- **S4** (D28-P5, frozen): the artifact pays the byte budget like every reading surface (the brief's budget discipline does not change).
+- **S5** (D24/H3, frozen): the projection must not mint bridge edges (it reads the graph; `quipu_link` stays the only author).
+
+## Tasks
+
+- **T1** [S1] — route: writer — commit: (pending) — CHANGELOG.md at repo root: kernels = v1.0.0 (initial release), v1.2.0 (usage counters, hook commit, observability, hygiene, retrospective tags), v1.3.0 Unreleased section describing this round retrospectively; format doc keeps compatibility with the deterministic parser (Keep-a-Changelog, version-block headings — the parser's contract lives in crates/engine changelog.rs and is documented in docs/install.md release-notes stage).
+- **T2** [S2,S3,S4,S5] — route: writer — commit: (pending) — compass artifact: new engine-side projection (deterministic, config-driven refresh cadence) serving the standing question "what does the brain hold now" at /summary + CLI; watermark = last materialized fact updated_at; delta path only touches what changed; degradation reasons named (schema_version changed, empty delta over N full-refresh budget windows, artifact forced by /sync's cache key); exposed over daemon /summary ADDITIVELY (the five-key totals block stays byte-identical in shape; compass state is a sibling key). Tests: HSI-018/019 shapes RED-first, byte-delta on unchanged watermark, degradation modes and reasons observable publicly.
+- **T3** [S1,S2] — route: writer — commit: (pending) — docs: install.md release-notes stage dogfood note + §10 second-brain source ordering updated with the self-ingested changelog; plan.md §9 records the standing-question candidate as closed (tied to this commit).
+
+## Log
+
+- **L1** (2026-12-05): user «continua» after the retrospective S2 pull; package chosen as the next round per the hindsight candidate lens (own backlog > another external RE). Excellence guide: this round closes the deferred-wiki decision guardrails (standalone patterns the wiki idea will later reuse: materialized answer + delta watermark + named degradation).
+- **L2** (2026-12-05): writer delivered T1+T2+T3 in one slice. T1 `CHANGELOG.md` (Unreleased + 1.3.0/1.2.0/1.0.0, Keep-a-Changelog shape the parser accepts; dogfood pinned both at the parse/couple layer and at the `/sync` stage counter). T2 engine `compass` module + `/summary?compass=full` ADDITIVE `compass` key; **no migration 14**: the artifact rides the existing `mq_reader_state` stream through `engram_reader::update_reader_state` (watermark in `last_cursor`, document + schema/instant in `notes`, `last_run_at` left NULL because `/status` reads it as the Engram pull). Delta arm re-projects rather than patching counters: the counters are not monotone (review drain, cold archive + revert), so a delta decides WHETHER to re-project (the HSI-018 contract) and the projection stays one deterministic computation. T3 install.md (§2 artifact, §4 self-dogfood, §11 `[compass]` keys) + plan.md (§9 candidate 8 closed, §10 root-changelog policy now "ours to dogfood").

@@ -33,7 +33,7 @@ use tempfile::{TempDir, tempdir};
 
 use engine::changelog::{
     AdoptionMatch, ChangelogDrift, EffectiveAdoption, SeenDrift, couple_changelog_drift,
-    ingest_changelog,
+    ingest_changelog, parse_changelog,
 };
 use engine::registry::{Ecosystem, NewAdoption, VersionPolicy, record_adoption};
 use engine::scope::ScopeId;
@@ -525,4 +525,85 @@ fn version_comparison_is_numeric_tokens_only() {
     assert_eq!(outcome.matched, Vec::<AdoptionMatch>::new(), "a range confirms no version");
     assert_eq!(outcome.drifts, Vec::<SeenDrift>::new(), "and is not drift either");
     assert_eq!(candidates, Vec::<CandidateRow>::new());
+}
+
+// ---------------------------------------------------------------------------
+// T1 dogfood (round `v1.3-dogfood`, S1): this repository's own root changelog
+// ---------------------------------------------------------------------------
+
+/// The root `CHANGELOG.md`, compiled in so editing either file re-runs this
+/// verifier: the release-notes stage must parse OUR OWN document on the next
+/// sync, and the coupling must read it like any other changelog.
+const OWN_CHANGELOG: &str = include_str!("../../../CHANGELOG.md");
+
+/// S1: our own file is a well-formed input for the parser — newest-first
+/// blocks, `Unreleased` kept as a block (never a numeric version), and every
+/// released block carrying the body the stage counts.
+#[test]
+fn our_own_changelog_parses_to_its_version_blocks() {
+    let parse = parse_changelog(OWN_CHANGELOG);
+    let labels: Vec<&str> = parse
+        .versions
+        .iter()
+        .map(|block| block.version.as_str())
+        .collect();
+    assert_eq!(
+        labels,
+        vec!["Unreleased", "1.3.0", "1.2.0", "1.0.0"],
+        "the root changelog opens with Unreleased and lists its releases newest-first"
+    );
+    assert!(
+        parse.versions.len() >= 3,
+        "the release-notes stage reports at least three versions, found {}",
+        parse.versions.len()
+    );
+    for block in parse.versions.iter().filter(|block| block.version != "Unreleased") {
+        assert!(block.body_bullets > 0, "{} carries no bullets", block.version);
+        assert!(block.line_end > block.line_start, "{} has a body", block.version);
+    }
+}
+
+/// S1 + S3: the same file confirms the adoption its own release states, and
+/// flags the previous release as the adopted one it is ahead of — the two arms
+/// of the coupling over the real document, not a fixture.
+#[test]
+fn our_own_changelog_confirms_and_flags_our_own_release() {
+    // (a) adopted at 1.3.0: the file confirms it, nothing drifts.
+    let (_dir, store) = open_store();
+    let scope = acme();
+    adopt(&store, &scope, "package.json", "mnemora-quipu", "1.3.0");
+    let outcome = couple(&store, &scope, "CHANGELOG.md", OWN_CHANGELOG);
+    assert_eq!(outcome.latest.as_deref(), Some("1.3.0"), "the latest numeric block");
+    assert_eq!(
+        outcome.matched,
+        vec![AdoptionMatch { library: "mnemora-quipu".to_owned(), version: "1.3.0".to_owned() }],
+        "our own release is the adopted version the file confirms"
+    );
+    assert_eq!(outcome.review_candidate_ids, Vec::<i64>::new());
+
+    // (b) adopted at the previous release: the v1.2.0 block IS the adopted one,
+    // and the file is ahead of it by exactly one release.
+    let (_dir, store) = open_store();
+    let scope = acme();
+    adopt(&store, &scope, "package.json", "mnemora-quipu", "1.2.0");
+    let outcome = couple(&store, &scope, "CHANGELOG.md", OWN_CHANGELOG);
+    assert_eq!(outcome.latest.as_deref(), Some("1.3.0"));
+    assert_eq!(outcome.matched, Vec::<AdoptionMatch>::new(), "1.2.0 is not current");
+    assert_eq!(outcome.drifts.len(), 1, "one library, one drift: {:?}", outcome.drifts);
+    let drift = &outcome.drifts[0];
+    assert_eq!(drift.library, "mnemora-quipu");
+    assert_eq!(drift.adopted_versions, vec![adoption("package.json", "1.2.0")]);
+    assert_eq!(drift.seen_version, "1.3.0");
+    assert_eq!(drift.changelog_path, "CHANGELOG.md");
+    let heading = OWN_CHANGELOG
+        .lines()
+        .nth(drift.line_start as usize - 1)
+        .expect("the heading line exists");
+    assert_eq!(drift.heading, heading, "the evidence is the line the file writes");
+    assert_eq!(outcome.review_candidate_ids.len(), 1, "one derived candidate, D11 decides");
+    let candidate = &candidates_in(&store, &scope)[0];
+    assert_eq!(
+        candidate.3, "version_drift mnemora-quipu 1.2.0→1.3.0",
+        "the reason names the adopted and the seen release"
+    );
 }

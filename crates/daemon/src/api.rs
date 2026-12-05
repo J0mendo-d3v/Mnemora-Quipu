@@ -25,6 +25,15 @@
 //!   `versions_found`, `drift_candidates`) of the release-notes stage the sync
 //!   pipeline runs over root-level `CHANGELOG*.md` / `RELEASES` files (S4,
 //!   round `release-notes-ingestion`);
+//! - `/summary?compass=full` additionally serves the **compass** artifact under
+//!   the sibling `compass` key (round `v1.3-dogfood`, [S2,S3,S4]): the
+//!   standing question materialized as a deterministic totals-only projection
+//!   over a delta watermark ([`engine::compass`]), refreshed by the read itself
+//!   with `mode`, the named `reason` when it degraded to a full refresh, and
+//!   the exact `bytes`/`hash` of the document it carries. The key is additive:
+//!   the five-key totals block above stays byte-identical in shape, and
+//!   `compass=full` is the only request parameter that forces a full refresh
+//!   (the default arm is the delta);
 //! - search rows carry both the engine shape (`kind`, `id`, `label`, `score`)
 //!   and the handoff aliases (`kind_label`, `title`, `preview`, `truncated`);
 //! - scope: the daemon never guesses a caller's scope over HTTP (it cannot see
@@ -76,6 +85,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use engine::compass::{self, CompassConfig, CompassRefresh, DegradeReason, ReleaseNotesCounts};
 use engine::engram_reader::ReaderConfig;
 // The frozen bridge vocabulary (D4; the sole author is `quipu_link`) lives in
 // the engine because the hook reads the same set this handler authorizes: one
@@ -418,6 +428,39 @@ fn rows_bytes(rows: &[Value]) -> Option<usize> {
     serde_json::to_vec(rows).ok().map(|encoded| encoded.len())
 }
 
+/// The `compass` section of `/summary` (round `v1.3-dogfood`, [S2,S3,S4]).
+///
+/// `mode` and `reason` are the HSI-019 pair: a `full` refresh always names why
+/// it was taken, and a `delta` refresh names nothing. `refreshed` says whether
+/// THIS read wrote a new artifact, so a caller can tell "the same answer served
+/// again" (byte-identical `hash`, stable `materialized_at`) from "the answer
+/// moved". `bytes` is the exact length of the document the payload carries, so
+/// the artifact pays the D28-P5 budget like every other reading surface.
+///
+/// A disabled compass (`[compass] enabled = false`) materializes nothing and
+/// serves the switch alone: `{"enabled": false}` and no document key, because
+/// an artifact nobody refreshed must not read as a current answer.
+fn compass_json(refresh: Option<CompassRefresh>) -> Result<Value, ApiError> {
+    let Some(refresh) = refresh else {
+        return Ok(json!({"enabled": false}));
+    };
+    let artifact = &refresh.artifact;
+    let document: Value = serde_json::from_str(&artifact.document).map_err(|error| {
+        ApiError::Internal(format!("the compass document is not the JSON it promised: {error}"))
+    })?;
+    Ok(json!({
+        "enabled": true,
+        "mode": refresh.mode.as_str(),
+        "reason": refresh.reason.map(DegradeReason::as_str),
+        "refreshed": refresh.refreshed,
+        "watermark": artifact.watermark,
+        "materialized_at": artifact.materialized_at,
+        "bytes": artifact.bytes(),
+        "hash": artifact.hash(),
+        "document": document,
+    }))
+}
+
 /// The `usage` section of `/summary` and `/status` (C1/S1): the served-read
 /// totals of the scope the request resolved, plus the S4 label that says in
 /// words what those numbers are.
@@ -599,9 +642,32 @@ fn summary(request: &Request, state: &DaemonState) -> Result<Value, ApiError> {
         // `pipeline::ChangelogStatus`). A scope where the stage has never found
         // a release-notes file holds no record and reports zeros, never an
         // absent key — the counter is always readable.
-        let release_notes = pipeline::read_changelog_status(tx, &scope)?.unwrap_or_default();
+        let stage = pipeline::read_changelog_status(tx, &scope)?;
+        let release_notes = stage.clone().unwrap_or_default();
 
-        Ok(json!({
+        // S2/S3 (round `v1.3-dogfood`): the compass artifact, refreshed by this
+        // read. The projection is handed the stage record the counter above
+        // already reads (one reader of that row), the caller's clock comes from
+        // SQLite like every other stored instant, and `?compass=full` is the
+        // documented way to ask for a full refresh instead of the delta arm.
+        // A disabled compass materializes nothing and serves no artifact.
+        let now: String = tx.query_row("SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now')", [], |row| {
+            row.get(0)
+        })?;
+        let compass = compass::refresh(
+            tx,
+            &scope,
+            &CompassConfig::load(),
+            request.query("compass") == Some("full"),
+            &now,
+            stage.map(|status| ReleaseNotesCounts {
+                files_seen: status.files_seen,
+                versions_found: status.versions_found,
+                drift_candidates: status.drift_candidates,
+            }),
+        )?;
+
+        let value = json!({
             "scope": canonical,
             "usage": usage_json(usage),
             "totals": {
@@ -640,10 +706,17 @@ fn summary(request: &Request, state: &DaemonState) -> Result<Value, ApiError> {
                 "versions_found": release_notes.versions_found,
                 "drift_candidates": release_notes.drift_candidates,
             },
-        }))
+        });
+        // The compass is a sibling key of the payload built inside the
+        // transaction (its own document is the artifact's), so the totals block
+        // above keeps its frozen shape and the artifact is attached after the
+        // counts were read — an ADDITIVE surface, never a reshaped one.
+        Ok((value, compass))
     })?;
-    state.record_usage(&scope, UsageKind::Summary, &value);
-    Ok(value)
+    let (mut payload, compass) = value;
+    payload["compass"] = compass_json(compass)?;
+    state.record_usage(&scope, UsageKind::Summary, &payload);
+    Ok(payload)
 }
 
 fn status(request: &Request, state: &DaemonState) -> Result<Value, ApiError> {

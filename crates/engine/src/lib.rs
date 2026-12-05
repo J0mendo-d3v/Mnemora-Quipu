@@ -68,9 +68,17 @@
 //! carrying the adopted/seen pair plus the block's path, line range and verbatim
 //! heading (D11: a human decides). No new candidate kind, no new state, no
 //! network.
+//!
+//! V1.3 (round `v1.3-dogfood` [S2,S3,S4,S5]) adds [`compass`]: the standing
+//! question ("what does the brain hold now") materialized as a refreshed
+//! artifact — a deterministic, totals-only projection of the graph over a
+//! delta watermark on `mq_facts.updated_at`, with the degradation to a full
+//! refresh enumerated and named. It reads the graph and never writes an edge
+//! (`quipu_link` stays the only bridge author, D24-H3).
 
 pub mod changelog;
 pub mod codegraph;
+pub mod compass;
 pub mod engram_reader;
 pub mod gitmeta;
 pub mod hook;

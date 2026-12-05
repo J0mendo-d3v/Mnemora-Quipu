@@ -37,6 +37,16 @@ curl -s "localhost:7461/metrics?since=2026-12-01T00:00:00Z"
 daemon's own scope, §9). `usage` (both payloads) counts the reads the daemon served for that scope and the bytes
 they carried, and its `label` says so in words (`served 12 reads · 3402 bytes`): the counters accrue from served
 reads only, and no "tokens saved" estimate is invented.
+`/summary` also serves the **compass** artifact under the sibling `compass` key: the standing question ("what does
+the brain hold now") materialized as a deterministic, totals-only projection over a delta watermark on
+`mq_facts.updated_at` — the scope id, the fact/node/edge/source/symbol counts, the unvalidated and stale counts, the
+pending-review queue by kind and the release-notes counter, and nothing a human wrote (counts, never claim text).
+`mode` is `full` or `delta`; `reason` names why a full refresh was taken (`no_baseline_artifact`,
+`structured_doc_unreadable`, `forced_refresh`, `schema_version_changed`, `artifact_expired`) and is absent on a delta;
+`refreshed` says whether that read wrote a new artifact; `hash` and `materialized_at` identify it, so an unchanged
+watermark serves the same bytes again. `?compass=full` forces a full refresh. The key is **additive** — the `totals`
+block keeps its shape — and the artifact's own `bytes` are part of the payload the usage counter counts (D28-P5).
+`[compass] enabled = false` (§11) serves `{"enabled": false}` and materializes nothing.
 `/doctor` is `{ok, scope, checks:[{name,status,detail}]}` over nine checks: `db_integrity`, `migrations`,
 `stale_lock`, `orphan_refs`, `stuck_jobs`, `changelog_parse`, `engram`, `context7`, `disk`. `/metrics?since=<rfc3339>`
 returns
@@ -102,6 +112,13 @@ Run the daemon in the repo to index, then let the agent drive the tools (`quipu_
   pre-release **ordering** is out of scope: the suffix is dropped before comparing, so `2.0.0-rc.1` equals `2.0.0`.
   `/summary` reports the run as `release_notes {files_seen, versions_found, drift_candidates}` and `doctor`'s
   `changelog_parse` row reports the last file it read — no new tool and no new route ([`RUNBOOK.md`](RUNBOOK.md) §11).
+
+  **Self-dogfood:** this repository's own root `CHANGELOG.md` is one of those files. Since v1.3 it is the first
+  ingestion the stage is expected to read on our own next `/sync` — `Unreleased` plus the released blocks, each with
+  its line range, verbatim version string and body bullet count — so the document that describes the stage is
+  verified by the stage itself. Keep new release notes in the same Keep-a-Changelog shape the parser accepts
+  (`## [1.2.3] - 2024-01-15`, `## [1.2.3]`, `# Version 1.2.3`, `## [Unreleased]`; `###` sections belong to the block
+  above them): a heading the parser cannot read is a broken note, not a formatting preference.
 - `quipu_capture` — record one decision (`POST /capture`):
   `{"text":"…","why":"…","where":"crates/daemon/src/api.rs","evidence":["docs/plan.md"],"operation_id":"dec-1"}`
   → `{fact_id, class, created, lifecycle_state, derived_freshness, …}`; `operation_id` is the idempotency key, so
@@ -407,3 +424,19 @@ default so no read ever runs without one:
 The unit is one **estimated token = `ceil(words / 4)`** of the text the payload actually carries — a row's preview, a
 provenance uri — a deterministic heuristic, never a tokenizer: no model, no table, no network (D8), and the same text
 always costs the same.
+
+The same hand-written file carries the compass section — two keys, both defaulted, so writing neither is the shipped
+behaviour:
+
+```toml
+[compass]
+enabled = true          # false = serve {"enabled": false} and materialize nothing
+max_age_seconds = 0     # 0 = delta only: the clock alone never revalidates the artifact
+```
+
+`max_age_seconds` is the named degradation's window: an artifact older than it **with no delta activity pending** is
+revalidated in full (`reason: "artifact_expired"`). An expired artifact that does have a fact written after its
+watermark takes the cheap delta arm instead — the watermark is what the artifact is for, not the clock. `0` disables
+that window entirely and leaves the artifact refreshed by delta plus the two other named reasons
+(`schema_version_changed` after an upgrade, `forced_refresh` on `?compass=full`). An edit takes effect on the next
+`/summary` read: nothing is cached outside the store.
