@@ -904,8 +904,8 @@ fn the_roots_own_changelog_is_dogfooded_by_the_release_notes_stage() {
     let counter = release_notes(&daemon, &scope);
     assert_eq!(counter["files_seen"], 1, "{counter}");
     assert_eq!(
-        counter["versions_found"], 6,
-        "Unreleased + 1.5.0 + 1.4.0 + 1.3.0 + 1.2.0 + 1.0.0: {counter}"
+        counter["versions_found"], 7,
+        "Unreleased + 1.5.1 + 1.5.0 + 1.4.0 + 1.3.0 + 1.2.0 + 1.0.0: {counter}"
     );
     assert_eq!(
         counter["drift_candidates"], 1,
@@ -915,7 +915,7 @@ fn the_roots_own_changelog_is_dogfooded_by_the_release_notes_stage() {
         .into_iter()
         .map(|(path, version, _, _, _)| (version, path.len() as i64))
         .collect();
-    assert_eq!(stored.len(), 6, "one provenance row per block: {stored:?}");
+    assert_eq!(stored.len(), 7, "one provenance row per block: {stored:?}");
 }
 
 /// S4 (ii): a changelog with no adoption to match still stores its versions and
