@@ -549,7 +549,7 @@ fn our_own_changelog_parses_to_its_version_blocks() {
         .collect();
     assert_eq!(
         labels,
-        vec!["Unreleased", "1.4.0", "1.3.0", "1.2.0", "1.0.0"],
+        vec!["Unreleased", "1.5.0", "1.4.0", "1.3.0", "1.2.0", "1.0.0"],
         "the root changelog opens with Unreleased and lists its releases newest-first"
     );
     assert!(
@@ -568,32 +568,32 @@ fn our_own_changelog_parses_to_its_version_blocks() {
 /// of the coupling over the real document, not a fixture.
 #[test]
 fn our_own_changelog_confirms_and_flags_our_own_release() {
-    // (a) adopted at 1.4.0: the file confirms it, nothing drifts.
+    // (a) adopted at 1.5.0: the file confirms it, nothing drifts.
     let (_dir, store) = open_store();
     let scope = acme();
-    adopt(&store, &scope, "package.json", "mnemora-quipu", "1.4.0");
+    adopt(&store, &scope, "package.json", "mnemora-quipu", "1.5.0");
     let outcome = couple(&store, &scope, "CHANGELOG.md", OWN_CHANGELOG);
-    assert_eq!(outcome.latest.as_deref(), Some("1.4.0"), "the latest numeric block");
+    assert_eq!(outcome.latest.as_deref(), Some("1.5.0"), "the latest numeric block");
     assert_eq!(
         outcome.matched,
-        vec![AdoptionMatch { library: "mnemora-quipu".to_owned(), version: "1.4.0".to_owned() }],
+        vec![AdoptionMatch { library: "mnemora-quipu".to_owned(), version: "1.5.0".to_owned() }],
         "our own release is the adopted version the file confirms"
     );
     assert_eq!(outcome.review_candidate_ids, Vec::<i64>::new());
 
-    // (b) adopted at the previous release: the 1.3.0 block IS the adopted one,
-    // and the file is ahead of it by exactly one release (1.4.0).
+    // (b) adopted at the previous release: the 1.4.0 block IS the adopted one,
+    // and the file is ahead of it by exactly one release (1.5.0).
     let (_dir, store) = open_store();
     let scope = acme();
-    adopt(&store, &scope, "package.json", "mnemora-quipu", "1.3.0");
+    adopt(&store, &scope, "package.json", "mnemora-quipu", "1.4.0");
     let outcome = couple(&store, &scope, "CHANGELOG.md", OWN_CHANGELOG);
-    assert_eq!(outcome.latest.as_deref(), Some("1.4.0"));
-    assert_eq!(outcome.matched, Vec::<AdoptionMatch>::new(), "1.3.0 is not current");
+    assert_eq!(outcome.latest.as_deref(), Some("1.5.0"));
+    assert_eq!(outcome.matched, Vec::<AdoptionMatch>::new(), "1.4.0 is not current");
     assert_eq!(outcome.drifts.len(), 1, "one library, one drift: {:?}", outcome.drifts);
     let drift = &outcome.drifts[0];
     assert_eq!(drift.library, "mnemora-quipu");
-    assert_eq!(drift.adopted_versions, vec![adoption("package.json", "1.3.0")]);
-    assert_eq!(drift.seen_version, "1.4.0");
+    assert_eq!(drift.adopted_versions, vec![adoption("package.json", "1.4.0")]);
+    assert_eq!(drift.seen_version, "1.5.0");
     assert_eq!(drift.changelog_path, "CHANGELOG.md");
     let heading = OWN_CHANGELOG
         .lines()
@@ -603,7 +603,7 @@ fn our_own_changelog_confirms_and_flags_our_own_release() {
     assert_eq!(outcome.review_candidate_ids.len(), 1, "one derived candidate, D11 decides");
     let candidate = &candidates_in(&store, &scope)[0];
     assert_eq!(
-        candidate.3, "version_drift mnemora-quipu 1.3.0→1.4.0",
+        candidate.3, "version_drift mnemora-quipu 1.4.0→1.5.0",
         "the reason names the adopted and the seen release"
     );
 }
