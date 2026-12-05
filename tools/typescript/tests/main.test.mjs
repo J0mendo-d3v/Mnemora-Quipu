@@ -40,6 +40,7 @@ const TOOL_NAMES = [
   "quipu_sync",
   "quipu_status",
   "quipu_lifecycle",
+  "quipu_incident",
 ];
 
 // D24: coalesced refreshes, window >= 250ms. Tests wait one window + slack.
@@ -189,7 +190,7 @@ function boot(t, handler = routes) {
   return { host, calls };
 }
 
-test("(1) registers the twelve quipu tools with compact JSON schemas and a byte budget", () => {
+test("(1) registers the thirteen quipu tools with compact JSON schemas and a byte budget", () => {
   const { host } = boot();
   assert.deepEqual([...host.tools.keys()], TOOL_NAMES);
 
@@ -1442,4 +1443,121 @@ test("(42) a stopped daemon is the one offline failure; a missing argument is no
   assert.equal(stopped.details.ok, false);
   assert.equal(stopped.details.offline, true);
   assert.equal(stopped.content[0].text, "offline: fetch failed", "the preserve pin: transport down stays offline");
+});
+
+// v1.5.x T3 [S4]: `quipu_incident` — the thirteenth tool, and the only one that
+// files PRODUCT feedback rather than graph knowledge. The human reports what
+// failed, was missing or was confusing; the agent adds the session context the
+// CLI cannot see (the tool that failed, the query that answered nothing) and
+// nothing else. D15-safe by instruction: the tool files what the human asked to
+// file, never on its own initiative.
+
+/** `POST /incident` exactly as the daemon answers it (crates/daemon/src/api.rs). */
+function incidentRoutes(url, init) {
+  const { pathname } = new URL(url);
+  if (pathname !== "/incident") return routes(url, init);
+  return jsonResponse({
+    scope: "mnemora-quipu@0a1b2c3d",
+    incident: {
+      id: 7,
+      category: "gap",
+      status: "open",
+      text: "the CLI never told me which scope my search used",
+      context_json: {
+        tool: "quipu_search",
+        query: "pending reviews by kind",
+        scope: "mnemora-quipu@0a1b2c3d",
+      },
+      created_at: "2026-12-05T10:00:00.000Z",
+    },
+  });
+}
+
+test("(43) quipu_incident files the human's report with the session context it can see", async (t) => {
+  const { host, calls } = boot(t, incidentRoutes);
+  const incident = host.tools.get("quipu_incident");
+
+  const result = await incident.execute(
+    "call-incident",
+    {
+      text: "the CLI never told me which scope my search used",
+      category: "gap",
+      tool: "quipu_search",
+      query: "pending reviews by kind",
+    },
+    undefined,
+    undefined,
+    host.ctx,
+  );
+
+  assert.equal(calls.at(-1).method, "POST");
+  assert.equal(new URL(calls.at(-1).url).pathname, "/incident");
+  assert.deepEqual(JSON.parse(calls.at(-1).body), {
+    text: "the CLI never told me which scope my search used",
+    category: "gap",
+    context: { tool: "quipu_search", query: "pending reviews by kind" },
+  });
+
+  assert.equal(result.details.ok, true);
+  assert.equal(result.details.data.incident.id, 7, "the daemon's stored row is the answer");
+  assert.equal(result.details.data.incident.status, "open");
+  assert.match(result.content[0].text, /"id":7/);
+  assert.equal(
+    result.content[0].text,
+    JSON.stringify(result.details.data),
+    "the row is the tool's text body",
+  );
+
+  // The one instruction that makes this tool D15-safe lives in the description
+  // the host shows the agent.
+  assert.match(incident.description, /human/i);
+  assert.match(incident.description, /never on your own initiative/i);
+
+  // A filing with no tool and no query carries no context: the daemon stores
+  // the absence, it does not invent a shape.
+  const bare = await incident.execute(
+    "call-incident-bare",
+    { text: "reference docs were missing" },
+    undefined,
+    undefined,
+    host.ctx,
+  );
+  const body = JSON.parse(calls.at(-1).body);
+  assert.deepEqual(body.context, {}, "nothing to attach stays empty");
+  assert.equal(body.category, undefined, "the category default belongs to the daemon, once");
+  assert.equal(bare.details.ok, true);
+});
+
+test("(44) an unknown category keeps the daemon's own message, never offline", async (t) => {
+  const { host } = boot(t, (url, init) => {
+    if (new URL(url).pathname === "/incident") {
+      return jsonResponse({ error: "category must be one of bug|gap|confusion|perf, got \"wish\"" }, 400);
+    }
+    return routes(url, init);
+  });
+
+  const result = await host.tools
+    .get("quipu_incident")
+    .execute("call-incident-wish", { text: "it broke", category: "wish" }, undefined, undefined, host.ctx);
+
+  assert.equal(result.details.ok, false);
+  assert.equal(result.details.offline, false);
+  assert.equal(result.details.status, 400);
+  assert.equal(
+    result.content[0].text,
+    "category must be one of bug|gap|confusion|perf, got \"wish\" (HTTP 400 /incident)",
+    "the daemon validates the category; the tool never invents a second rule",
+  );
+});
+
+test("(45) a stopped daemon is the one offline failure when filing an incident", async (t) => {
+  const { host } = boot(t, offlineFetch);
+
+  const result = await host.tools
+    .get("quipu_incident")
+    .execute("call-incident-down", { text: "it broke" }, undefined, undefined, host.ctx);
+
+  assert.equal(result.details.ok, false);
+  assert.equal(result.details.offline, true);
+  assert.equal(result.content[0].text, "offline: fetch failed");
 });

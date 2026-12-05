@@ -505,6 +505,24 @@ impl Store {
         Ok(value)
     }
 
+    /// Write channel for the incident ledger (migration 016): same `BEGIN
+    /// IMMEDIATE` / one-writer discipline as [`Store::write`], carrying the
+    /// ledger's typed domain error ([`crate::incidents::IncidentError`]) so a
+    /// refused filing (an unknown category, an empty text) and a refused
+    /// transition (an id that is not a waiting incident of this scope) survive
+    /// the transaction boundary as themselves instead of as a SQLite failure.
+    pub fn write_incidents<T>(
+        &self,
+        f: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T, crate::incidents::IncidentError>,
+    ) -> Result<T, crate::incidents::IncidentError> {
+        let _access = AccessGuard::enter()?;
+        let mut conn = self.connection()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let value = f(&tx)?;
+        tx.commit()?;
+        Ok(value)
+    }
+
     /// Write channel for the cold invalidation archive (migration 013): same
     /// `BEGIN IMMEDIATE` / one-writer discipline as [`Store::write`], carrying
     /// the archive's typed domain error ([`archive::ArchiveError`]) so a

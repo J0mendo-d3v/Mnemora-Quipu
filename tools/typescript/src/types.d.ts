@@ -54,6 +54,8 @@ export interface Endpoints {
   graphQuery: string;
   sync: string;
   review: string;
+  /** POST /incident — the human's report of what failed in their own workflow. */
+  incident: string;
   status: string;
   /** GET /doctor — the heavy self-diagnosis; fetched on demand only. */
   doctor: string;
@@ -69,8 +71,18 @@ export interface Totals {
   edges: number;
   sources?: number;
   pending_reviews?: number;
-  /** S13 queue composition: pending candidates counted by kind; `{}` when nothing waits, never absent. */
+  /**
+   * S13 queue composition: pending candidates counted by kind; `{}` when nothing
+   * waits, never absent. Waiting incidents ride the same map under the
+   * `incident` kind (round v1.5.x), so this is the whole queue's composition
+   * while `pending_reviews` keeps counting the typed candidates alone.
+   */
   pending_reviews_by_kind?: Record<string, number>;
+  /**
+   * v1.5.x T4: waiting incidents per category, always the full frozen vocabulary
+   * (`bug|gap|confusion|perf`, zeros included), so the shape is stable.
+   */
+  incidents_open?: Record<string, number>;
 }
 
 /**
@@ -222,6 +234,23 @@ export interface ReviewPayload {
   rows?: Array<{ id: number; kind: string; status: string; label?: string }>;
 }
 
+/**
+ * POST /incident — the stored incident (round v1.5.x, `engine::incidents::Incident`
+ * plus the scope it was filed in). `context_json` is the parsed object the
+ * filing carried (tool, query, scope) or `null` when it carried none.
+ */
+export interface IncidentPayload {
+  scope: string;
+  incident: {
+    id: number;
+    category: "bug" | "gap" | "confusion" | "perf";
+    status: "open" | "triaged" | "resolved" | "dismissed";
+    text: string;
+    context_json: { tool?: string; query?: string; scope?: string } | null;
+    created_at: string;
+  };
+}
+
 /** GET /status — daemon health and scope info. */
 export interface StatusPayload {
   daemon?: string;
@@ -278,6 +307,8 @@ export interface DaemonClient {
   graphQuery(query: Record<string, unknown>): Promise<DaemonResult<GraphQueryPayload>>;
   sync(body: Record<string, unknown>): Promise<DaemonResult<SyncPayload>>;
   review(body: Record<string, unknown>): Promise<DaemonResult<ReviewPayload>>;
+  /** POST /incident — file the human's report; the daemon defaults the category and echoes the row. */
+  incident(body: Record<string, unknown>): Promise<DaemonResult<IncidentPayload>>;
   /** Snapshot of the tracked health for the footer chip and widget. */
   health(): HealthSnapshot;
   status(query?: Record<string, unknown>): Promise<DaemonResult<StatusPayload>>;

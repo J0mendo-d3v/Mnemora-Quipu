@@ -260,6 +260,7 @@ pub fn route(request: &Request, state: &DaemonState) -> Response {
         "/graph/query" => method(request, "GET").and_then(|()| graph_query(request, state)),
         "/sync" => method(request, "POST").and_then(|()| sync(request, state)),
         "/review" => method(request, "POST").and_then(|()| review(request, state)),
+        "/incident" => method(request, "POST").and_then(|()| incident(request, state)),
         "/status" => method(request, "GET").and_then(|()| status(request, state)),
         "/scope" => method(request, "GET").and_then(|()| scope_of_root(request)),
         "/decisions" => method(request, "GET").and_then(|()| decisions(request, state)),
@@ -321,6 +322,7 @@ const ENDPOINT_KEYS: &[&str] = &[
     "/graph/query",
     "/sync",
     "/review",
+    "/incident",
     "/status",
     "/scope",
     "/decisions",
@@ -649,6 +651,29 @@ fn summary(request: &Request, state: &DaemonState) -> Result<Value, ApiError> {
             }
         }
 
+        // The incident ledger joins that same queue (round v1.5.x, T1 [S2,S5]):
+        // one read of the ledger serves both numbers below, so the queue total
+        // and the per-category breakdown can never disagree. `open` and `triaged`
+        // rows both wait; a resolved or dismissed one leaves both. ADDITIVE by
+        // contract: the typed candidate kinds keep their entries byte for byte.
+        let waiting_by_category = engine::incidents::waiting_by_category(tx, &canonical)?;
+        let waiting_incidents: i64 = waiting_by_category.iter().map(|(_, count)| *count).sum();
+        if waiting_incidents > 0 {
+            pending_reviews_by_kind.insert("incident".to_owned(), json!(waiting_incidents));
+        }
+        // The breakdown is always the full frozen vocabulary, zeros included, so
+        // a caller reads a stable shape instead of a map whose keys depend on
+        // what happens to wait today.
+        let mut incidents_open = serde_json::Map::new();
+        for category in engine::incidents::CATEGORIES {
+            let waiting = waiting_by_category
+                .iter()
+                .find(|(name, _)| name == category)
+                .map(|(_, count)| *count)
+                .unwrap_or(0);
+            incidents_open.insert(category.to_owned(), json!(waiting));
+        }
+
         let files: i64 = tx.query_row(
             "SELECT COUNT(*) FROM mq_files WHERE scope_id = ?1",
             params![&canonical],
@@ -716,6 +741,10 @@ fn summary(request: &Request, state: &DaemonState) -> Result<Value, ApiError> {
                 "stale_count": stale_count,
                 "pending_review": pending_review,
                 "pending_reviews_by_kind": pending_reviews_by_kind,
+                // v1.5.x T4: how many incidents wait, per category. The two
+                // queue scalars above keep meaning the typed candidates; the
+                // by-kind map is what composes the whole queue.
+                "incidents_open": incidents_open,
                 // T9 widget aliases (tools/typescript/src/widget.js).
                 "facts": facts_total,
                 "nodes": nodes,
@@ -828,6 +857,114 @@ fn status(request: &Request, state: &DaemonState) -> Result<Value, ApiError> {
     });
     state.record_usage(&scope, UsageKind::Status, &value);
     Ok(value)
+}
+
+// ---------------------------------------------------------------------------
+// POST /incident — the incident ledger's in-session entrance (T3 [S4])
+// ---------------------------------------------------------------------------
+
+/// `POST /incident` — the human's report, filed from inside a session.
+///
+/// The body is `{text, category?, context?, scope?}`. `text` is required and is
+/// what the human said failed, was missing or was confusing; `category` is the
+/// frozen vocabulary and is DEFAULTED BY THE ENGINE, which is why this handler
+/// forwards `None` instead of repeating a default of its own; and `context` is
+/// the one thing the CLI cannot see — the tool that failed and the query that
+/// answered nothing — carried as a JSON object whose values are redacted at the
+/// same write boundary (S3).
+///
+/// The answer is the stored row plus the scope it was filed in: the agent reads
+/// back the category, the status and the id the human may later `--resolve`. No
+/// network, no job, no second write: one `INSERT` inside the store's single
+/// writer, and a refusal (an unknown category, an empty text) writes nothing.
+fn incident(request: &Request, state: &DaemonState) -> Result<Value, ApiError> {
+    use engine::incidents::{CATEGORIES, IncidentContext, NewIncident};
+
+    let body = request.json().map_err(ApiError::BadRequest)?;
+    let scope = scope_for(request, Some(&body), state)?;
+    let text = body.get("text").and_then(Value::as_str).ok_or_else(|| {
+        ApiError::BadRequest(
+            "incident needs a text (what failed, was missing or was confusing)".to_owned(),
+        )
+    })?;
+    let category = match body.get("category") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(value)) => Some(value.as_str()),
+        Some(other) => {
+            return Err(ApiError::BadRequest(format!(
+                "category must be one of {}, got {}",
+                CATEGORIES.join("|"),
+                describe_json(other)
+            )));
+        }
+    };
+    // A context that names neither `tool` nor `query` is no context: the engine
+    // stores the absence instead of an empty object.
+    let context = match body.get("context") {
+        None | Some(Value::Null) => None,
+        Some(Value::Object(map)) => Some(IncidentContext {
+            tool: map.get("tool").and_then(Value::as_str),
+            query: map.get("query").and_then(Value::as_str),
+        }),
+        Some(other) => {
+            return Err(ApiError::BadRequest(format!(
+                "context must be an object with tool and/or query, got {}",
+                describe_json(other)
+            )));
+        }
+    };
+
+    let filed = state
+        .store
+        .write_incidents(|tx| {
+            engine::incidents::file_incident(
+                tx,
+                &scope,
+                &NewIncident {
+                    category,
+                    text,
+                    context,
+                },
+            )
+        })
+        .map_err(incident_error)?;
+
+    Ok(json!({
+        "scope": scope.to_string(),
+        "incident": incident_json(&filed),
+    }))
+}
+
+/// The stored incident as a payload: `context_json` is parsed back so a caller
+/// reads the object it supplied instead of a JSON string inside JSON (the value
+/// is this engine's own output, so the parse cannot surprise it).
+fn incident_json(row: &engine::incidents::Incident) -> Value {
+    let context = row
+        .context_json
+        .as_deref()
+        .map(|raw| serde_json::from_str::<Value>(raw).unwrap_or(Value::Null))
+        .unwrap_or(Value::Null);
+    json!({
+        "id": row.id,
+        "category": row.category,
+        "status": row.status,
+        "text": row.text,
+        "context_json": context,
+        "created_at": row.created_at,
+    })
+}
+
+/// Ledger rejections: every deterministic refusal is a `400` whose body says
+/// why, and only the store itself is a `500`.
+fn incident_error(error: engine::incidents::IncidentError) -> ApiError {
+    use engine::incidents::IncidentError;
+    let message = error.to_string();
+    match error {
+        IncidentError::Sqlite(_) | IncidentError::Store(_) => ApiError::Internal(message),
+        IncidentError::TextEmpty | IncidentError::UnknownCategory(_) => ApiError::BadRequest(message),
+        IncidentError::NotFound { .. } => ApiError::NotFound(message),
+        IncidentError::AlreadyClosed { .. } => ApiError::Conflict(message),
+    }
 }
 
 // ---------------------------------------------------------------------------

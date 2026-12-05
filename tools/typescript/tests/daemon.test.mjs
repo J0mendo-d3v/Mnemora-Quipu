@@ -55,6 +55,7 @@ test("summary returns the parsed payload with the documented endpoint map", asyn
     graphQuery: "/graph/query",
     sync: "/sync",
     review: "/review",
+    incident: "/incident",
     status: "/status",
     doctor: "/doctor",
     scope: "/scope",

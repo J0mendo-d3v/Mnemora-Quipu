@@ -1,4 +1,4 @@
-// MCP stdio server (D1/D20): the same twelve tools over JSON-RPC 2.0,
+// MCP stdio server (D1/D20): the same thirteen tools over JSON-RPC 2.0,
 // newline-delimited messages on stdin/stdout. No dependencies: the daemon
 // client and the tool registry are the only collaborators, so an external
 // agent sees exactly what the pi extension sees.

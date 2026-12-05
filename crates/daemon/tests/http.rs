@@ -63,6 +63,7 @@ fn summary_totals_shape_matches_the_frozen_contract() {
         "stale_count",
         "pending_review",
         "pending_reviews_by_kind",
+        "incidents_open",
         "facts",
         "nodes",
         "edges",

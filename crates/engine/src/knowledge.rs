@@ -528,6 +528,51 @@ pub fn normalize_node_name(raw: &str) -> String {
     out
 }
 
+/// The write-boundary redaction rule this engine shares between its writers
+/// (S3 of `odd/tasks/incident-ledger.md`; the contract `docs/engram-inventory.md`
+/// §3 records as E21): every declared-private span is replaced by
+/// `[REDACTED]` **before** a value is stored, and an unterminated `<private>`
+/// redacts the rest of the text (fail closed — what the caller marked private
+/// never leaks because the closing tag was forgotten).
+///
+/// It is deliberately the WHOLE rule: deterministic, no heuristics, no guess at
+/// what "looks like" a secret. A value the caller did not declare private is
+/// stored as typed (D8: a stored word is evidence, not an inference), which is
+/// also why the tags are matched case-insensitively but nothing else is.
+///
+/// One home, by design: the incident ledger applies it at its insert today, and
+/// the capture boundary applies the same function when that stage opens, so no
+/// adapter can be stricter or looser than the store itself.
+pub fn redact_declared_private(text: &str) -> String {
+    const OPEN: &str = "<private>";
+    const CLOSE: &str = "</private>";
+    const MARKER: &str = "[REDACTED]";
+
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = find_ascii_tag(rest, OPEN) {
+        out.push_str(&rest[..start]);
+        out.push_str(MARKER);
+        let after_open = &rest[start + OPEN.len()..];
+        let Some(end) = find_ascii_tag(after_open, CLOSE) else {
+            // No closing tag: everything after the opening one was declared
+            // private, so it is redacted rather than stored.
+            return out;
+        };
+        rest = &after_open[end + CLOSE.len()..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Byte offset of a lowercase-ASCII tag in `haystack`, matched
+/// case-insensitively. `to_ascii_lowercase` only rewrites ASCII bytes, so the
+/// lowercase copy keeps every byte offset of the original — the slice returned
+/// is always on a UTF-8 boundary of `haystack`.
+fn find_ascii_tag(haystack: &str, tag: &str) -> Option<usize> {
+    haystack.to_ascii_lowercase().find(tag)
+}
+
 /// Resolve-or-create the node for `node` following the identity precedence in
 /// the module docs; the winning existing row is updated in place (attrs only
 /// when provided) and normalized to `status = 'active'`.

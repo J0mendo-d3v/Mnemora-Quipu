@@ -41,6 +41,16 @@
 //!   affected fact — one write transaction, no LLM, no job, no watcher. The
 //!   summary line names the count, the affected fact ids and the commit; a
 //!   replay of the same commit queues nothing new.
+//! - `incident [\"text\" [--category bug|gap|confusion|perf]] [--data-dir DIR]` —
+//!   the first-party incident ledger (round v1.5.x, T2 [S4]): the human records
+//!   what failed, was missing or was confusing in their OWN workflow, so the
+//!   product's developer can improve it. Deliberate by construction — nothing is
+//!   captured automatically and nothing is sent anywhere (not telemetry): one
+//!   local row in the user's own database. `--list` prints the waiting incidents
+//!   (id, category, when it was filed, truncated text), and `--resolve <id>` /
+//!   `--dismiss <id>` close one; the category is echoed back, a declared-private
+//!   span is stored as `[REDACTED]`, and an id that is not a waiting incident of
+//!   this scope is refused by id with the remedy named.
 //! - `doctor [--data-dir DIR] [--json]` — the same diagnostic payload as
 //!   `GET /doctor`; exit 0 when no check fails, 1 otherwise.
 //! - `service [--port N] [--bind ADDR] [--data-dir DIR] [--log-level L]
@@ -478,6 +488,9 @@ fn usage() -> &'static str {
      \x20 mnemora bind-scope --show <scope> [--data-dir DIR]\n\
      \x20 mnemora doctor [--data-dir DIR] [--json]\n\
      \x20 mnemora hook commit [--root DIR] [--data-dir DIR]\n\
+     \x20 mnemora incident \"text\" [--category bug|gap|confusion|perf] [--data-dir DIR]\n\
+     \x20 mnemora incident --list [--data-dir DIR]\n\
+     \x20 mnemora incident --resolve <id>|--dismiss <id> [--data-dir DIR]\n\
      \x20 mnemora service [--port N] [--bind ADDR] [--data-dir DIR] [--log-level LEVEL] [--unit-path FILE]\n\
      \x20 mnemora service start|stop [--port N] [--bind ADDR] [--data-dir DIR] [--log-level LEVEL]\n\
      \x20 mnemora install [--port N] [--bind ADDR] [--data-dir DIR] [--log-level LEVEL] [--check]\n\
@@ -509,6 +522,15 @@ fn usage() -> &'static str {
      \x20                 conventions); no job is enqueued or executed\n\
      \x20 nothing watches the filesystem: mnemora hook commit runs only when it is\n\
      \x20 invoked (e.g. from a git post-commit hook)\n\
+     incident (your own record of what failed, was missing or was confusing):\n\
+     \x20 \"text\"          what happened, in your words (one quoted argument)\n\
+     \x20 --category C    bug|gap|confusion|perf (default bug; printed back)\n\
+     \x20 --list          print the waiting incidents: id, category, filed at, text\n\
+     \x20 --resolve ID    close incident ID as resolved\n\
+     \x20 --dismiss ID    close incident ID as dismissed\n\
+     \x20 text marked <private>...</private> is stored as [REDACTED]; nothing is sent\n\
+     \x20 anywhere (no telemetry, no auto-capture): the ledger is local rows in your\n\
+     \x20 own database, and closing an incident keeps its text\n\
      service (systemd --user):\n\
      \x20 no verb         print the unit; redirect it into ~/.config/systemd/user/mnemora.service\n\
      \x20 start|stop      print the systemctl --user lines that install/remove that unit\n\
@@ -614,6 +636,7 @@ fn dispatch(args: Vec<String>) -> Result<i32, String> {
         Some("bind-scope") => cmd_bind_scope(&args[1..]),
         Some("doctor") => cmd_doctor(parse_flags(&args[1..])?),
         Some("hook") => cmd_hook(&args[1..]),
+        Some("incident") => cmd_incident(&args[1..]),
         Some("service") => cmd_service(&args[1..]),
         Some("install") => install::install(&args[1..]),
         Some("--version") | Some("-V") | Some("version") => {
@@ -1610,6 +1633,237 @@ fn cmd_hook(args: &[String]) -> Result<i32, String> {
     );
     println!("{HOOK_PLACEMENT_NOTE}");
     Ok(0)
+}
+
+/// Printed once when the redaction gate rewrote what was typed: the human reads
+/// what was stored, not what they sent (S3).
+const INCIDENT_REDACTION_NOTE: &str =
+    "note: declared-private spans are stored as [REDACTED]";
+
+/// `--list` preview length, in characters: the ledger's text is unbounded, the
+/// listing is not.
+const INCIDENT_PREVIEW_CHARS: usize = 80;
+
+/// What `mnemora incident` was asked to do — the three modes the surface names.
+enum IncidentMode {
+    /// File the human's text (their words, one quoted argument).
+    File(String),
+    /// Print what waits.
+    List,
+    /// Close one incident with the human's decision.
+    Close(i64, engine::incidents::Resolution),
+}
+
+/// `incident`'s own options, split out of the shared parser: `--category` and
+/// `--resolve`/`--dismiss` take a value and `--list` is a switch, while every
+/// other argument (notably `--data-dir`) is left to [`parse_args`] untouched.
+///
+/// The split is deliberate: these four names are this command's surface, so
+/// teaching the SHARED parser about them would let `mnemora ps --list` parse as a
+/// valid run of a command that has no queue. Same shape as [`take_root_flag`].
+fn take_incident_flags(
+    args: &[String],
+) -> Result<(BTreeMap<String, String>, Vec<String>), String> {
+    let mut flags = BTreeMap::new();
+    let mut rest = Vec::with_capacity(args.len());
+    let mut index = 0;
+    while index < args.len() {
+        let arg = &args[index];
+        let (name, inline) = match arg.split_once('=') {
+            Some((name, value)) if name.starts_with("--") => (name.to_owned(), Some(value.to_owned())),
+            _ => (arg.clone(), None),
+        };
+        match name.as_str() {
+            "--category" | "--resolve" | "--dismiss" => {
+                let value = match inline {
+                    Some(value) => value,
+                    None => {
+                        index += 1;
+                        args.get(index)
+                            .cloned()
+                            .ok_or_else(|| format!("{name} needs a value"))?
+                    }
+                };
+                flags.insert(name, value);
+            }
+            "--list" => {
+                flags.insert("list".to_owned(), "1".to_owned());
+            }
+            _ => rest.push(arg.clone()),
+        }
+        index += 1;
+    }
+    Ok((flags, rest))
+}
+
+/// Which mode the arguments name, and the value that mode needs.
+///
+/// One mode per run: two modes, a mode with a stray positional, a category in a
+/// mode that files nothing, and an id that is not a positive number are all
+/// refused with the remedy named (R2).
+fn incident_mode(
+    flags: &BTreeMap<String, String>,
+    positionals: &[String],
+) -> Result<IncidentMode, String> {
+    let list = flags.contains_key("list");
+    let resolve = flags.get("--resolve");
+    let dismiss = flags.get("--dismiss");
+    let modes = usize::from(list) + usize::from(resolve.is_some()) + usize::from(dismiss.is_some());
+    if modes > 1 {
+        return Err(
+            "incident takes one mode: \"text\", --list, --resolve <id> or --dismiss <id> (see mnemora --help)"
+                .to_owned(),
+        );
+    }
+    if modes == 1 {
+        if flags.contains_key("--category") {
+            return Err(
+                "incident: --category applies only when filing an incident (pass the text)"
+                    .to_owned(),
+            );
+        }
+        if let Some(extra) = positionals.first() {
+            return Err(format!(
+                "unexpected extra argument {extra:?} (see mnemora --help)"
+            ));
+        }
+        if list {
+            return Ok(IncidentMode::List);
+        }
+        let (raw, resolution) = match (resolve, dismiss) {
+            (Some(raw), _) => (raw, engine::incidents::Resolution::Resolved),
+            (_, Some(raw)) => (raw, engine::incidents::Resolution::Dismissed),
+            _ => unreachable!("a mode was named"),
+        };
+        let id = raw
+            .parse::<i64>()
+            .ok()
+            .filter(|id| *id > 0)
+            .ok_or_else(|| format!("incident id must be a positive number, got {raw:?}"))?;
+        return Ok(IncidentMode::Close(id, resolution));
+    }
+    match positionals {
+        [text] => {
+            if text.trim().is_empty() {
+                return Err(
+                    "incident needs a non-empty text — quote what failed, was missing or was \
+                     confusing: mnemora incident \"search returned nothing\""
+                        .to_owned(),
+                );
+            }
+            Ok(IncidentMode::File(text.clone()))
+        }
+        [] => Err(
+            "incident needs a text, --list, --resolve <id> or --dismiss <id> (see mnemora --help)"
+                .to_owned(),
+        ),
+        [_, extra, ..] => Err(format!(
+            "unexpected extra argument {extra:?}; quote the whole text as one argument (see mnemora --help)"
+        )),
+    }
+}
+
+/// The `--list` line of one incident: id, category, filing instant and the text
+/// cut to [`INCIDENT_PREVIEW_CHARS`] characters (`…` marks the cut, so a short
+/// text is never mistaken for a truncated one).
+fn incident_line(row: &engine::incidents::Incident) -> String {
+    let mut preview: String = row.text.chars().take(INCIDENT_PREVIEW_CHARS).collect();
+    if row.text.chars().count() > INCIDENT_PREVIEW_CHARS {
+        preview.push('…');
+    }
+    format!(
+        "incident {}: {} · {} · {preview}",
+        row.id, row.category, row.created_at
+    )
+}
+
+/// `mnemora incident` — the first-party incident ledger (round v1.5.x, T2 [S4]).
+///
+/// The human's own record of what failed, was missing or was confusing in THEIR
+/// daily workflow: recorded deliberately, stored locally, never sent anywhere.
+/// The scope resolves from the cwd with the same fail-closed cascade every
+/// command uses (D10), the write rides the store's single writer (D18), and the
+/// daemon may be running — like `hook commit`, this needs no `mnemora stop`.
+fn cmd_incident(args: &[String]) -> Result<i32, String> {
+    let (incident_flags, rest) = take_incident_flags(args)?;
+    let (flags, positionals) = parse_args(&rest)?;
+    let paths = paths_for(data_dir_flag(&flags)?);
+    let mode = incident_mode(&incident_flags, &positionals)?;
+
+    require_installed_db(
+        &paths.db_path,
+        match mode {
+            IncidentMode::File(_) => "record incidents in",
+            _ => "read incidents from",
+        },
+    )?;
+    let cwd = std::env::current_dir().map_err(|error| format!("cannot read cwd: {error}"))?;
+    let scope = engine::scope::resolve(&cwd, &ConfigBindings::load(), None).map_err(|error| {
+        format!(
+            "cannot resolve the canonical scope of {}: {error}",
+            cwd.display()
+        )
+    })?;
+    let store = Store::open(&paths.db_path)
+        .map_err(|error| format!("cannot open {}: {error}", paths.db_path.display()))?;
+
+    match mode {
+        IncidentMode::File(text) => {
+            let category = incident_flags.get("--category").map(String::as_str);
+            let filed = store
+                .write_incidents(|tx| {
+                    engine::incidents::file_incident(
+                        tx,
+                        &scope,
+                        &engine::incidents::NewIncident {
+                            category,
+                            text: &text,
+                            context: None,
+                        },
+                    )
+                })
+                .map_err(|error| error.to_string())?;
+            println!(
+                "incident {} filed: category {}, status {}",
+                filed.id, filed.category, filed.status
+            );
+            // Honesty about the gate: the human reads that the stored text is not
+            // byte-identical to what they typed, instead of discovering it later.
+            if filed.text != text.trim() {
+                println!("{INCIDENT_REDACTION_NOTE}");
+            }
+            Ok(0)
+        }
+        IncidentMode::List => {
+            let waiting = store
+                .read(|conn| engine::incidents::waiting_incidents(conn, &scope))
+                .map_err(|error| format!("cannot read the incidents of {scope}: {error}"))?;
+            if waiting.is_empty() {
+                println!("no incidents waiting");
+            }
+            for row in &waiting {
+                println!("{}", incident_line(row));
+            }
+            Ok(0)
+        }
+        IncidentMode::Close(id, resolution) => {
+            let closed = store
+                .write_incidents(|tx| {
+                    engine::incidents::resolve_incident(tx, &scope, id, resolution)
+                })
+                .map_err(|error| match error {
+                    // R2: the refusal names the id and where the waiting ones are
+                    // listed, so the reader's next step is in the message.
+                    engine::incidents::IncidentError::NotFound { .. }
+                    | engine::incidents::IncidentError::AlreadyClosed { .. } => {
+                        format!("{error} (mnemora incident --list lists the waiting ones)")
+                    }
+                    other => other.to_string(),
+                })?;
+            println!("incident {} {}", closed.id, closed.status);
+            Ok(0)
+        }
+    }
 }
 
 /// SIGTERM/SIGINT → graceful shutdown (pidfile removal, bounded drain).

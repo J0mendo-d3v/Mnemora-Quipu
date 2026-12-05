@@ -15,7 +15,7 @@
 //!   installing it would replace a working store with one the daemon cannot
 //!   use.
 //! - The canonical list is the migrated schema of this binary (migrations
-//!   001–015, FTS5 virtual tables included); `canonical_table_list_matches_the
+//!   001–016, FTS5 virtual tables included); `canonical_table_list_matches_the
 //!   _migrated_schema` in `tests/backup.rs` keeps it honest, so a migration
 //!   that adds a table cannot leave verification silently weaker.
 
@@ -41,11 +41,16 @@ use rusqlite::{OpenFlags, params};
 /// the only measurement of the reading surfaces added after v1 (`/entity`), so a
 /// copy that lost it would verify only to report a brain that served nothing.
 ///
+/// The incident ledger (migration 016) is listed for the same reason: a copy
+/// that lost it would restore a brain whose filed incidents — the user's own
+/// record of what failed — are gone, and "no incident was ever filed" is not a
+/// statement a restore may invent.
+///
 /// FTS shadow tables (`*_data`, `*_idx`, `*_docsize`, `*_config`) and
 /// `sqlite_sequence` are deliberately absent: SQLite owns and recreates them,
 /// and a copy that lost one is caught by the integrity check instead of a
 /// name-by-name comparison.
-pub const CANONICAL_TABLES: [&str; 30] = [
+pub const CANONICAL_TABLES: [&str; 31] = [
     "mq_schema_migrations",
     "mq_scopes",
     "mq_nodes",
@@ -76,6 +81,7 @@ pub const CANONICAL_TABLES: [&str; 30] = [
     "mq_access_log_archive",
     "mq_entity_cooccurrence",
     "mq_usage_free",
+    "mq_incidents",
 ];
 
 #[derive(Debug, thiserror::Error)]

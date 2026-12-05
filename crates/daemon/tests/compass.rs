@@ -100,6 +100,7 @@ fn summary_adds_the_compass_key_and_keeps_the_totals_shape() {
         "stale_count",
         "pending_review",
         "pending_reviews_by_kind",
+        "incidents_open",
         "facts",
         "nodes",
         "edges",

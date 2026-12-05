@@ -54,6 +54,9 @@ pending-review queue by kind and the release-notes counter, and nothing a human 
 watermark serves the same bytes again. `?compass=full` forces a full refresh. The key is **additive** — the `totals`
 block keeps its shape — and the artifact's own `bytes` are part of the payload the usage counter counts (D28-P5).
 `[compass] enabled = false` (§11) serves `{"enabled": false}` and materializes nothing.
+`totals.incidents_open` counts the waiting incidents per category (`bug`, `gap`, `confusion`, `perf`, zeros
+included) and `totals.pending_reviews_by_kind.incident` counts them beside the typed review kinds, so one queue
+composition covers both — the ledger, and how to file/triage/resolve one, is §12.
 `/doctor` is `{ok, scope, checks:[{name,status,detail}]}` over nine checks: `db_integrity`, `migrations`,
 `stale_lock`, `orphan_refs`, `stuck_jobs`, `changelog_parse`, `engram`, `context7`, `disk`. `/metrics?since=<rfc3339>`
 returns
@@ -477,3 +480,65 @@ watermark takes the cheap delta arm instead — the watermark is what the artifa
 that window entirely and leaves the artifact refreshed by delta plus the two other named reasons
 (`schema_version_changed` after an upgrade, `forced_refresh` on `?compass=full`). An edit takes effect on the next
 `/summary` read: nothing is cached outside the store.
+
+## 12. Incident workflow: record → triage → resolve
+
+Mnemora has a first-party incident ledger: **your** record of what failed, what was missing and what was confusing in
+your own daily workflow, so the product's developer can improve it. It is not telemetry and not auto-capture — nothing
+is recorded unless you record it, and nothing leaves the machine: an incident is one local row in your own database
+(migration 016, `mq_incidents`).
+
+**Record.** One command, and the category is printed back:
+
+```bash
+./target/debug/mnemora incident "quipu_search returned zero rows for a fact I captured an hour before" --category bug
+# → incident 1 filed: category bug, status open
+./target/debug/mnemora incident "no command told me which scope my search used"
+# → incident 2 filed: category bug, status open        (--category defaults to bug)
+```
+
+Categories: `bug` (something failed), `gap` (something was missing), `confusion` (something was unclear), `perf`
+(something was slow). The scope resolves from the cwd with the same fail-closed cascade every command uses (§9), the
+write rides the store's single writer, and the daemon may be running — like `hook commit` it needs no `mnemora stop`.
+Text marked `<private>...</private>` is stored as `[REDACTED]`, and the command says so when it had to
+(`note: declared-private spans are stored as [REDACTED]`); an unclosed `<private>` redacts the rest of the text (fail
+closed). Nothing else is rewritten: the ledger stores what you typed, redacted rather than refused.
+
+From inside a session, `quipu_incident` files the same row. It exists for the one thing the CLI cannot see: the agent
+attaches the session context (`{"tool":"quipu_search","query":"pending reviews by kind"}`, stored with the scope it was
+filed in) as `context_json`. It is human-triggered only — the agent registers what you ask it to register, never on
+its own initiative (D15), and the tool description says so.
+
+**Triage.** The waiting queue, one line per incident:
+
+```bash
+./target/debug/mnemora incident --list
+# → incident 1: bug · 2026-12-05T10:00:00.000Z · quipu_search returned zero rows for a fact I captured an hour…
+# → incident 2: bug · 2026-12-05T10:04:11.000Z · no command told me which scope my search used
+```
+
+`--list` prints what waits in filing order — `open`, plus `triaged` if a row was acknowledged (no shipped command sets
+`triaged`: it is schema vocabulary for a later surface, and an acknowledged incident is still in the queue) — with the
+text cut at 80 characters, `…` marking the cut. Nothing waits answers `no incidents waiting`. The same queue is
+readable from `/summary`: `totals.pending_reviews_by_kind.incident` counts it beside the typed review kinds and
+`totals.incidents_open` breaks it down per category (`{"bug":2,"gap":0,"confusion":0,"perf":0}`, always the full
+vocabulary so the shape is stable). The two queue scalars — `pending_review` and the widget alias `pending_reviews` —
+keep counting the typed candidates alone: the by-kind map is what composes the whole queue, which is why a waiting
+incident inflates the map and not those scalars. `quipu_brief` is the same `/summary` payload, so it carries both keys
+without a second projection.
+
+**Resolve.** One decision per incident:
+
+```bash
+./target/debug/mnemora incident --resolve 1   # → incident 1 resolved
+./target/debug/mnemora incident --dismiss 2   # → incident 2 dismissed
+```
+
+Both leave the queue and both counts, and neither deletes the row: the text, the category, the context and the filing
+instant stay readable. Neither is repeatable — a second `--resolve 1` is refused with
+`incident 1 is already resolved (mnemora incident --list lists the waiting ones)` — and an id that is not a waiting
+incident of your scope is refused by id with the same remedy. Status moves only here: the table carries no trigger and
+nothing promotes a row automatically.
+
+**Out of scope for this round (S5).** Exporting an incident to a GitHub issue. The ledger comes first; distribution is
+a later decision with its own round, so no incident is ever sent anywhere by this build.

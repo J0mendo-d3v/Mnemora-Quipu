@@ -409,6 +409,16 @@ fn project(
             pending_reviews_by_kind.insert(kind, json!(pending));
         }
     }
+    // The incident ledger is part of the same queue (round v1.5.x, T1 [S2,S5]):
+    // waiting incidents are counted under the `incident` kind here too, so the
+    // artifact and the live `/summary` that served it never disagree about the
+    // queue's composition. Like every count in this document it describes the
+    // scope at materialization time; the artifact is a refreshed projection, not
+    // a live read.
+    let waiting_incidents = crate::incidents::waiting_count(conn, canonical)?;
+    if waiting_incidents > 0 {
+        pending_reviews_by_kind.insert("incident".to_owned(), json!(waiting_incidents));
+    }
     let watermark: Option<String> = conn.query_row(
         "SELECT MAX(updated_at) FROM mq_facts WHERE scope_id = ?1",
         params![scope_row],

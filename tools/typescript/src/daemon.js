@@ -44,6 +44,7 @@ export const ENDPOINTS = Object.freeze({
   graphQuery: "/graph/query",
   sync: "/sync",
   review: "/review",
+  incident: "/incident",
   status: "/status",
   doctor: "/doctor",
   scope: "/scope",
@@ -70,6 +71,7 @@ const SCOPED_PATHS = Object.freeze([
   ENDPOINTS.graphQuery,
   ENDPOINTS.sync,
   ENDPOINTS.review,
+  ENDPOINTS.incident,
   ENDPOINTS.status,
   ENDPOINTS.decisions,
 ]);
@@ -324,6 +326,13 @@ export function createDaemonClient(options = {}) {
     sync: (body) => request("POST", ENDPOINTS.sync, { body, timeoutMs: syncTimeoutMs }),
     /** POST /review — typed review candidates and lifecycle transitions (D11/D27-PA7). */
     review: (body) => request("POST", ENDPOINTS.review, { body }),
+    /**
+     * POST /incident — the human's report of what failed, was missing or was
+     * confusing in their own workflow (round v1.5.x, S4). The daemon defaults the
+     * category and always answers the stored row, so the tool never keeps a
+     * second default or a second idea of the shape.
+     */
+    incident: (body) => request("POST", ENDPOINTS.incident, { body }),
     /** GET /status — daemon health/scope/model info; also the routine health probe. */
     status,
     /** GET /doctor — the heavy self-diagnosis; fetched on demand only. */

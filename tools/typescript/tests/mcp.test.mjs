@@ -26,6 +26,7 @@ const TOOL_NAMES = [
   "quipu_sync",
   "quipu_status",
   "quipu_lifecycle",
+  "quipu_incident",
 ];
 
 const CAPTURE_FIXTURE = {
@@ -63,7 +64,7 @@ test("notifications/initialized produces no response frame", (t) => {
   assert.equal(server.handle({ jsonrpc: "2.0", method: "notifications/initialized" }), null);
 });
 
-test("tools/list exposes the same twelve tools with JSON schemas", (t) => {
+test("tools/list exposes the same thirteen tools with JSON schemas", (t) => {
   const server = boot(t);
   const response = server.handle({ jsonrpc: "2.0", id: 2, method: "tools/list" });
   const names = response.result.tools.map((tool) => tool.name);

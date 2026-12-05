@@ -82,6 +82,14 @@
 //! read by `GET /entity/<id>/partners`. It is an exploration structure, never a
 //! ranking input — [`query`] does not read it, and the HSI-022-shape test pins a
 //! byte-identical recall page with the table populated.
+//!
+//! v1.5.x (round `incident-ledger` [S1,S2,S3]) adds [`incidents`]: the
+//! first-party incident ledger (migration 016). A user files what failed, was
+//! missing or was confusing in their OWN workflow; the row is local, the
+//! category and lifecycle are closed vocabularies, the redaction gate
+//! ([`knowledge::redact_declared_private`]) runs before the insert, and status
+//! moves only through the explicit transition. Waiting incidents are counted as
+//! the `incident` review-queue kind, so the developer reads one queue.
 
 pub mod changelog;
 pub mod codegraph;
@@ -89,6 +97,7 @@ pub mod compass;
 pub mod engram_reader;
 pub mod gitmeta;
 pub mod hook;
+pub mod incidents;
 pub mod knowledge;
 pub mod query;
 pub mod registry;

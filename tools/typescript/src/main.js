@@ -2,7 +2,7 @@
 //
 // What this file registers (all through the public `ExtensionAPI`, never by
 // patching the harness — D9/D21):
-//   • 12 quipu_* tools (tools.js) against one daemon HTTP client (daemon.js)
+//   • 13 quipu_* tools (tools.js) against one daemon HTTP client (daemon.js)
 //   • session_start  → resolve this project's canonical scope once (GET
 //                      /scope?root=<cwd>) so every quipu_* request names it,
 //                      fetch /summary, set the footer status and show the

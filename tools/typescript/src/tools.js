@@ -1,4 +1,4 @@
-// The twelve quipu tools (docs/plan.md §5, D28-P3 minimal surface).
+// The thirteen quipu tools (docs/plan.md §5, D28-P3 minimal surface).
 //
 // Every reading tool previews first (ids + totals) and leaves detail to a
 // second call (D28-P1); budgeted tools advertise the D28-P5 byte ceiling so
@@ -322,10 +322,49 @@ export const TOOL_SPECS = [
     // daemon grows a dedicated endpoint; only this line changes then.
     run: (client, args) => client.review({ ...args, kind: "lifecycle" }),
   },
+  {
+    name: "quipu_incident",
+    label: "Quipu Incident",
+    // D15-safe by instruction, and the instruction is the description the host
+    // shows the agent: this tool files what the human reported, never what the
+    // agent inferred. It is the ONE product-feedback surface (D28-P3) — a bug, a
+    // gap, a confusion or a slow path in the user's own Mnemora workflow.
+    description:
+      "File an incident the USER reports about their own Mnemora workflow (bug, gap, " +
+      "confusion, perf). Human-triggered only: register what the human asked you to " +
+      "register — never on your own initiative, and never a guess at what they meant. " +
+      "Text is stored locally and redacted; nothing is sent anywhere.",
+    parameters: params(
+      {
+        text: str("What failed, was missing or was confusing, in the user's own words."),
+        category: {
+          type: "string",
+          enum: ["bug", "gap", "confusion", "perf"],
+          description: "Feedback kind; the daemon defaults it to bug and echoes what it stored.",
+        },
+        // The session context the CLI cannot see: the two things an agent knows
+        // about the moment a tool disappointed the human. They travel as
+        // `context`; a call with neither sends an empty object and the daemon
+        // stores no context at all.
+        tool: str("The quipu tool that failed, when the incident came from one (e.g. quipu_search)."),
+        query: str("The query or argument that produced the failure, when there was one."),
+        scope: SCOPE,
+      },
+      ["text"],
+    ),
+    write: true,
+    run: (client, args) =>
+      client.incident({
+        text: args.text,
+        category: args.category,
+        context: { tool: args.tool, query: args.query },
+        scope: args.scope,
+      }),
+  },
 ];
 
 /**
- * Materialize the twelve pi tool definitions over one daemon client.
+ * Materialize the thirteen pi tool definitions over one daemon client.
  *
  * @param {{ client: import("./types.d.ts").DaemonClient, onWrite?: () => void }} options
  * @returns {import("./types.d.ts").ToolDefinition[]}
