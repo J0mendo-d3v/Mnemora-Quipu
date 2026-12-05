@@ -175,9 +175,9 @@ pub fn waiting_incidents(
           WHERE scope_id = ?1 AND status IN ('open', 'triaged')
           ORDER BY id",
     )?;
-    Ok(statement
+    statement
         .query_map(params![scope_row], incident_from_row)?
-        .collect::<rusqlite::Result<Vec<_>>>()?)
+        .collect::<rusqlite::Result<Vec<_>>>()
 }
 
 /// Close one incident with the human's decision (S2).
