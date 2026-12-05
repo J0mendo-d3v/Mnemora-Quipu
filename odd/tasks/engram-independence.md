@@ -21,7 +21,9 @@ User quotes are verbatim (typos preserved). Frozen decisions are cited, not rest
 Registration here is a route, not a schedule. Two rules bind every task below:
 
 1. **No T# may be delegated while its named trigger has not fired.** "It would be nice to start" is not a trigger; observed evidence is.
-2. **Each task names its mechanical trigger.** T1 → the first schema change that needs a non-Engram source version; T2 → the O1 deferral's trigger (a native capture producer is designed — today none exists in pi 1.7.0); T3 → an Engram-binding pain point observed in dogfood (a fail-closed incident, or a source Engram cannot represent), never a date; T4/T5 → before any T1–T3 work lands, so the escape criterion exists before migration starts.
+2. **Each task names its mechanical trigger.** T1 → the first scheme change that needs a non-Engram source version; T2 → the O1 deferral's trigger (a native capture producer is designed — today none exists in pi 1.7.0); T3 → an Engram-binding pain point observed in dogfood (a fail-closed incident, or a source Engram cannot represent), never a date; T4/T5 → before any T1–T3 work lands, so the escape criterion exists before migration starts.
+
+**L3 (2026-12-05, user decision, supersedes and hardens the above):** replacement is NOT convenient yet. The bar rises: before any T# executes, the route requires (a) a COMPLETE requirements inventory (everything Engram provides today to the host agent, mapped capability-by-capability to its replacement, so that the host — pi — cannot tell the difference), (b) a full migration plan for that inventory, and (c) the replacement solution to be demonstrably MORE robust than Engram, not an equal swap. Until (a)–(c) exist as approved artifacts, all T# stay locked regardless of any single-task trigger firing; T2's “producer designed” was downgraded to “producer SPECIFIED only” (the Key Learnings extraction spec exists; no host-transparent capture design exists yet).
 
 ## Tasks
 
