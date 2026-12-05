@@ -175,10 +175,9 @@ pub fn waiting_incidents(
           WHERE scope_id = ?1 AND status IN ('open', 'triaged')
           ORDER BY id",
     )?;
-    let rows = statement
+    Ok(statement
         .query_map(params![scope_row], incident_from_row)?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(rows)
+        .collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
 /// Close one incident with the human's decision (S2).
@@ -248,12 +247,11 @@ pub fn waiting_by_category(
           WHERE s.scope_id = ?1 AND i.status IN ('open', 'triaged')
           GROUP BY i.category ORDER BY i.category",
     )?;
-    let rows = statement
+    statement
         .query_map(params![scope_id], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
         })?
-        .collect();
-    rows
+        .collect()
 }
 
 /// The stored row: the read every writer answers with, so a caller sees database
