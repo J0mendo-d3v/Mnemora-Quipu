@@ -271,8 +271,8 @@ pub fn plan_batch(
     let mut order = Vec::with_capacity(items);
     let mut state = vec![VisitState::New; items];
     let mut path = Vec::new();
-    for item in 0..items {
-        if reviews[item].keep {
+    for (item, review) in reviews.iter().enumerate() {
+        if review.keep {
             visit_batch_item(item, &supersedes, &mut state, &mut order, &mut path)?;
         }
     }
