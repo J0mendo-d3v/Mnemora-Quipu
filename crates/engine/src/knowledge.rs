@@ -60,6 +60,12 @@
 //!   must name an `mq_episode_refs` row of this scope and is stored in the
 //!   TEXT `episode_ref_id` column (T3 kept it TEXT until the T8 Engram reader
 //!   wires the engram observation id).
+//! - Co-occurrence (round `cooccurrence-seq4`, S1): a fact whose subject and
+//!   object are both resolved entity nodes also increments that pair in
+//!   `mq_entity_cooccurrence` ([`crate::store::cooccurrence`]) — once per fact,
+//!   unordered, and only from the insert itself, so a replayed or deduped
+//!   capture cannot double-count. It is an exploration structure, never a
+//!   ranking input (the retrieval pipeline does not read it).
 //!
 //! ## Batched writes ([`plan_batch`])
 //!
@@ -996,7 +1002,21 @@ fn insert_fact(
             content_fp
         ],
     )?;
-    Ok(conn.last_insert_rowid())
+    let fact_id = conn.last_insert_rowid();
+    // S1 (round `cooccurrence-seq4`): the pair is derived HERE, at the one place
+    // a fact row is created, so a replayed capture (operation-id replay or
+    // content-fingerprint dedupe) returns before ever reaching this line and
+    // cannot double-count. Identity resolution already happened in the alias
+    // cascade, so the pair is a deterministic function of two stored ids (S2: no
+    // model, no similarity threshold, no new state).
+    crate::store::cooccurrence::record_fact_pair(
+        conn,
+        scope_row,
+        fact.subject_node_id,
+        object_node_id,
+        fact_id,
+    )?;
+    Ok(fact_id)
 }
 
 /// Bind every evidence reference to `fact_id`, deduping both the source row

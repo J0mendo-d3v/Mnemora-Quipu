@@ -1020,3 +1020,127 @@ fn hsi_014_archive_moves_the_invalidated_fact_and_revert_returns_it_whole() {
         "{error}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// GET /entity/<id>/partners — materialized entity co-occurrence (round
+// `cooccurrence-seq4`, T2 [S1,S3,S5])
+// ---------------------------------------------------------------------------
+
+/// Capture one fact whose object is a node, so the knowledge write boundary
+/// derives a co-occurrence pair. Returns the subject node id.
+fn capture_pair_fact(daemon: &Daemon, subject: &str, predicate: &str, object: &str) -> i64 {
+    let capture = capture_fact(
+        daemon,
+        json!({
+            "anchors": [{"node": subject, "predicate": predicate, "object": {"node": object}}],
+        }),
+    );
+    assert!(capture["created"].as_bool().expect("created flag"), "{capture}");
+    capture["subject_node_id"].as_i64().expect("subject node id")
+}
+
+/// S1: the partnership read is ordered by count descending, names each partner
+/// canonically, and reports the scope it answered for. It is an exploration
+/// surface — `/summary` grows no counter for it.
+#[test]
+fn entity_partners_lists_pairs_by_count_descending() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let daemon = Daemon::spawn(temp.path());
+
+    let hub = capture_pair_fact(&daemon, "Partnership Hub", "mentions", "Partner One");
+    capture_pair_fact(&daemon, "Partnership Hub", "cites", "Partner One");
+    capture_pair_fact(&daemon, "Partnership Hub", "uses", "Partner One");
+    capture_pair_fact(&daemon, "Partnership Hub", "references", "Partner Two");
+
+    let page = expect_ok(daemon.get(&format!("/entity/{hub}/partners")));
+    let scope = page["scope"].as_str().expect("scope string");
+    assert!(scope.contains('@'), "canonical <project>@<digest>: {page}");
+    assert_eq!(page["entity"]["id"], hub, "{page}");
+    assert_eq!(page["entity"]["name"], "Partnership Hub", "{page}");
+    assert_eq!(page["count"], 2, "{page}");
+    assert_eq!(page["truncated"], false, "{page}");
+    assert_eq!(page["max_rows"], 25, "the documented default cap: {page}");
+    assert_eq!(page["max_bytes"], 8192, "the documented default budget: {page}");
+    let partners = page["partners"].as_array().expect("partners array");
+    assert_eq!(partners[0]["name"], "Partner One", "{page}");
+    assert_eq!(partners[0]["cooccurrence_count"], 3, "{page}");
+    assert_eq!(partners[1]["name"], "Partner Two", "{page}");
+    assert_eq!(partners[1]["cooccurrence_count"], 1, "{page}");
+
+    // The partnership read is additive-only: `/summary` keeps its frozen totals
+    // and grows no co-occurrence key (S5 — nothing in the page feeds a ranking).
+    let summary = expect_ok(daemon.get("/summary"));
+    assert!(
+        summary.get("cooccurrence").is_none() && summary["totals"].get("cooccurrence").is_none(),
+        "{summary}"
+    );
+    assert_eq!(summary["totals"]["facts_total"], 4, "{summary}");
+}
+
+/// S3: both D28-P5 budgets bind. `max_rows` caps the list at the engine (and
+/// says it cut the list), `max_bytes` trims whole rows from the serialized page,
+/// and the payload echoes both budgets so the caller can tell which one applied.
+#[test]
+fn entity_partners_respects_the_row_and_byte_budgets() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let daemon = Daemon::spawn(temp.path());
+
+    let hub = capture_pair_fact(&daemon, "Budget Hub", "mentions", "Budget Partner One");
+    capture_pair_fact(&daemon, "Budget Hub", "cites", "Budget Partner Two");
+
+    let capped = expect_ok(daemon.get(&format!("/entity/{hub}/partners?max_rows=1")));
+    assert_eq!(capped["count"], 1, "{capped}");
+    assert_eq!(capped["truncated"], true, "the row cap cut the list: {capped}");
+    assert_eq!(capped["max_rows"], 1, "{capped}");
+
+    // A byte budget below one row leaves an empty, explicitly truncated page
+    // instead of a sliced row.
+    let squeezed = expect_ok(daemon.get(&format!("/entity/{hub}/partners?max_bytes=20")));
+    assert_eq!(squeezed["count"], 0, "{squeezed}");
+    assert_eq!(
+        squeezed["partners"].as_array().expect("partners").len(),
+        0,
+        "{squeezed}"
+    );
+    assert_eq!(squeezed["truncated"], true, "the byte budget cut the list: {squeezed}");
+    assert_eq!(squeezed["max_bytes"], 20, "{squeezed}");
+
+    // A malformed budget is a 400 naming the parameter, never a silent default.
+    let (status, error) = daemon.get(&format!("/entity/{hub}/partners?max_rows=many"));
+    assert_eq!(status, 400, "{error}");
+    assert!(
+        error["error"].as_str().is_some_and(|text| text.contains("max_rows")),
+        "{error}"
+    );
+}
+
+/// S1/R2: an id that is not an entity of the resolved scope is a legible 404
+/// naming the entity and the scope — never an empty list that reads as "this
+/// entity has no partners". A path that is not a partnership read is a 404 too.
+#[test]
+fn entity_partners_404s_an_unknown_entity_and_an_unknown_path() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let daemon = Daemon::spawn(temp.path());
+
+    let (status, error) = daemon.get("/entity/424242/partners");
+    assert_eq!(status, 404, "{error}");
+    let message = error["error"].as_str().expect("error text");
+    assert!(
+        message.contains("424242") && message.contains("does not exist in scope"),
+        "{error}"
+    );
+
+    let (status, error) = daemon.get("/entity/abc/partners");
+    assert_eq!(status, 400, "{error}");
+    assert!(
+        error["error"].as_str().is_some_and(|text| text.contains("entity id")),
+        "{error}"
+    );
+
+    let (status, error) = daemon.get("/entity/1/relations");
+    assert_eq!(status, 404, "{error}");
+    assert!(
+        error["error"].as_str().is_some_and(|text| text.contains("unknown endpoint")),
+        "{error}"
+    );
+}

@@ -142,6 +142,23 @@ Run the daemon in the repo to index, then let the agent drive the tools (`quipu_
 - `quipu_trace` — provenance plus the freshness verdict (`GET /trace/{id}`): `{"fact_id":1}` → `verdict`
   (`active|needs_review|orphaned|superseded`), `reason`, `evidences[]`, `bridge[]`,
   `provenance{entries[{source_id,uri,tokens}],omitted,missing,tokens,truncated}`.
+- **Entity partners** — the materialized co-occurrence read (`GET /entity/<id>/partners?scope=<id>`,
+  migration 014): `{"entity":{"id":3,"name":"SQLite"},"partners":[{"id":4,"name":"FTS5","cooccurrence_count":2}],
+  "count":1,"truncated":false,"max_rows":25,"max_bytes":8192}`. A pair is written once per fact whose
+  subject **and** object are both resolved entities, unordered (`a < b`), so capturing *A → B* and *B → A*
+  increments one row, and a replayed capture (same `operation_id`, or the same content) never double-counts
+  because the increment rides the fact **insert**, not the capture call. A fact with a scalar object, or one
+  that names a single entity twice, writes no row. Reads are ordered by `cooccurrence_count` descending (ties
+  by partner id) and carry the usual D28-P5 budgets as **request** parameters — `max_rows` (default 25) and
+  `max_bytes` (default 8192), the same pair `/search` uses; there is no config key for them. An id that is not
+  an entity of the resolved scope is a **404** naming both (`entity 42 does not exist in scope project@…`),
+  because an empty list would read as "this entity has no partners".
+
+  What this table is **not**: it is an exploration structure for the entity graph, never a ranking input. The
+  count is a count (nothing is scored), and the recall page is byte-identical with and without the table
+  populated — the S5 pin in `crates/engine/tests/cooccurrence.rs`. `/summary` grows no counter for it.
+  `mq_entity_cooccurrence` is a canonical table (`mnemora backup`/`restore` carry it), and a pair fact that is
+  superseded and archived keeps its pair hot: the count is a fact about the pair, not about one row.
 - `quipu_review` — the queue (`POST /review`): `{"action":"list"}` → `{candidates:[…]}`; decide with
   `{"action":"accept","candidate_id":1}` or `"reject"` (it never auto-merges).
 

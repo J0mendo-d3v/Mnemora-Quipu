@@ -73,6 +73,7 @@ use crate::knowledge::KnowledgeError;
 
 pub mod archive;
 pub mod backup;
+pub mod cooccurrence;
 pub mod freshness;
 pub(crate) mod migrations;
 pub mod scope_bindings;

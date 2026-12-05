@@ -54,6 +54,14 @@
 //!   salience order) and refuses an unnamed request, because a briefing about
 //!   the wrong project is worse than none (unit G6, F1).
 //!
+//!   `GET /entity/<id>/partners?scope=<id>&max_rows=<n>&max_bytes=<n>` serves one
+//!   entity's co-occurrence partners (round `cooccurrence-seq4`, T2 [S1,S3]):
+//!   count descending, ties by partner id, capped and byte-budgeted like every
+//!   reading surface, and a `404` naming both the entity and the scope when the
+//!   id is not an entity of that scope. The table behind it is an exploration
+//!   structure — it never feeds fusion or ranking (S5), and `/summary` is
+//!   untouched by it.
+//!
 //! Observability surfaces (T12 hardening):
 //!
 //! - `GET /metrics?since=<rfc3339>` reports persisted behaviour aggregates
@@ -98,6 +106,7 @@ use engine::knowledge::{
 use engine::query::{self, Budget};
 use engine::scope::ScopeId;
 use engine::store::Store;
+use engine::store::cooccurrence;
 use engine::store::freshness::Decision;
 use engine::store::usage::{UsageKind, UsageTotals, usage_totals};
 use engine::trace;
@@ -259,6 +268,9 @@ pub fn route(request: &Request, state: &DaemonState) -> Response {
         "/doctor" => method(request, "GET").and_then(|()| doctor(state)),
         path if path.starts_with("/trace/") => method(request, "GET")
             .and_then(|()| trace_fact(request, state, path.trim_start_matches("/trace/"))),
+        path if path.starts_with("/entity/") => {
+            method(request, "GET").and_then(|()| entity_partners(request, state, path))
+        }
         other => Err(ApiError::NotFound(format!("unknown endpoint {other}"))),
     };
 
@@ -297,8 +309,9 @@ pub fn route(request: &Request, state: &DaemonState) -> Response {
 }
 
 /// Endpoints that own a metric/log identity. `/trace/{id}` collapses to
-/// `/trace`, and any path outside this map to `unknown`, so caller-supplied
-/// paths cannot inflate the metric series (no ids, bounded cardinality).
+/// `/trace` and `/entity/{id}/partners` to `/entity` (see [`endpoint_key`]), and
+/// any path outside this map to `unknown`, so caller-supplied paths cannot
+/// inflate the metric series (no ids, bounded cardinality).
 const ENDPOINT_KEYS: &[&str] = &[
     "/health",
     "/summary",
@@ -319,6 +332,9 @@ const ENDPOINT_KEYS: &[&str] = &[
 fn endpoint_key(path: &str) -> &'static str {
     if path.starts_with("/trace/") {
         return "/trace";
+    }
+    if path.starts_with("/entity/") {
+        return "/entity";
     }
     ENDPOINT_KEYS
         .iter()
@@ -907,6 +923,99 @@ fn decisions(request: &Request, state: &DaemonState) -> Result<Value, ApiError> 
     });
     state.record_usage(&scope, UsageKind::Decisions, &value);
     Ok(value)
+}
+
+// ---------------------------------------------------------------------------
+// GET /entity/<id>/partners — materialized entity co-occurrence (T2)
+// ---------------------------------------------------------------------------
+
+/// `GET /entity/<id>/partners?scope=<id>&max_rows=<n>&max_bytes=<n>` — one
+/// entity's partners, ordered by `cooccurrence_count` descending with the
+/// partner id breaking ties (round `cooccurrence-seq4`, T2 [S1,S3]).
+///
+/// It is an **exploration** read: the count is a count (a tope), the table
+/// either is or is not written (a switch), and nothing here or in the engine's
+/// retrieval pipeline scores with it (S5, pinned byte-identically by
+/// `crates/engine/tests/cooccurrence.rs`).
+///
+/// Budgets are the D28-P5 pair every reading surface carries: `max_rows`
+/// (default 25) caps the list at the engine, `max_bytes` (default 8192) trims
+/// whole rows from the serialized page — a row is dropped, never sliced — and
+/// `truncated` reports every cut, from either budget. An id that is not an
+/// entity of the resolved scope is a `404` naming both, because an empty
+/// partnership list would read as "this entity has no partners".
+fn entity_partners(
+    request: &Request,
+    state: &DaemonState,
+    path: &str,
+) -> Result<Value, ApiError> {
+    let Some(id_text) = path
+        .strip_prefix("/entity/")
+        .and_then(|rest| rest.strip_suffix("/partners"))
+    else {
+        return Err(ApiError::NotFound(format!("unknown endpoint {path}")));
+    };
+    let entity_id = id_text.parse::<i64>().map_err(|_| {
+        ApiError::BadRequest(format!("entity id must be an integer, got {id_text:?}"))
+    })?;
+    let scope = scope_for(request, None, state)?;
+    let canonical = scope.to_string();
+    let max_rows = usizefield(request, &["max_rows"], query::consts::DEFAULT_MAX_ROWS)?;
+    let max_bytes = usizefield(request, &["max_bytes"], query::consts::DEFAULT_MAX_BYTES)?;
+
+    // A read never creates the scope row: a scope nothing was captured in holds
+    // no entity, and that is the same 404 as an id outside the scope.
+    let found = state.store.read(|conn| {
+        let scope_row: Option<i64> = conn
+            .query_row(
+                "SELECT id FROM mq_scopes WHERE scope_id = ?1",
+                params![&canonical],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(scope_row) = scope_row else {
+            return Ok(None);
+        };
+        cooccurrence::entity_partners(conn, scope_row, entity_id, max_rows)
+    })?;
+    let Some(page) = found else {
+        return Err(ApiError::NotFound(format!(
+            "entity {entity_id} does not exist in scope {canonical}"
+        )));
+    };
+
+    let mut partners: Vec<Value> = page
+        .partners
+        .iter()
+        .map(|partner| {
+            json!({
+                "id": partner.node_id,
+                "name": partner.canonical_name,
+                "cooccurrence_count": partner.cooccurrence_count,
+            })
+        })
+        .collect();
+    // The same whole-row trim `/decisions` and `/graph/query?kind=code` use
+    // (D28-P5): the page is cut, never rewritten, and every drop is reported.
+    let mut truncated = page.truncated;
+    while !partners.is_empty() {
+        let bytes = rows_bytes(&partners).unwrap_or(usize::MAX);
+        if bytes <= max_bytes {
+            break;
+        }
+        partners.pop();
+        truncated = true;
+    }
+
+    Ok(json!({
+        "scope": canonical,
+        "entity": {"id": page.node_id, "name": page.canonical_name},
+        "count": partners.len(),
+        "partners": partners,
+        "truncated": truncated,
+        "max_rows": max_rows,
+        "max_bytes": max_bytes,
+    }))
 }
 
 // ---------------------------------------------------------------------------

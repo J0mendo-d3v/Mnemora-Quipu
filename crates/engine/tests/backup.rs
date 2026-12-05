@@ -16,8 +16,12 @@ use std::path::{Path, PathBuf};
 use rusqlite::params;
 use tempfile::{TempDir, tempdir};
 
+use engine::knowledge::{CuratedFact, FactObject, NewNode, capture_fact, upsert_node};
+use engine::scope::ScopeId;
 use engine::store::Store;
 use engine::store::backup::{BackupError, CANONICAL_TABLES, backup, verify};
+use engine::store::cooccurrence::entity_partners;
+use engine::store::scope_bindings::ensure_scope;
 
 /// Fresh temp data dir + db path for one test.
 fn temp_db() -> (TempDir, PathBuf) {
@@ -218,4 +222,114 @@ fn a_database_without_the_canonical_tables_is_rejected() {
         matches!(error, BackupError::MissingTables { .. }),
         "an incomplete schema is its own failure class: {error:?}"
     );
+}
+
+/// S4 round-trip: the co-occurrence table is canonical, so a backup carries it
+/// and a restore answers the same partnership read. The sequence is the real
+/// one — back up, lose the source (the test's "wipe": a fresh data directory
+/// whose database is the copy `mnemora restore` installs), then read the
+/// restored store — because a table that verification forgot would restore an
+/// empty partnership list that reads as "these entities never met".
+#[test]
+fn the_cooccurrence_table_survives_backup_and_restore() {
+    let (dir, db_path) = temp_db();
+    let store = Store::open(&db_path).expect("open the source store");
+    let scope = ScopeId::from_identity("acme", "/work/acme");
+    store
+        .write(|tx| ensure_scope(tx, &scope))
+        .expect("ensure the scope row");
+    let node = |name: &str| -> i64 {
+        store
+            .write_knowledge(|tx| {
+                upsert_node(
+                    tx,
+                    &scope,
+                    &NewNode {
+                        node_id: None,
+                        node_type: "topic",
+                        canonical_name: name,
+                        attributes_json: None,
+                    },
+                )
+            })
+            .expect("create a node")
+            .node_id
+    };
+    let hub = node("Backup Hub");
+    let partner = node("Backup Partner");
+    for predicate in ["mentions", "cites"] {
+        store
+            .write_knowledge(|tx| {
+                capture_fact(
+                    tx,
+                    &scope,
+                    &CuratedFact {
+                        subject_node_id: hub,
+                        predicate,
+                        object: FactObject::Node(partner),
+                        fact_text: None,
+                        confidence: 1.0,
+                        evidence: Vec::new(),
+                        what: None,
+                        why: None,
+                        where_text: None,
+                        valid_from: None,
+                        expires_at: None,
+                        operation_id: None,
+                        supersedes: None,
+                    },
+                )
+            })
+            .expect("capture a pair fact");
+    }
+    let scope_row = store
+        .with_connection(|conn| {
+            conn.query_row(
+                "SELECT id FROM mq_scopes WHERE scope_id = ?1",
+                params![scope.to_string()],
+                |row| row.get::<_, i64>(0),
+            )
+        })
+        .expect("read the scope row");
+    let read_partners = |store: &Store| {
+        store
+            .read(|conn| entity_partners(conn, scope_row, hub, 25))
+            .expect("read the partnership page")
+            .expect("the hub exists")
+    };
+    let before = read_partners(&store);
+    assert_eq!(
+        before.partners.len(),
+        1,
+        "the source holds one materialized pair: {before:?}"
+    );
+    assert_eq!(before.partners[0].cooccurrence_count, 2);
+
+    let target = dir.path().join("backup.db");
+    make_backup(&store, &target);
+    store.close().expect("close the source store");
+
+    // The canonical list now covers the table, so verification reports it.
+    let report = verify(&target).expect("a fresh copy verifies");
+    assert!(
+        report
+            .tables
+            .iter()
+            .any(|table| *table == "mq_entity_cooccurrence"),
+        "the co-occurrence table is canonical: {:?}",
+        report.tables
+    );
+
+    // "Wipe then restore": a fresh data directory whose database is the copy,
+    // the same file `mnemora restore <path> --yes` installs.
+    let restored_dir = tempdir().expect("system temp dir");
+    let restored_path = restored_dir.path().join("mnemora.db");
+    std::fs::copy(&target, &restored_path).expect("install the copy as the database");
+    let restored = Store::open(&restored_path).expect("open the restored store");
+    let after = read_partners(&restored);
+    assert_eq!(
+        after, before,
+        "the restored partnership read is identical to the backed-up one"
+    );
+    restored.close().expect("close the restored store");
 }

@@ -15,7 +15,7 @@
 //!   installing it would replace a working store with one the daemon cannot
 //!   use.
 //! - The canonical list is the migrated schema of this binary (migrations
-//!   001–009, FTS5 virtual tables included); `canonical_table_list_matches_the
+//!   001–014, FTS5 virtual tables included); `canonical_table_list_matches_the
 //!   _migrated_schema` in `tests/backup.rs` keeps it honest, so a migration
 //!   that adds a table cannot leave verification silently weaker.
 
@@ -32,13 +32,16 @@ use rusqlite::{OpenFlags, params};
 ///
 /// The archive tables are listed because a copy that lost them would silently
 /// weaken every revert: `restore` would install a database whose cold storage
-/// is gone.
+/// is gone. The co-occurrence table (migration 014) is listed for the same
+/// reason the archive lesson taught: a restore that dropped the materialized
+/// pairs would answer every `/entity/<id>/partners` read with nothing, which
+/// reads as "these entities never met" instead of "this copy is incomplete".
 ///
 /// FTS shadow tables (`*_data`, `*_idx`, `*_docsize`, `*_config`) and
 /// `sqlite_sequence` are deliberately absent: SQLite owns and recreates them,
 /// and a copy that lost one is caught by the integrity check instead of a
 /// name-by-name comparison.
-pub const CANONICAL_TABLES: [&str; 28] = [
+pub const CANONICAL_TABLES: [&str; 29] = [
     "mq_schema_migrations",
     "mq_scopes",
     "mq_nodes",
@@ -67,6 +70,7 @@ pub const CANONICAL_TABLES: [&str; 28] = [
     "mq_facts_archive",
     "mq_fact_evidence_archive",
     "mq_access_log_archive",
+    "mq_entity_cooccurrence",
 ];
 
 #[derive(Debug, thiserror::Error)]

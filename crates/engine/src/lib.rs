@@ -75,6 +75,13 @@
 //! delta watermark on `mq_facts.updated_at`, with the degradation to a full
 //! refresh enumerated and named. It reads the graph and never writes an edge
 //! (`quipu_link` stays the only bridge author, D24-H3).
+//!
+//! Seq4 (round `cooccurrence-seq4` [S1,S2,S3,S5]) adds
+//! [`store::cooccurrence`]: the materialized entity co-occurrence table
+//! (migration 014) written once per fact at the knowledge write boundary and
+//! read by `GET /entity/<id>/partners`. It is an exploration structure, never a
+//! ranking input — [`query`] does not read it, and the HSI-022-shape test pins a
+//! byte-identical recall page with the table populated.
 
 pub mod changelog;
 pub mod codegraph;

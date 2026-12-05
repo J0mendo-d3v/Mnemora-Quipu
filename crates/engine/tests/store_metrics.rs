@@ -185,8 +185,8 @@ fn metric_retention_keeps_the_newest_rows_per_series() {
 fn migration_009_creates_the_metric_table_and_series_index() {
     let (_dir, path) = temp_db();
     let store = Store::open(&path).expect("open");
-    assert_eq!(store.schema_version().expect("schema version"), 13);
-    assert_eq!(store.latest_schema_version(), 13);
+    assert_eq!(store.schema_version().expect("schema version"), 14);
+    assert_eq!(store.latest_schema_version(), 14);
 
     let (columns, index, recorded) = store
         .with_connection(|conn| {

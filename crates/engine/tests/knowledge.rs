@@ -363,7 +363,7 @@ fn node_identity_precedence_is_explicit_id_then_name_then_alias() {
 #[test]
 fn migration_004_backstops_node_name_and_operation_identity() {
     let (_dir, store) = open_store();
-    assert_eq!(store.schema_version().expect("schema version"), 13);
+    assert_eq!(store.schema_version().expect("schema version"), 14);
 
     let scope_row = store.write(|tx| ensure_scope(tx, &acme())).expect("scope row");
     let insert_node = |node_type: &'static str| {
