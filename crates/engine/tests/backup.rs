@@ -312,10 +312,7 @@ fn the_cooccurrence_table_survives_backup_and_restore() {
     // The canonical list now covers the table, so verification reports it.
     let report = verify(&target).expect("a fresh copy verifies");
     assert!(
-        report
-            .tables
-            .iter()
-            .any(|table| *table == "mq_entity_cooccurrence"),
+        report.tables.contains(&"mq_entity_cooccurrence"),
         "the co-occurrence table is canonical: {:?}",
         report.tables
     );
