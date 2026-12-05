@@ -13,6 +13,15 @@ describes the stage (round `v1.3-dogfood`, S1).
 
 Nothing yet — the next release writes here.
 
+## [1.4.0] - 2026-12-05
+
+### Added
+
+ * Entity co-occurrence table (`mq_entity_cooccurrence`, migration 014): deterministic unordered-pair counts written at the fact-insert boundary, replay-idempotent, never a ranking input (HSI-022 recall-purity pin).
+ * `GET /entity/<id>/partners`: ordered co-occurrence partner list, row+byte budgeted, legible 404.
+ * Cold-cache resilience: co-occurrence joins the canonical backup tables (28→29) with a backup→wipe→restore round-trip test.
+ * Version tags now follow semver discipline (features are minors).
+
 ## [1.3.0] - 2026-12-05
 
 ### Added
