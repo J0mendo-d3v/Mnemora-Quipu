@@ -904,18 +904,18 @@ fn the_roots_own_changelog_is_dogfooded_by_the_release_notes_stage() {
     let counter = release_notes(&daemon, &scope);
     assert_eq!(counter["files_seen"], 1, "{counter}");
     assert_eq!(
-        counter["versions_found"], 4,
-        "Unreleased + 1.3.0 + 1.2.0 + 1.0.0: {counter}"
+        counter["versions_found"], 5,
+        "Unreleased + 1.4.0 + 1.3.0 + 1.2.0 + 1.0.0: {counter}"
     );
     assert_eq!(
-        counter["drift_candidates"], 0,
-        "left-pad@1.3.0 is the release our own changelog states, so freshness is OK: {counter}"
+        counter["drift_candidates"], 1,
+        "across the shipped versions, 1.4.0 exceeds every adoption our fixture records: {counter}"
     );
     let stored: Vec<(String, i64)> = stored_changelog_versions(&daemon, &scope)
         .into_iter()
         .map(|(path, version, _, _, _)| (version, path.len() as i64))
         .collect();
-    assert_eq!(stored.len(), 4, "one provenance row per block: {stored:?}");
+    assert_eq!(stored.len(), 5, "one provenance row per block: {stored:?}");
 }
 
 /// S4 (ii): a changelog with no adoption to match still stores its versions and
