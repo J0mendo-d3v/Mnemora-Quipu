@@ -12,7 +12,7 @@ past 8 MiB).
 
 ```bash
 systemctl --user is-active mnemora.service   # → active    (inactive / failed = not serving)
-curl -s http://127.0.0.1:7461/health         # → {"ok":true,"schema_version":10,"version":"0.1.0"}
+curl -s http://127.0.0.1:7461/health         # → {"ok":true,"schema_version":13,"version":"1.2.0"}
 ```
 
 `active` is the unit, `/health` is the daemon answering: `ok:true` plus a `schema_version` that matches your binary
