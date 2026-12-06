@@ -144,7 +144,7 @@ fn fixture(store: &Store) -> i64 {
     bridge(store, caller, subject, "observed_in");
 
     let content_hash = ingest.content_hash.clone();
-    let fact_id = store
+    store
         .write_knowledge(|tx| {
             capture_fact(
                 tx,
@@ -174,8 +174,7 @@ fn fixture(store: &Store) -> i64 {
             )
         })
         .expect("capture the unit's fact")
-        .fact_id;
-    fact_id
+        .fact_id
 }
 
 /// S3: one payload carries every component of the unit.
