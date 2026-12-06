@@ -427,10 +427,11 @@ pub(crate) fn parse_versioned_doc(
         } else {
             rank.saturating_sub(1) as usize
         };
-        if let Some(limit) = tokens_limit {
-            if !chunks.is_empty() && spent + tokens > limit {
-                break;
-            }
+        if let Some(limit) = tokens_limit
+            && !chunks.is_empty()
+            && spent + tokens > limit
+        {
+            break;
         }
         spent += tokens;
         // A snippet with no provider locator gets the deterministic documented
