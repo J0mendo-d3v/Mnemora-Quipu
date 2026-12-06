@@ -13,6 +13,14 @@ describes the stage (round `v1.3-dogfood`, S1).
 
 Nothing yet — the next release writes here.
 
+## [1.7.0] - 2026-12-06
+
+### Added
+
+ * Extractor identity per indexed file (migration 018: `parser_id`, `grammar_revision`, `extractor_version`): a changed extractor re-parses a file even when its bytes are unchanged; the warm-sync skip is preserved when nothing changed; pre-018 rows re-parse exactly once.
+ * Frozen retrieval gold set with a deterministic Recall@K / MRR runner and three ablation modes (FTS-only, graph-only, fused) — it measures, it never tunes ranking (D8). Baseline v17.0-1: fused 24/24, MRR 1.0.
+ * `/status` telemetry: per-endpoint p50/p95 latency plus truncated and partial counts over the existing metrics series (additive key).
+
 ## [1.6.0] - 2026-12-05
 
 ### Added
