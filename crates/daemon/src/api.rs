@@ -316,7 +316,7 @@ pub fn route(request: &Request, state: &DaemonState) -> Response {
                 None
             };
             for verdict in telemetry::answer_verdicts(&value, bytes) {
-                state.record_metric(&verdict.series_name(&endpoint), 1.0);
+                state.record_metric(&verdict.series_name(endpoint), 1.0);
             }
             state.logger.log_at(
                 Level::Info,
