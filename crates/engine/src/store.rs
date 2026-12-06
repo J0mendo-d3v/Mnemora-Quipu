@@ -369,6 +369,49 @@ impl Store {
         })
     }
 
+    /// Series names of one scope inside a `since` window whose name is
+    /// `<prefix>…<suffix>`, in name order, capped at `limit`.
+    ///
+    /// The bounded discovery step for a reader that owns a NAMED series family
+    /// (`request.<endpoint>.duration_ms`, the per-endpoint latency the daemon
+    /// records on every request, round v1.7.0 T3). [`Store::metric_names`]
+    /// cannot serve that read: it orders by event count, so a quiet endpoint's
+    /// series would be crowded out by the busiest ones — a telemetry summary
+    /// that silently reports only the top-40 endpoints. `prefix` and `suffix`
+    /// are caller-side literals (never request text), matched by position, so
+    /// no `LIKE` pattern of a caller can widen the family.
+    pub fn metric_names_matching(
+        &self,
+        scope_id: &str,
+        since_rfc3339: &str,
+        prefix: &str,
+        suffix: &str,
+        limit: usize,
+    ) -> Result<Vec<String>, StoreError> {
+        self.read(|conn| {
+            let mut statement = conn.prepare(
+                "SELECT name FROM mq_metric_events
+                 WHERE scope_id = ?1 AND recorded_at >= ?2
+                   AND substr(name, 1, length(?3)) = ?3
+                   AND substr(name, length(name) - length(?4) + 1) = ?4
+                 GROUP BY name
+                 ORDER BY name
+                 LIMIT ?5",
+            )?;
+            let rows = statement.query_map(
+                params![
+                    scope_id,
+                    since_rfc3339,
+                    prefix,
+                    suffix,
+                    limit as i64
+                ],
+                |row| row.get::<_, String>(0),
+            )?;
+            rows.collect()
+        })
+    }
+
     /// Latest migration version applied to this database (0 when none).
     ///
     /// A probe started from inside an access already running on this thread

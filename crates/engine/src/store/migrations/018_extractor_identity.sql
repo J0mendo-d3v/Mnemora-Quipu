@@ -1,0 +1,43 @@
+-- Mnemora-Quipu — extractor identity on the indexed file (round v1.7.0, T1
+-- [S2,S5]; odd/tasks/v17-integrity-measure.md S2, docs/review/
+-- MNEMORA_QUIPU_ADENDA_MEJORAS_CORROBORADAS.md Mejora 24).
+--
+-- WHY: `mq_files` recorded WHAT was indexed (path, content hash, language,
+-- size, drift) but never WHICH extractor produced the symbols. A parser or
+-- grammar upgrade therefore left a silently stale index: the file's bytes were
+-- unchanged, so the content hash proved "nothing to do" while the stored
+-- symbols had been produced by a different set of rules. The invalidation rule
+-- this migration enables is the one the code applies: an identity mismatch
+-- marks the file stale and the next sync re-parses it, even when the content
+-- hash and the stat still match (see `codegraph::plan_sync`/`persist`).
+--
+-- THREE COLUMNS, THREE DIFFERENT FACTS (all immutable for a given parse):
+--   * `parser_id`         — the parser that read the grammar (the tree-sitter
+--                           grammar crate: `tree-sitter-typescript`, ...).
+--   * `grammar_revision`  — that crate's version, i.e. the grammar tables the
+--                           parse ran against.
+--   * `extractor_version` — the revision of OUR extraction rules (kinds,
+--                           qualified names, canonical body, deferred imports),
+--                           bumped by hand whenever a pack's output changes
+--                           without its grammar moving.
+-- Splitting them is what makes a stale index explainable: "the grammar moved"
+-- and "we changed how we name things" invalidate the same way but are not the
+-- same event. The content hash stays exactly what it was — the hash of the
+-- file's bytes, never of the parser (Mejora 24 acceptance).
+--
+-- `legacy/unknown` IS THE HONEST BACKFILL (Mejora 24 acceptance): every row
+-- written before this migration takes the default, which says "no extractor of
+-- this build produced it" instead of falsely claiming a current parse. It
+-- mismatches every real identity, so the first sync after the upgrade re-parses
+-- those files. Rows are never rewritten by this migration itself: migrating is
+-- not parsing, and a migration that guessed an identity would be the exact lie
+-- the column exists to prevent.
+--
+-- No index rides along: the planning read is one ordered scan per scope
+-- (`WHERE scope_id = ? ORDER BY path`), which the existing
+-- `uniq_mq_files_identity(scope_id, path)` constraint already serves.
+-- Timestamps: unchanged, RFC3339 UTC TEXT via the 001 DEFAULT expression.
+
+ALTER TABLE mq_files ADD COLUMN parser_id TEXT NOT NULL DEFAULT 'legacy/unknown';
+ALTER TABLE mq_files ADD COLUMN grammar_revision TEXT NOT NULL DEFAULT 'legacy/unknown';
+ALTER TABLE mq_files ADD COLUMN extractor_version TEXT NOT NULL DEFAULT 'legacy/unknown';

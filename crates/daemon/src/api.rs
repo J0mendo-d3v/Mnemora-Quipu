@@ -130,6 +130,7 @@ use crate::Logger;
 use crate::Level;
 use crate::http::{Request, Response};
 use crate::pipeline;
+use crate::telemetry;
 
 /// Shared daemon state: one engine store (single writer, D18) and the
 /// canonical scope this process serves.
@@ -300,6 +301,23 @@ pub fn route(request: &Request, state: &DaemonState) -> Response {
     let request_id = next_request_id();
     match result {
         Ok(value) => {
+            // S4 (round v1.7.0, T3): the answer verdicts this payload declares,
+            // measured on the payload the caller receives — the same bytes the
+            // D28-P5 budget was checked against. `truncated` is the page's own
+            // cut marker and `partial` is the documented floor (the envelope
+            // returned whole over the budget it reports); anything else counts
+            // nothing. Recorded here, at the one seam every endpoint crosses, so
+            // no handler can accrue a verdict it did not actually produce. The
+            // bytes are measured only for a page that reports a budget — never a
+            // second serialisation of every answer in the daemon.
+            let bytes = if value.get("max_bytes").is_some() {
+                payload_bytes(&value)
+            } else {
+                None
+            };
+            for verdict in telemetry::answer_verdicts(&value, bytes) {
+                state.record_metric(&verdict.series_name(&endpoint), 1.0);
+            }
             state.logger.log_at(
                 Level::Info,
                 &request_id,
@@ -869,6 +887,19 @@ fn status(request: &Request, state: &DaemonState) -> Result<Value, ApiError> {
             usage_by_kind(conn, &canonical)?,
         ))
     })?;
+    // S4 (round v1.7.0, T3): per-endpoint latency and answer verdicts over the
+    // same documented window `/metrics` defaults to. Read after the store
+    // accesses above (a metric read takes the connection again) and before the
+    // payload is built, so the numbers describe the calls served BEFORE this
+    // one — exactly like `usage`, which the current read also does not count.
+    let since = state.store.read(|conn| {
+        conn.query_row(
+            "SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now', ?1)",
+            params![METRICS_DEFAULT_WINDOW],
+            |row| row.get::<_, String>(0),
+        )
+    })?;
+    let endpoints = telemetry::per_endpoint(&state.store, &canonical, &since)?;
     let value = json!({
         "ok": true,
         "daemon": "mnemora",
@@ -883,6 +914,27 @@ fn status(request: &Request, state: &DaemonState) -> Result<Value, ApiError> {
         "jobs": {"queued": queued, "running": running, "failed": failed},
         "engram": {"last_run_at": last_run_at},
         "usage": usage_json(usage, &usage_kinds),
+        // ADDITIVE (round v1.7.0, T3 [S4]): what each endpoint COST and what it
+        // had to leave out. A sibling key, never a reshaped payload: every key
+        // above keeps its name, type and meaning, so an existing reader of
+        // `/status` is unaffected. Agent ROLE is deliberately absent — the
+        // daemon cannot observe it, and S4 forbids claiming it.
+        "telemetry": {
+            "window": METRICS_DEFAULT_WINDOW,
+            "endpoints": endpoints
+                .iter()
+                .map(|endpoint| {
+                    json!({
+                        "endpoint": endpoint.endpoint,
+                        "calls": endpoint.calls,
+                        "p50_ms": endpoint.p50_ms,
+                        "p95_ms": endpoint.p95_ms,
+                        "truncated": endpoint.truncated,
+                        "partial": endpoint.partial,
+                    })
+                })
+                .collect::<Vec<Value>>(),
+        },
     });
     state.record_usage(&scope, UsageKind::Status, &value);
     Ok(value)

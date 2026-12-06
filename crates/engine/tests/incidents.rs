@@ -488,8 +488,8 @@ fn the_migration_checks_refuse_a_category_and_a_status_outside_the_vocabulary() 
 #[test]
 fn migration_016_creates_the_incident_ledger() {
     let (_dir, store) = open_store();
-    assert_eq!(store.schema_version().expect("schema version"), 17);
-    assert_eq!(store.latest_schema_version(), 17);
+    assert_eq!(store.schema_version().expect("schema version"), 18);
+    assert_eq!(store.latest_schema_version(), 18);
 
     let columns: Vec<(String, String, Option<String>)> = store
         .with_connection(|conn| {

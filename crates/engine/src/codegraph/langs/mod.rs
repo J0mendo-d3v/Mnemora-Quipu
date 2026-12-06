@@ -172,6 +172,56 @@ impl Lang {
             other => pack_b_language(other).or_else(|| pack_c_language(other)),
         }
     }
+
+    /// The extractor identity this pack's parses are recorded under (migration
+    /// 018, round v1.7.0 T1 [S2]): the grammar crate that read the file and the
+    /// version of its tables.
+    ///
+    /// The two are declared HERE, beside the grammar selection itself, so a pack
+    /// cannot be added (or re-pinned) without saying what identity its rows
+    /// carry. `parser_id` is the crate name as it appears in `Cargo.lock`, and
+    /// `grammar_revision` is that crate's version — `tests/codegraph.rs`
+    /// (`migration_018_records_the_extractor_identity_of_every_file`) reads the
+    /// lockfile and fails when one of these literals drifts from the dependency
+    /// the workspace actually builds against, so the declaration cannot become
+    /// fiction.
+    ///
+    /// The third identity dimension — our own extraction rules — is
+    /// [`super::EXTRACTOR_VERSION`], one revision for the whole extractor layer.
+    pub(crate) fn parser_id(self) -> &'static str {
+        match self {
+            Lang::Ts | Lang::Tsx => "tree-sitter-typescript",
+            Lang::Js => "tree-sitter-javascript",
+            Lang::Rust => "tree-sitter-rust",
+            Lang::Go => "tree-sitter-go",
+            Lang::Python => "tree-sitter-python",
+            Lang::C => "tree-sitter-c",
+            Lang::Cpp => "tree-sitter-cpp",
+            Lang::Java => "tree-sitter-java",
+            Lang::CSharp => "tree-sitter-c-sharp",
+            Lang::Ruby => "tree-sitter-ruby",
+            Lang::Php => "tree-sitter-php",
+        }
+    }
+
+    /// Version of the grammar tables [`Lang::language`] loads, matching the
+    /// workspace's `Cargo.lock` (see [`Lang::parser_id`] for the pin that keeps
+    /// the two honest).
+    pub(crate) fn grammar_revision(self) -> &'static str {
+        match self {
+            Lang::Ts | Lang::Tsx => "0.23.2",
+            Lang::Js => "0.23.1",
+            Lang::Rust => "0.24.2",
+            Lang::Go => "0.25.0",
+            Lang::Python => "0.25.0",
+            Lang::C => "0.24.2",
+            Lang::Cpp => "0.23.4",
+            Lang::Java => "0.23.5",
+            Lang::CSharp => "0.24.0",
+            Lang::Ruby => "0.23.1",
+            Lang::Php => "0.25.2",
+        }
+    }
 }
 
 /// Pack B grammars (Rust, Go, Python), feature-gated.

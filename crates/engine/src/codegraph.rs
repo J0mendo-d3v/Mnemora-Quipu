@@ -115,6 +115,85 @@ pub const MAX_UNRESOLVED_PER_FILE: usize = 2000;
 /// D13 result cap: files one [`persist_batch`] sync may index.
 pub const MAX_FILES_PER_SYNC: usize = 10000;
 
+/// Revision of this crate's **extraction rules** (migration 018, round v1.7.0
+/// T1 [S2]): the third dimension of a parse's identity, beside the parser and
+/// its grammar ([`ParserIdentity`]).
+///
+/// Bump it — by hand, in the same commit — whenever a pack's OUTPUT changes
+/// without its grammar moving: a new symbol kind, a different qualified name, a
+/// change to the canonical body text or to the deferred-import rules. That bump
+/// is what invalidates every stored file of this scope on the next sync, which
+/// is exactly what it is for; a grammar or crate version bump is NOT this
+/// column's business (the grammar revision already covers it, and a release
+/// that changes no rule must not force a re-parse).
+pub const EXTRACTOR_VERSION: &str = "1";
+
+/// The identity of a row no extractor of this build produced: what migration
+/// 018 backfills into a file indexed before it (Mejora 24: migrated rows say
+/// `legacy/unknown` instead of falsely reading as current).
+pub const LEGACY_IDENTITY: &str = "legacy/unknown";
+
+/// The extractor identity that produced a file's symbols (migration 018).
+///
+/// Three dimensions, each answering a different question, all immutable for one
+/// parse: [`parser_id`](ParserIdentity::parser_id) (which parser read the
+/// grammar), [`grammar_revision`](ParserIdentity::grammar_revision) (which
+/// version of those grammar tables) and
+/// [`extractor_version`](ParserIdentity::extractor_version) (which revision of
+/// our own rules named and hashed what the parse produced).
+///
+/// The sync rule is the comparison: a stored identity equal to the running one
+/// proves the stored symbols were produced by this build; any difference — a
+/// moved reinterpretation of the same bytes — marks the file stale and the next
+/// sync re-parses it, content hash and stat notwithstanding. [`LEGACY_IDENTITY`]
+/// is what every pre-018 row holds, so it matches nothing and is always
+/// re-parsed.
+///
+/// The per-pack literals live with the packs ([`Lang::parser_id`],
+/// [`Lang::grammar_revision`]); this type only assembles them, so no caller can
+/// invent an identity its parser does not have.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParserIdentity {
+    /// The parser that read the grammar (the tree-sitter grammar crate).
+    pub parser_id: String,
+    /// The version of that crate's grammar tables.
+    pub grammar_revision: String,
+    /// [`EXTRACTOR_VERSION`]: the revision of this crate's extraction rules.
+    pub extractor_version: String,
+}
+
+impl ParserIdentity {
+    /// The identity [`parse_file`]'s output is recorded under: this build's
+    /// rules over `lang`'s declared grammar.
+    pub fn current(lang: Lang) -> ParserIdentity {
+        ParserIdentity {
+            parser_id: lang.parser_id().to_owned(),
+            grammar_revision: lang.grammar_revision().to_owned(),
+            extractor_version: EXTRACTOR_VERSION.to_owned(),
+        }
+    }
+
+    /// The identity of one repo-relative path: the current one when a pack
+    /// claims the extension, [`LEGACY_IDENTITY`] when none does (a path the scan
+    /// never yields; keeping this total is what lets the comparison in
+    /// [`persist`] have no `unwrap`).
+    pub fn for_path(path: &str) -> ParserIdentity {
+        match Lang::from_path(Path::new(path)) {
+            Some(lang) => ParserIdentity::current(lang),
+            None => ParserIdentity::legacy(),
+        }
+    }
+
+    /// The pre-018 identity: nothing this build produced.
+    pub fn legacy() -> ParserIdentity {
+        ParserIdentity {
+            parser_id: LEGACY_IDENTITY.to_owned(),
+            grammar_revision: LEGACY_IDENTITY.to_owned(),
+            extractor_version: LEGACY_IDENTITY.to_owned(),
+        }
+    }
+}
+
 /// Deterministic code-graph failure (no guessing, fail closed).
 #[derive(Debug, thiserror::Error)]
 pub enum CodeGraphError {
@@ -289,6 +368,9 @@ pub struct StoredFile {
     pub content_hash: String,
     pub drift: String,
     pub errors: i64,
+    /// The extractor identity the stored symbols were produced under (migration
+    /// 018). A row predating it holds [`LEGACY_IDENTITY`].
+    pub identity: ParserIdentity,
 }
 
 /// Result of one tree scan.
@@ -880,11 +962,25 @@ pub fn persist(
 
     ensure_scope(conn, scope)?;
     let canonical = scope.to_string();
-    let existing: Option<(i64, String, String, i64)> = conn
+    let identity = ParserIdentity::for_path(&file.path);
+    let existing: Option<(i64, String, String, i64, ParserIdentity)> = conn
         .query_row(
-            "SELECT id, content_hash, drift, errors FROM mq_files WHERE scope_id = ?1 AND path = ?2",
+            "SELECT id, content_hash, drift, errors, parser_id, grammar_revision, extractor_version
+               FROM mq_files WHERE scope_id = ?1 AND path = ?2",
             params![canonical, file.path],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    ParserIdentity {
+                        parser_id: row.get(4)?,
+                        grammar_revision: row.get(5)?,
+                        extractor_version: row.get(6)?,
+                    },
+                ))
+            },
         )
         .optional()?;
 
@@ -893,11 +989,15 @@ pub fn persist(
     // symbol rows are still exact — never rewrite them. A stored parse failure
     // (`errors > 0`) is never "exact": the caller has just re-parsed the file,
     // so this write is exactly what clears the counter and lets the retry
-    // converge instead of re-parsing the file on every sync forever.
-    if let Some((file_id, stored_hash, drift, errors)) = &existing
+    // converge instead of re-parsing the file on every sync forever. The
+    // extractor identity is the third condition (migration 018, S2): the same
+    // bytes under different extraction rules are a different answer, so a
+    // mismatch is written, never skipped.
+    if let Some((file_id, stored_hash, drift, errors, stored_identity)) = &existing
         && stored_hash == &file.content_hash
         && drift == "current"
         && *errors == 0
+        && stored_identity == &identity
     {
         return Ok(PersistOutcome {
             file_id: *file_id,
@@ -917,6 +1017,7 @@ pub fn persist(
                 "UPDATE mq_files
                  SET content_hash = ?2, language = ?3, size = ?4, errors = ?5,
                      modified_at = ?6, drift = 'current',
+                     parser_id = ?7, grammar_revision = ?8, extractor_version = ?9,
                      indexed_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
                  WHERE id = ?1",
                 params![
@@ -925,7 +1026,10 @@ pub fn persist(
                     language,
                     file.size,
                     parsed.errors_count,
-                    file.modified_at
+                    file.modified_at,
+                    identity.parser_id,
+                    identity.grammar_revision,
+                    identity.extractor_version
                 ],
             )?;
             *file_id
@@ -933,8 +1037,9 @@ pub fn persist(
         None => {
             conn.execute(
                 "INSERT INTO mq_files
-                     (scope_id, path, content_hash, language, size, drift, errors, modified_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, 'current', ?6, ?7)",
+                     (scope_id, path, content_hash, language, size, drift, errors, modified_at,
+                      parser_id, grammar_revision, extractor_version)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 'current', ?6, ?7, ?8, ?9, ?10)",
                 params![
                     canonical,
                     file.path,
@@ -942,7 +1047,10 @@ pub fn persist(
                     language,
                     file.size,
                     parsed.errors_count,
-                    file.modified_at
+                    file.modified_at,
+                    identity.parser_id,
+                    identity.grammar_revision,
+                    identity.extractor_version
                 ],
             )?;
             conn.last_insert_rowid()
@@ -1153,7 +1261,8 @@ pub fn persist_batch(
 fn stored_files(conn: &Connection, scope: &ScopeId) -> Result<Vec<StoredFile>, CodeGraphError> {
     let canonical = scope.to_string();
     let mut statement = conn.prepare(
-        "SELECT path, size, modified_at, content_hash, drift, errors
+        "SELECT path, size, modified_at, content_hash, drift, errors,
+                parser_id, grammar_revision, extractor_version
          FROM mq_files WHERE scope_id = ?1 ORDER BY path",
     )?;
     let rows = statement.query_map(params![canonical], |row| {
@@ -1164,6 +1273,11 @@ fn stored_files(conn: &Connection, scope: &ScopeId) -> Result<Vec<StoredFile>, C
             content_hash: row.get(3)?,
             drift: row.get(4)?,
             errors: row.get(5)?,
+            identity: ParserIdentity {
+                parser_id: row.get(6)?,
+                grammar_revision: row.get(7)?,
+                extractor_version: row.get(8)?,
+            },
         })
     })?;
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
@@ -1242,9 +1356,15 @@ pub fn plan_sync_paths(
         // `current` drift verdict and no recorded parse errors mean the stored
         // symbol rows are still exact, so the file is never handed to a parser.
         // A stored failure (`errors > 0`) is retried instead — a stale failure
-        // is not a verdict about the current parser.
+        // is not a verdict about the current parser. And the extractor identity
+        // must be THIS build's (migration 018, S2): identical bytes parsed by
+        // different rules are a different answer, so a mismatch is parsed again
+        // even though nothing content-based moved.
         let exact = by_path.get(&file.path).is_some_and(|row| {
-            row.content_hash == file.content_hash && row.drift == "current" && row.errors == 0
+            row.content_hash == file.content_hash
+                && row.drift == "current"
+                && row.errors == 0
+                && row.identity == ParserIdentity::for_path(&file.path)
         });
         if exact {
             files_skipped += 1;

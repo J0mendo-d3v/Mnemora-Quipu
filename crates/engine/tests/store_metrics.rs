@@ -185,8 +185,8 @@ fn metric_retention_keeps_the_newest_rows_per_series() {
 fn migration_009_creates_the_metric_table_and_series_index() {
     let (_dir, path) = temp_db();
     let store = Store::open(&path).expect("open");
-    assert_eq!(store.schema_version().expect("schema version"), 17);
-    assert_eq!(store.latest_schema_version(), 17);
+    assert_eq!(store.schema_version().expect("schema version"), 18);
+    assert_eq!(store.latest_schema_version(), 18);
 
     let (columns, index, recorded) = store
         .with_connection(|conn| {
@@ -218,4 +218,75 @@ fn migration_009_creates_the_metric_table_and_series_index() {
     );
     assert_eq!(index, 1, "the series index exists");
     assert_eq!(recorded, 1, "version 9 is recorded once");
+}
+
+/// (7) Round v1.7.0, T3 [S4]: a NAMED series family is discovered by shape, not
+/// by activity — the read the per-endpoint telemetry needs. `metric_names`
+/// answers "the busiest 40 series", so a quiet endpoint's family would be
+/// crowded out by unrelated traffic; `metric_names_matching` returns exactly the
+/// family the caller names, in name order, whichever series is busiest.
+#[test]
+fn metric_names_matching_finds_a_quiet_named_family() {
+    let (_dir, path) = temp_db();
+    let store = Store::open(&path).expect("open");
+
+    // Ten noisy series that are NOT the family the caller wants…
+    for index in 0..10 {
+        for _ in 0..5 {
+            store
+                .record_metric(SCOPE, &format!("sync.phase.{index}.duration_ms"), 1.0)
+                .expect("record a noisy series");
+        }
+    }
+    // …and one quiet endpoint of the family, observed once.
+    store
+        .record_metric(SCOPE, "request./trace.duration_ms", 7.0)
+        .expect("record the quiet series");
+    store
+        .record_metric(SCOPE, "request./search.duration_ms", 3.0)
+        .expect("record a second member");
+    // A name that only looks like the family (no `.duration_ms` suffix).
+    store
+        .record_metric(SCOPE, "request./status.ms", 1.0)
+        .expect("record an out-of-family name");
+    // Another scope's identical series must never leak in.
+    store
+        .record_metric(OTHER_SCOPE, "request./trace.duration_ms", 9.0)
+        .expect("record in the other scope");
+
+    let now = store
+        .with_connection(|conn| {
+            conn.query_row("SELECT strftime('%Y-%m-%dT%H:%M:%fZ','now','-1 hour')", [], |row| {
+                row.get::<_, String>(0)
+            })
+        })
+        .expect("window start");
+
+    assert_eq!(
+        store.metric_names(SCOPE, &now, 3).expect("busiest series"),
+        vec![
+            "sync.phase.0.duration_ms".to_owned(),
+            "sync.phase.1.duration_ms".to_owned(),
+            "sync.phase.2.duration_ms".to_owned(),
+        ],
+        "the activity-ordered read cannot see the quiet family (the reason this rule exists)"
+    );
+    assert_eq!(
+        store
+            .metric_names_matching(SCOPE, &now, "request.", ".duration_ms", 64)
+            .expect("named family"),
+        vec![
+            "request./search.duration_ms".to_owned(),
+            "request./trace.duration_ms".to_owned(),
+        ],
+        "only the named family, in name order, this scope only"
+    );
+    assert_eq!(
+        store
+            .metric_summary(SCOPE, "request./trace.duration_ms", &now)
+            .expect("summary")
+            .count,
+        1,
+        "the quiet series holds its own observation"
+    );
 }

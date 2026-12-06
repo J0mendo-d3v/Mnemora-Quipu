@@ -436,7 +436,11 @@ fn finish_entry(bindings: &mut ConfigBindings, current: &mut Option<(String, Opt
 /// SHA-256 (FIPS 180-4). Hand-rolled to keep the dependency set at zero: the
 /// digest suffixes scope ids and the builder's idempotency fingerprints, and
 /// the known-answer vector (`sha256("abc")`) is pinned by the tests.
-pub(crate) mod sha256 {
+///
+/// Public because it is the repository's ONE hash implementation: the frozen
+/// retrieval corpus (`crates/engine/tests/eval`, round v1.7.0 T2) pins its
+/// content with it instead of growing a second hasher for test glue.
+pub mod sha256 {
     /// First 64 bits of the fractional parts of the cube roots of the first 64
     /// primes (FIPS 180-4 §4.2.2).
     const K: [u32; 64] = [
@@ -459,7 +463,7 @@ pub(crate) mod sha256 {
 
     /// Full 64 lowercase hex digits of the SHA-256 of `data` (capture
     /// fingerprints and excerpt hashes).
-    pub(crate) fn hex(data: &[u8]) -> String {
+    pub fn hex(data: &[u8]) -> String {
         digest(data)
             .iter()
             .map(|byte| format!("{byte:02x}"))

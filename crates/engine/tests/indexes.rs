@@ -59,8 +59,8 @@ fn migration_017_seeds_the_five_declared_indexes() {
     let (_dir, store) = open_store();
     assert_eq!(
         store.schema_version().expect("schema version"),
-        17,
-        "the registry is migration 017"
+        18,
+        "migration 017 (the registry) is applied and 018 is the latest"
     );
 
     let declared = registry(&store);

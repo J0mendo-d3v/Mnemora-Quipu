@@ -647,3 +647,127 @@ KAG ships three things; this round took one.
   this build: retrieval today is FTS5 + graph traversal + RRF + ACT-R, all deterministic.
 - **Knowledge Units as a new store — no.** The unit is a reader over rows that already existed; the multi-index is a
   declaration of indexes that already existed. That is the whole point of calling this the *structural* piece.
+
+## 14. Extractor identity and re-parse invalidation
+
+An index can be stale without a single byte changing: upgrade a grammar, or change how this build names and hashes
+declarations, and every stored symbol row becomes the answer of a *different* extractor. Version 1.7 makes that
+observable, and makes it invalidate.
+
+### The three columns (migration 018)
+
+`mq_files` now records, per indexed file, the identity of the extractor that produced its symbols:
+
+| column | what it names |
+|---|---|
+| `parser_id` | the parser that read the grammar — the tree-sitter grammar crate (`tree-sitter-typescript`, `tree-sitter-rust`, …) |
+| `grammar_revision` | that crate's version, i.e. which grammar tables the parse ran against |
+| `extractor_version` | the revision of this build's **own** extraction rules (kinds, qualified names, canonical body, deferred imports) |
+
+They are three dimensions of one fact on purpose: "the grammar moved" and "we changed how we name things" invalidate
+the same way but are not the same event, and a diagnosis that could not tell them apart would be guesswork. The
+content hash stays exactly what it always was — the hash of the file's bytes, never of the parser.
+
+```bash
+sqlite3 ~/.mnemora/data/mnemora.db \
+  "SELECT path, parser_id, grammar_revision, extractor_version FROM mq_files ORDER BY path;"
+# src/auth.ts|tree-sitter-typescript|0.23.2|1
+```
+
+### The rule
+
+- a stored identity **equal** to the running one ⇒ the stored symbols were produced by this build ⇒ the warm-sync
+  stat gate still skips the file (unchanged content, unchanged identity);
+- any **difference** ⇒ the file is stale ⇒ the next `/sync` re-parses it, even when its bytes, size, mtime and content
+  hash are all unchanged. The symbol rows are reused by identity (`qualified_name` + `body_hash`), so the rewrite is
+  not churn: same rows, refreshed metadata, one parse;
+- rows written before migration 018 hold `legacy/unknown` in all three columns. That is a deliberate placeholder, not
+  a claim: it matches nothing, so the first sync after the upgrade re-parses those files once and then converges.
+
+```bash
+curl -s -XPOST 127.0.0.1:7461/sync -d '{"root":"/path/to/repo"}' | jq '{files_persisted,files_skipped}'
+# first sync after a grammar bump: the affected files appear as persisted, once
+```
+
+The literals live with the packs (`Lang::parser_id` / `Lang::grammar_revision` in
+`crates/engine/src/codegraph/langs/mod.rs`), and `EXTRACTOR_VERSION` in `crates/engine/src/codegraph.rs` is bumped by
+hand in the same commit that changes a pack's output. `crates/engine/tests/codegraph.rs` reads `Cargo.lock` and fails
+when a declared grammar revision drifts from the dependency the workspace actually builds, so the declaration cannot
+become fiction.
+
+## 15. The retrieval gold set (eval corpus and ablations)
+
+Version 1.7 adds a **frozen** retrieval corpus to the engine test tree. It measures; it never tunes. No ranking knob,
+no ablation switch, no config key reaches production: the corpus reads the shipped arms through their existing public
+entry points and nothing in `query` knows it exists.
+
+```bash
+cargo test -p engine --test eval -- --nocapture
+# fts-only   recall@5=0.958333 mrr=1.000000
+# graph-only recall@5=0.041667 mrr=0.166667
+# fused      recall@5=1.000000 mrr=1.000000
+```
+
+The pinned baseline for corpus `v17.0-1`:
+
+| mode | what it ranks by | Recall@5 | MRR |
+|---|---|---|---|
+| `fts-only` | the lexical (FTS5) arm alone | 23/24 | 1.000 |
+| `graph-only` | the graph arm alone, seeded by the pipeline's own rule | 1/24 | 0.167 |
+| `fused` | the shipped weighted fusion (no salience term) | 24/24 | 1.000 |
+
+What the first baseline already says (and why the corpus is worth having): the lexical arm cannot see a node whose
+name shares no trigram with the query (`billing` ↛ `Invoice ledger`), the graph arm alone reaches almost nothing, and
+the fusion recovers exactly the id the lexical arm misses. That is a measured claim, not an argument.
+
+The corpus lives in `crates/engine/tests/eval/`:
+
+| path | what it is |
+|---|---|
+| `eval/fixture/src/*.ts` | the fixture repository the symbol ids come from |
+| `eval/corpus.rs` | the curated facts and edges, the queries with their gold ids, the id map, `VERSION`/`SHA256` |
+| `eval/runner.rs` | the three modes, Recall@K / MRR, and the per-case report |
+| `eval.rs` | the test target: frozen pin, id map, determinism, baseline, ablation distinctness |
+
+### How to extend the corpus
+
+1. Add the case (and, if it needs new knowledge, the fixture file / fact / edge) in `eval/corpus.rs`.
+2. Bump `VERSION` (a new baseline is a new version, never a silent edit) and run
+   `cargo test -p engine --test eval the_gold_corpus_is_frozen` — it prints the hash the corpus now has; copy it into
+   `SHA256`.
+3. Run `cargo test -p engine --test eval report_the_corpus_numbers -- --nocapture`: it prints the id map the fixture
+   produced (fill `FIXTURE_IDS`) and each mode's `recall@5`/`mrr` per case.
+4. Repin `BASELINE` in `eval.rs` with those numbers (write exact fractions where the value is one, e.g. `23.0/24.0`,
+   so the pin documents itself), and add the new case's gold ids **by intent** — never by reading what the engine
+   returned, which would fit the corpus to the answer.
+
+Gold ids are row ids, which is why the fixture's insertion order is part of the contract: `the_fixture_still_produces_
+the_ids_the_corpus_names` fails the moment an id stops naming what the corpus says it names.
+
+## 16. Per-endpoint telemetry (`GET /status`)
+
+`/status` now answers two questions per endpoint: what it costs, and how often it answers with less than was asked for.
+
+```bash
+curl -s 127.0.0.1:7461/status | jq .telemetry
+# {"window":"-24 hours","endpoints":[
+#   {"endpoint":"/search","calls":12,"p50_ms":2.0,"p95_ms":9.0,"truncated":3,"partial":0}, …]}
+```
+
+- **Latency** — `p50_ms` / `p95_ms` are the nearest-rank percentiles of the series the daemon already records on every
+  request (`request.<endpoint>.duration_ms`, migration 009). `/status` aggregates the same rows `/metrics` reports and
+  uses the same `MetricSummary`, so there is one definition of percentile in the product, not two.
+- **`truncated`** — how many answers of this endpoint declared `truncated: true`: rows were dropped to fit a budget
+  (D28-P5).
+- **`partial`** — how many answers served the documented **floor** whole, over the byte budget the payload itself
+  reports. `/indexes`, `/ku`, `/search`, `/entity` and `/graph/query?kind=code` never return an empty answer for a
+  budget that cannot hold the envelope, because an empty answer reads as "this scope knows nothing"; those answers
+  count here instead of in `truncated`, since nothing was dropped. A page that does not report its budget (like
+  `/decisions`) is not counted — an honest gap in the measurement, not a verdict guessed from a request parameter.
+- **Window** — the same 24 h default `/metrics` uses, echoed as `window`.
+- **Not counted** — a refused read (4xx) is not an answer, an answer that fits counts nothing, and agent ROLE is
+  **out of scope**: the daemon cannot observe which role a caller has, and a field nobody can measure is a claim.
+
+`telemetry` is an additive sibling of `usage`, `jobs` and `engram`; every key `/status` had before keeps its name,
+type and meaning. The counts describe the calls served *before* this read (the payload is built first), exactly like
+the `usage` counters — so `/status` never counts itself.

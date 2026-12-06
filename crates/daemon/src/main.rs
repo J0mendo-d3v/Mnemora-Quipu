@@ -117,6 +117,7 @@ mod api;
 mod http;
 mod install;
 mod pipeline;
+mod telemetry;
 
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};

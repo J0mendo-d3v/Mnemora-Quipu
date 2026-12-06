@@ -283,8 +283,8 @@ fn migration_005_lands_on_top_of_004() {
     let (_dir, store) = open_store();
     assert_eq!(
         store.schema_version().expect("schema version"),
-        17,
-        "005 is applied (later additive migrations such as 006/007/008/009/010/011/012/013/014/015/016/017 also land on this open)"
+        18,
+        "005 is applied (later additive migrations such as 006/007/008/009/010/011/012/013/014/015/016/017/018 also land on this open)"
     );
 
     let (migrations, tables, mutation_indexes, stat_columns) = store
@@ -315,7 +315,7 @@ fn migration_005_lands_on_top_of_004() {
             Ok((migrations, tables, mutation_indexes, stat_columns))
         })
         .expect("inspect code-graph schema");
-    assert_eq!(migrations, 17, "001 through 017 are each recorded once");
+    assert_eq!(migrations, 18, "001 through 018 are each recorded once");
     assert_eq!(tables, 3, "migration 005 created mq_files, mq_code_symbols, mq_unresolved_refs");
     assert_eq!(mutation_indexes, 4, "migration 005 created its four lookup indexes");
     assert_eq!(
@@ -1305,4 +1305,245 @@ fn mjs_uses_the_javascript_grammar_and_unknown_extensions_write_nothing() {
         })
         .expect("count css rows");
     assert_eq!(css_rows, 0, "an ignored extension creates no rows at all");
+}
+
+// ---------------------------------------------------------------------------
+// Migration 018 — extractor identity and re-parse invalidation (round v1.7.0,
+// T1 [S2,S5]; odd/tasks/v17-integrity-measure.md S2)
+// ---------------------------------------------------------------------------
+
+/// The extractor identity one stored file records, as the database renders it:
+/// `(parser_id, grammar_revision, extractor_version)`.
+fn stored_identity(store: &Store, scope: &ScopeId, path: &str) -> (String, String, String) {
+    store
+        .with_connection(|conn| {
+            conn.query_row(
+                "SELECT parser_id, grammar_revision, extractor_version
+                   FROM mq_files WHERE scope_id = ?1 AND path = ?2",
+                params![scope.to_string(), path],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+        })
+        .expect("read the stored extractor identity")
+}
+
+/// Version of one crate as the workspace's own `Cargo.lock` pins it.
+///
+/// The test reads the lockfile instead of trusting a constant the production
+/// code declares: the shipped `grammar_revision` is only honest if it names the
+/// grammar version this binary was actually built against, and the lockfile is
+/// that fact's single source.
+fn locked_grammar_revision(crate_name: &str) -> String {
+    let lock = fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.lock"),
+    )
+    .expect("the workspace Cargo.lock");
+    let mut name: Option<String> = None;
+    for line in lock.lines() {
+        let line = line.trim();
+        if let Some(rest) = line.strip_prefix("name = ") {
+            name = Some(rest.trim_matches('"').to_owned());
+        } else if let Some(rest) = line.strip_prefix("version = ")
+            && name.as_deref() == Some(crate_name)
+        {
+            return rest.trim_matches('"').to_owned();
+        }
+    }
+    panic!("Cargo.lock has no package {crate_name:?}");
+}
+
+/// T1/S2: every indexed file records the extractor identity that produced its
+/// symbols — the parser, the grammar revision (the version the workspace locks)
+/// and the extractor's own rule revision.
+#[test]
+fn migration_018_records_the_extractor_identity_of_every_file() {
+    let (_dir, store) = open_store();
+    let root = scratch();
+    put(
+        root.path(),
+        "src/app.ts",
+        "export function f() {\n  return 1;\n}\n",
+    );
+    put(root.path(), "src/main.rs", "pub fn g() -> i32 { 1 }\n");
+    let (_plan, applied) = sync_once(&store, &acme(), root.path());
+    assert_eq!(applied.summary.files_persisted, 2, "both packs indexed a file");
+
+    assert_eq!(
+        store.schema_version().expect("schema version"),
+        18,
+        "migration 018 is the latest applied version"
+    );
+    assert_eq!(
+        stored_identity(&store, &acme(), "src/app.ts"),
+        (
+            "tree-sitter-typescript".to_owned(),
+            locked_grammar_revision("tree-sitter-typescript"),
+            "1".to_owned()
+        ),
+        "the anchor pack's identity is the grammar the lockfile pins"
+    );
+    assert_eq!(
+        stored_identity(&store, &acme(), "src/main.rs"),
+        (
+            "tree-sitter-rust".to_owned(),
+            locked_grammar_revision("tree-sitter-rust"),
+            "1".to_owned()
+        ),
+        "each pack declares its own parser"
+    );
+}
+
+/// T1/S2 (Mejora 24 acceptance): a row written before migration 018 is
+/// `legacy/unknown`, never silently "current" — the schema default is what an
+/// old row takes, and nothing in the sync path guesses an identity for it.
+#[test]
+fn migration_018_defaults_existing_rows_to_legacy_unknown() {
+    let (_dir, store) = open_store();
+    // A row of the pre-018 shape: every NOT NULL column of 005/010 present, the
+    // three identity columns omitted exactly like a migrated row.
+    let scope = acme();
+    store
+        .write(|tx| {
+            engine::store::scope_bindings::ensure_scope(tx, &scope)?;
+            tx.execute(
+                "INSERT INTO mq_files (scope_id, path, content_hash, language, size)
+                 VALUES (?1, 'src/old.ts', 'deadbeef', 'ts', 3)",
+                params![scope.to_string()],
+            )?;
+            Ok(())
+        })
+        .expect("insert a pre-018 file row");
+
+    assert_eq!(
+        stored_identity(&store, &scope, "src/old.ts"),
+        (
+            "legacy/unknown".to_owned(),
+            "legacy/unknown".to_owned(),
+            "legacy/unknown".to_owned()
+        ),
+        "a migrated row says it is legacy instead of claiming a current parse"
+    );
+}
+
+/// T1/S2: the identity mismatch is the invalidation rule. An unchanged file
+/// (same bytes, same stat, same content hash) whose stored identity is not the
+/// running extractor's is re-parsed, and the rewrite reuses every symbol body
+/// (identity is `(qualified_name, body_hash)`) while recording the new
+/// identity. PRESERVE: an unchanged identity keeps the warm-sync gate skipping.
+#[test]
+fn changed_extractor_identity_reparses_an_unchanged_file() {
+    let (_dir, store) = open_store();
+    let root = scratch();
+    put(
+        root.path(),
+        "src/app.ts",
+        "export function f() {\n  return 1;\n}\n",
+    );
+    let (cold, applied) = sync_once(&store, &acme(), root.path());
+    assert_eq!(cold.to_parse.len(), 1, "a cold sync parses the file");
+    assert_eq!(applied.summary.files_persisted, 1);
+    let symbols_before = symbols(&store, &acme(), "src/app.ts");
+
+    // PRESERVE (warm-sync stat gate): same content, same identity ⇒ skipped.
+    let (warm, applied) = sync_once(&store, &acme(), root.path());
+    assert_eq!(
+        warm.to_parse.len(),
+        0,
+        "an unchanged identity is still skipped: {warm:?}"
+    );
+    assert_eq!(applied.summary.files_skipped, 1);
+    assert_eq!(applied.summary.files_persisted, 0);
+
+    // The running extractor moves to a revision this row never saw. The file's
+    // bytes, size and mtime are untouched — nothing content-based can notice.
+    store
+        .write(|tx| {
+            tx.execute(
+                "UPDATE mq_files SET extractor_version = '0'
+                 WHERE scope_id = ?1 AND path = 'src/app.ts'",
+                params![acme().to_string()],
+            )
+        })
+        .expect("move the stored extractor revision back");
+
+    let (moved, applied) = sync_once(&store, &acme(), root.path());
+    assert_eq!(
+        moved.to_parse.len(),
+        1,
+        "an identity mismatch marks the file stale even when the content hash and stat match: {moved:?}"
+    );
+    assert_eq!(applied.summary.files_persisted, 1, "the file is re-parsed and rewritten");
+    assert_eq!(applied.summary.files_skipped, 0);
+    assert_eq!(
+        stored_identity(&store, &acme(), "src/app.ts").2,
+        "1",
+        "the re-parse records the running extractor's revision"
+    );
+    let symbols_after = symbols(&store, &acme(), "src/app.ts");
+    assert_eq!(
+        symbols_after.iter().map(|row| row.id).collect::<Vec<_>>(),
+        symbols_before.iter().map(|row| row.id).collect::<Vec<_>>(),
+        "the unchanged bodies are reused by (qualified_name, body_hash), so the rows keep their ids"
+    );
+    assert_eq!(
+        symbols_after
+            .iter()
+            .map(|row| row.body_hash.clone())
+            .collect::<Vec<_>>(),
+        symbols_before
+            .iter()
+            .map(|row| row.body_hash.clone())
+            .collect::<Vec<_>>(),
+        "a re-parse under a new identity re-derives the same bodies"
+    );
+
+    // Convergence: once the stored identity is current the file is skipped
+    // again, so a moved revision costs exactly one re-parse.
+    let (converged, applied) = sync_once(&store, &acme(), root.path());
+    assert_eq!(
+        converged.to_parse.len(),
+        0,
+        "a matching identity converges back to the warm path: {converged:?}"
+    );
+    assert_eq!(applied.summary.files_skipped, 1);
+}
+
+/// T1/S2: the `legacy/unknown` rows of a migrated database are re-parsed on the
+/// first sync that sees them — the same mismatch rule, with the state the
+/// migration itself writes.
+#[test]
+fn legacy_rows_are_reparsed_on_the_first_sync_that_sees_them() {
+    let (_dir, store) = open_store();
+    let root = scratch();
+    put(
+        root.path(),
+        "src/app.ts",
+        "export function f() {\n  return 1;\n}\n",
+    );
+    sync_once(&store, &acme(), root.path());
+    store
+        .write(|tx| {
+            tx.execute(
+                "UPDATE mq_files
+                    SET parser_id = 'legacy/unknown',
+                        grammar_revision = 'legacy/unknown',
+                        extractor_version = 'legacy/unknown'
+                  WHERE scope_id = ?1",
+                params![acme().to_string()],
+            )
+        })
+        .expect("put the row in the state migration 018 leaves an old row in");
+
+    let (plan, applied) = sync_once(&store, &acme(), root.path());
+    assert_eq!(
+        plan.to_parse.len(),
+        1,
+        "a legacy row is not provably current, so it is parsed: {plan:?}"
+    );
+    assert_eq!(applied.summary.files_persisted, 1);
+    assert_eq!(
+        stored_identity(&store, &acme(), "src/app.ts").0,
+        "tree-sitter-typescript",
+        "the re-parse replaces the placeholder with the real parser identity"
+    );
 }
