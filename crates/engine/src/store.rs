@@ -78,6 +78,7 @@ pub mod archive;
 pub mod backup;
 pub mod cooccurrence;
 pub mod freshness;
+pub mod indexes;
 pub(crate) mod migrations;
 pub mod scope_bindings;
 pub mod usage;

@@ -15,7 +15,7 @@
 //!   installing it would replace a working store with one the daemon cannot
 //!   use.
 //! - The canonical list is the migrated schema of this binary (migrations
-//!   001–016, FTS5 virtual tables included); `canonical_table_list_matches_the
+//!   001–017, FTS5 virtual tables included); `canonical_table_list_matches_the
 //!   _migrated_schema` in `tests/backup.rs` keeps it honest, so a migration
 //!   that adds a table cannot leave verification silently weaker.
 
@@ -46,11 +46,17 @@ use rusqlite::{OpenFlags, params};
 /// record of what failed — are gone, and "no incident was ever filed" is not a
 /// statement a restore may invent.
 ///
+/// The declared index registry (migration 017) is listed too: its rows are the
+/// multi-index's own contract (each index's key shape, the query it serves, its
+/// freshness and the `ranking_never` CHECK). A copy that lost it would restore a
+/// brain that cannot say which indexes it holds — `GET /indexes` would answer
+/// empty and `/summary` would report zero declarations the schema did seed.
+///
 /// FTS shadow tables (`*_data`, `*_idx`, `*_docsize`, `*_config`) and
 /// `sqlite_sequence` are deliberately absent: SQLite owns and recreates them,
 /// and a copy that lost one is caught by the integrity check instead of a
 /// name-by-name comparison.
-pub const CANONICAL_TABLES: [&str; 31] = [
+pub const CANONICAL_TABLES: [&str; 32] = [
     "mq_schema_migrations",
     "mq_scopes",
     "mq_nodes",
@@ -82,6 +88,7 @@ pub const CANONICAL_TABLES: [&str; 31] = [
     "mq_entity_cooccurrence",
     "mq_usage_free",
     "mq_incidents",
+    "mq_indexes",
 ];
 
 #[derive(Debug, thiserror::Error)]

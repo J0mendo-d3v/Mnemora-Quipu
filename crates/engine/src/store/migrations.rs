@@ -88,6 +88,11 @@ const MIGRATIONS: &[(i64, &str, &str)] = &[
         "016_incidents",
         include_str!("migrations/016_incidents.sql"),
     ),
+    (
+        17,
+        "017_index_registry",
+        include_str!("migrations/017_index_registry.sql"),
+    ),
 ];
 
 /// Highest migration version compiled into this binary.

@@ -62,6 +62,17 @@
 //!   structure — it never feeds fusion or ranking (S5), and `/summary` is
 //!   untouched by it.
 //!
+//!   `GET /indexes?max_bytes=<n>` serves the DECLARED index registry (round
+//!   v1.6.0, T1 [S2,S5]): one row per index saying what key it orders by, what
+//!   query it serves, its freshness contract and that it never feeds ranking.
+//!   The registry is schema data, not a per-scope lookup, so the endpoint has no
+//!   404 arm: it always answers, and `/summary` grows the additive `indexes`
+//!   count beside it. `GET /ku/<fact_id>?scope=<id>&max_bytes=<n>` serves the
+//!   Knowledge Unit (round v1.6.0, T2 [S3,S4,S5]): ONE budgeted payload carrying
+//!   the fact, its evidence, its version history, the code symbols bridged to it
+//!   and the trace verdict — the multi-index entry point, with the same legible
+//!   404 an unknown fact has on `/trace`.
+//!
 //! Observability surfaces (T12 hardening):
 //!
 //! - `GET /metrics?since=<rfc3339>` reports persisted behaviour aggregates
@@ -103,11 +114,13 @@ use engine::knowledge::{
     self, BatchReference, ConflictClass, CuratedFact, EvidenceRef, FactObject, MemoryReview,
     NewNode, SupersedeRef,
 };
+use engine::ku::{self, UnitObject};
 use engine::query::{self, Budget};
 use engine::scope::ScopeId;
 use engine::store::Store;
 use engine::store::cooccurrence;
 use engine::store::freshness::Decision;
+use engine::store::indexes;
 use engine::store::usage::{UsageKind, UsageTotals, usage_by_kind, usage_totals};
 use engine::trace;
 use rusqlite::{OptionalExtension, params};
@@ -267,8 +280,11 @@ pub fn route(request: &Request, state: &DaemonState) -> Response {
         "/jobs/run" => method(request, "POST").and_then(|()| jobs_run(request, state)),
         "/metrics" => method(request, "GET").and_then(|()| metrics(request, state)),
         "/doctor" => method(request, "GET").and_then(|()| doctor(state)),
+        "/indexes" => method(request, "GET").and_then(|()| index_registry(request, state)),
         path if path.starts_with("/trace/") => method(request, "GET")
             .and_then(|()| trace_fact(request, state, path.trim_start_matches("/trace/"))),
+        path if path.starts_with("/ku/") => method(request, "GET")
+            .and_then(|()| knowledge_unit(request, state, path.trim_start_matches("/ku/"))),
         path if path.starts_with("/entity/") => {
             method(request, "GET").and_then(|()| entity_partners(request, state, path))
         }
@@ -329,6 +345,7 @@ const ENDPOINT_KEYS: &[&str] = &[
     "/jobs/run",
     "/metrics",
     "/doctor",
+    "/indexes",
 ];
 
 fn endpoint_key(path: &str) -> &'static str {
@@ -337,6 +354,9 @@ fn endpoint_key(path: &str) -> &'static str {
     }
     if path.starts_with("/entity/") {
         return "/entity";
+    }
+    if path.starts_with("/ku/") {
+        return "/ku";
     }
     ENDPOINT_KEYS
         .iter()
@@ -615,6 +635,11 @@ fn summary(request: &Request, state: &DaemonState) -> Result<Value, ApiError> {
             params![&canonical],
             |row| row.get(0),
         )?;
+        // S2 (round v1.6.0, T1): the count of DECLARED indexes. The registry is
+        // schema data, not per-scope data, so this is one number the same for
+        // every scope; per-index state belongs to `GET /indexes`, never here.
+        let declared_indexes: i64 =
+            tx.query_row("SELECT COUNT(*) FROM mq_indexes", [], |row| row.get(0))?;
 
         let mut by_lang = serde_json::Map::new();
         {
@@ -732,6 +757,10 @@ fn summary(request: &Request, state: &DaemonState) -> Result<Value, ApiError> {
         let value = json!({
             "scope": canonical,
             "usage": usage_json(usage, &usage_kinds),
+            // ADDITIVE (round v1.6.0, T1): how many indexes the registry
+            // DECLARES. The frozen totals block below keeps its shape byte for
+            // byte — this key is a sibling of it, like `compass`.
+            "indexes": declared_indexes,
             "totals": {
                 // T12 aggregate names.
                 "facts_total": facts_total,
@@ -1191,6 +1220,234 @@ fn entity_partners(
     // append is the daemon's best-effort one: a counter that cannot be written
     // never fails a read, and the 404 arms above never reach this line.
     state.record_usage(&scope, UsageKind::EntityPartners, &value);
+    Ok(value)
+}
+
+// ---------------------------------------------------------------------------
+// GET /indexes — the declared index registry (round v1.6.0, T1 [S2,S5])
+// ---------------------------------------------------------------------------
+
+/// `GET /indexes?max_bytes=<n>` — the deterministic multi-index, as declared
+/// (round `kag-lite-v16`, T1 [S2]). One row per index, each answering the four
+/// S2 questions: what key it orders by, what query it serves, its freshness
+/// contract, and that it never feeds ranking.
+///
+/// It is a REGISTRY, not a lookup: the rows are schema data (migration 017), the
+/// same for every scope, so this endpoint has **no 404 arm** — a caller that can
+/// reach the daemon reads what the store declares, and an empty registry would
+/// answer an empty list instead of inventing an error.
+///
+/// The anti-pattern rule is data here, not prose: `ranking_never` is a CHECK in
+/// the schema (only `1` is storable), so the payload reports what the store could
+/// not have allowed to be false. The D28-P5 budget trims whole declarations from
+/// the tail, never slices one, and reports every cut.
+fn index_registry(request: &Request, state: &DaemonState) -> Result<Value, ApiError> {
+    // A read never creates the scope row; the resolved scope is only the
+    // accounting identity of this served read (the registry itself is global).
+    let scope = scope_for(request, None, state)?;
+    let max_bytes = usizefield(request, &["max_bytes"], query::consts::DEFAULT_MAX_BYTES)?;
+    let declared = state.store.read(indexes::index_registry)?;
+
+    let mut declarations: Vec<Value> = declared
+        .iter()
+        .map(|index| {
+            json!({
+                "name": index.name,
+                "key_shape": index.key_shape,
+                "serves_query": index.serves_query,
+                "freshness_contract": index.freshness_contract,
+                "ranking_never": index.ranking_never,
+            })
+        })
+        .collect();
+    // The same whole-row trim `/decisions` and `/entity` use (D28-P5): rows are
+    // dropped, never rewritten, and every drop is reported.
+    let mut truncated = false;
+    while !declarations.is_empty() {
+        let bytes = rows_bytes(&declarations).unwrap_or(usize::MAX);
+        if bytes <= max_bytes {
+            break;
+        }
+        declarations.pop();
+        truncated = true;
+    }
+
+    let value = json!({
+        "count": declarations.len(),
+        "indexes": declarations,
+        "truncated": truncated,
+        "max_bytes": max_bytes,
+    });
+    // C1/S1 (round v1.6.0): the registry read accrues under its own kind, in the
+    // free-form counter table (a kind outside migration 011's CHECK list),
+    // measured on the payload the caller receives.
+    state.record_usage(&scope, UsageKind::Indexes, &value);
+    Ok(value)
+}
+
+// ---------------------------------------------------------------------------
+// GET /ku/<fact_id> — the Knowledge Unit (round v1.6.0, T2 [S3,S4,S5])
+// ---------------------------------------------------------------------------
+
+/// `GET /ku/<fact_id>?scope=<id>&max_bytes=<n>` — ONE budgeted payload that is
+/// the unit of retrieval (round `kag-lite-v16`, T2 [S3,S4]): the fact row, its
+/// evidence rows, the version history of the sources it cites, the code symbols
+/// bridged to it (both ends) and its freshness verdict, plus the topic/scope
+/// context.
+///
+/// The verdict is [`engine::trace`]'s, produced by the same call `/trace` makes,
+/// so a unit and a trace of one fact cannot disagree. An id that names no fact of
+/// the resolved scope is a `404` naming both (R2) — never an empty unit that
+/// would read as "this fact asserts nothing".
+///
+/// Budget (D28-P5): the collectable rows are trimmed in a documented order —
+/// linked symbols first, then version rows, then evidence rows, whole rows only —
+/// until the payload fits. The fact row and its verdict are the answer and are
+/// never dropped, so a budget below the envelope returns the envelope with
+/// `truncated: true` (the same floor `/decisions` documents).
+fn knowledge_unit(
+    request: &Request,
+    state: &DaemonState,
+    raw_id: &str,
+) -> Result<Value, ApiError> {
+    let fact_id: i64 = raw_id
+        .parse()
+        .map_err(|_| ApiError::BadRequest(format!("ku id must be a fact id, got {raw_id:?}")))?;
+    let scope = scope_for(request, None, state)?;
+    let canonical = scope.to_string();
+    let max_bytes = usizefield(request, &["max_bytes"], query::consts::DEFAULT_MAX_BYTES)?;
+
+    // A per-scope read (F4): a fact id is global, so the scope is checked before
+    // the unit is built (a pure read — no scope row is created here).
+    let owner: Option<String> = state.store.with_connection(|conn| {
+        conn.query_row(
+            "SELECT s.scope_id FROM mq_facts f JOIN mq_scopes s ON s.id = f.scope_id
+              WHERE f.id = ?1",
+            params![fact_id],
+            |row| row.get(0),
+        )
+        .optional()
+    })?;
+    if owner.as_deref() != Some(canonical.as_str()) {
+        return Err(ApiError::NotFound(format!(
+            "fact {fact_id} not found in scope {canonical}"
+        )));
+    }
+    let unit = match state.store.with_connection(|conn| ku::knowledge_unit(conn, fact_id)) {
+        Ok(unit) => unit,
+        Err(engine::store::StoreError::Sqlite(rusqlite::Error::QueryReturnedNoRows)) => {
+            return Err(ApiError::NotFound(format!(
+                "fact {fact_id} not found in scope {canonical}"
+            )));
+        }
+        Err(error) => return Err(error.into()),
+    };
+
+    let object = match &unit.object {
+        UnitObject::Node(node) => json!({
+            "kind": "node",
+            "id": node.id,
+            "node_type": node.node_type,
+            "name": node.name,
+        }),
+        UnitObject::Value(value) => json!({"kind": "value", "value": value}),
+    };
+    let mut evidences: Vec<Value> = unit
+        .evidences
+        .iter()
+        .map(|line| {
+            json!({
+                "role": line.role,
+                "source_type": line.source_type,
+                "locator": line.locator,
+                "excerpt_hash": line.excerpt_hash,
+                "state": line.state.as_str(),
+            })
+        })
+        .collect();
+    let mut versions: Vec<Value> = unit
+        .versions
+        .iter()
+        .map(|version| {
+            json!({
+                "id": version.id,
+                "source_id": version.source_id,
+                "uri": version.uri,
+                "version_label": version.version_label,
+                "content_hash": version.content_hash,
+                "line_start": version.line_start,
+                "line_end": version.line_end,
+                "body_bullets": version.body_bullets,
+                "link_url": version.link_url,
+            })
+        })
+        .collect();
+    let mut symbols: Vec<Value> = unit
+        .symbols
+        .iter()
+        .map(|symbol| {
+            json!({
+                "edge_id": symbol.edge_id,
+                "relation": symbol.relation,
+                "end": symbol.end,
+                "node_id": symbol.node_id,
+                "qualified_name": symbol.qualified_name,
+                "symbol_id": symbol.symbol_id,
+                "kind": symbol.kind,
+                "path": symbol.path,
+                "start_line": symbol.start_line,
+                "end_line": symbol.end_line,
+            })
+        })
+        .collect();
+
+    let envelope = |evidences: &[Value], versions: &[Value], symbols: &[Value], truncated: bool| {
+        json!({
+            "scope": unit.scope,
+            "fact": {
+                "id": unit.fact_id,
+                "predicate": unit.predicate,
+                "fact_text": unit.fact_text,
+                "lifecycle_state": unit.lifecycle_state,
+                "derived_freshness": unit.derived_freshness,
+                "expires_at": unit.expires_at,
+                "superseded_by": unit.superseded_by,
+                "recorded_at": unit.recorded_at,
+                "attributes_json": unit.attributes_json,
+            },
+            "topic": {
+                "id": unit.topic.id,
+                "node_type": unit.topic.node_type,
+                "name": unit.topic.name,
+            },
+            "object": object,
+            "evidences": evidences,
+            "versions": versions,
+            "symbols": symbols,
+            "verdict": unit.verdict.as_str(),
+            "reason": unit.reason,
+            "truncated": truncated,
+            "max_bytes": max_bytes,
+        })
+    };
+
+    // Whole rows pay the budget, in the documented order: the peripheral links
+    // first, then the version history, then the evidence. The fact and its
+    // verdict stay, so the answer is never emptied.
+    let mut truncated = false;
+    let value = loop {
+        let candidate = envelope(&evidences, &versions, &symbols, truncated);
+        if payload_bytes(&candidate).unwrap_or(usize::MAX) <= max_bytes {
+            break candidate;
+        }
+        if symbols.pop().is_some() || versions.pop().is_some() || evidences.pop().is_some() {
+            truncated = true;
+            continue;
+        }
+        // Nothing left to trim: the envelope IS the answer.
+        break candidate;
+    };
+    state.record_usage(&scope, UsageKind::KnowledgeUnit, &value);
     Ok(value)
 }
 

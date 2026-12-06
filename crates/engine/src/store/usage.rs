@@ -73,6 +73,10 @@ pub enum UsageKind {
     Decisions,
     /// `quipu_entity_partners` → `GET /entity/{id}/partners` (round v1.5.0).
     EntityPartners,
+    /// `GET /indexes` — the declared index registry (round v1.6.0).
+    Indexes,
+    /// `GET /ku/{fact_id}` — the Knowledge Unit reader (round v1.6.0).
+    KnowledgeUnit,
 }
 
 impl UsageKind {
@@ -87,6 +91,8 @@ impl UsageKind {
             UsageKind::Status => "/status",
             UsageKind::Decisions => "/decisions",
             UsageKind::EntityPartners => "/entity",
+            UsageKind::Indexes => "/indexes",
+            UsageKind::KnowledgeUnit => "/ku",
         }
     }
 
@@ -105,7 +111,9 @@ impl UsageKind {
             | UsageKind::Review
             | UsageKind::Status
             | UsageKind::Decisions => FROZEN_KINDS_TABLE,
-            UsageKind::EntityPartners => FREE_KINDS_TABLE,
+            UsageKind::EntityPartners | UsageKind::Indexes | UsageKind::KnowledgeUnit => {
+                FREE_KINDS_TABLE
+            }
         }
     }
 }

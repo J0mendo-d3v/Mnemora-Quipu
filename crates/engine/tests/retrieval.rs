@@ -402,7 +402,7 @@ fn migration_008_lands_on_top_of_007_and_backfills_prior_rows() {
     drop(conn);
 
     let store = Store::open(&path).expect("open upgrades the database");
-    assert_eq!(store.schema_version().expect("schema version"), 16);
+    assert_eq!(store.schema_version().expect("schema version"), 17);
     let (migrations, recorded, indexes, triggers) = store
         .with_connection(|conn| {
             let migrations: i64 =
@@ -432,7 +432,7 @@ fn migration_008_lands_on_top_of_007_and_backfills_prior_rows() {
             Ok((migrations, recorded, indexes, triggers))
         })
         .expect("inspect retrieval schema");
-    assert_eq!(migrations, 16, "001 through 016 are each recorded once");
+    assert_eq!(migrations, 17, "001 through 017 are each recorded once");
     assert_eq!(recorded, 1, "migration 008 is recorded under its own name");
     assert_eq!(indexes, 3, "the three FTS5 virtual tables exist");
     assert_eq!(triggers, 9, "each index has insert/update/delete triggers");

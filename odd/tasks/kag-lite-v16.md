@@ -1,0 +1,22 @@
+# v1.6 — the deterministic multi-index: formalizing KAG's structure without its reasoning engine
+
+Status: registered (user «podriamos empezar por 3» 2026-12-05 — the incremental path into KAG terrain) · Registered on top of `f5a6b32` · **Implemented** (T1/T2/T3, uncommitted — the parent owns git) · Source: KAG (OpenSPG Knowledge Units + multi-index + Solver), filtered by D8/D9 (deterministic only, no reasoning in the daemon)
+
+## Specs
+
+- **S1** (user 2026-12-05: «poco a poco ir entrando en terreno de KAG»): the path is the STRUCTURAL pieces of KAG, deterministically. NOT adopted ever: the Solver (a reasoning engine — D8/D9 exclude it from the daemon; multi-step querying stays the host agent's pattern), semantic embeddings (roadmap-candidate with its own trigger, >50k facts).
+- **S2** (the finding this round formalizes — session evidence): the graph ALREADY has 3 indexes by accident of design: co-occurrence pairs (014), version rows (012), code-seams (the bridge). What is missing is FORMALIZATION: a declared index registry where each index states (a) what key it orders by, (b) what query it serves, (c) its freshness contract, (d) that it never feeds ranking (the S5 co-occurrence precedent).
+- **S3** (KUs — Knowledge Units, KAG-lite): the mq_facts row already carries subject/predicate/object + bitemporal + provenance; a Knowledge Unit is the DECLARATION of that shape as the unit of retrieval — not a new table, a documented identity + a named reader that treats the fact+its evidence+its versions as ONE unit.
+- **S4** (D28-P5): every index query is budgeted like every other reading surface.
+- **S5** (anti-pattern rule §9.3): each index has a tope, a switch, ONE home, and a test pinning that adding it did not change retrieval order (the HSI-022 discipline generalized).
+
+## Tasks
+
+- **T1** [S2] — route: writer — commit: (pending) — `mq_indexes` registry (migration 017): one row per declared index (name, key_shape, serves_query, freshness_contract, ranking_never=true CHECK); seed rows for the 3 existing (cooccurrence/version/bridge) + the 2 trivially derivable (subject, object — already indexed in mq_facts); engine reader `GET /indexes` (budgeted) + /summary additive `indexes` count. Tests RED-first: registry round-trip, ranking_never enforced by CHECK, additive summary key.
+- **T2** [S3] — route: writer — commit: (pending) — the Knowledge Unit reader: `GET /ku/<fact_id>` (or /unit) returning the unit = fact + evidence rows + version history + linked code symbols (via bridge edges both ends) + freshness verdict — ONE budgeted payload that is the KAG-lite unit of retrieval; this is the "multi-index" entry point (one unit, reachable from every index). Tests RED-first: unit payload completeness (every component present), budget respect, freshness verdict included, no bridge edge minted (S5 of the bridge law).
+- **T3** [S2,S5] — route: writer — commit: (pending) — the contract that closes the round: doc install.md "The deterministic multi-index" (what each index serves, the ranking_never rule, the KU reader as the multi-index entry) + plan.md §9 stamps "KAG-lite structural piece" closed with the Solver/embeddings explicitly OUT (D8/D9) and referenced for v2's L3(c) design. CHANGELOG block.
+
+## Log
+
+- **L1** (2026-12-05): user chose task 3 (the KAG-lite structural path) as the next round — incremental entry into KAG terrain without the reasoning engine. Registered-not-executed pending the user's go for the writers.
+- **L2** (2026-12-05): T1/T2/T3 implemented RED-first on `f5a6b32`, not committed (the parent owns git). Migration 017 `mq_indexes` (5 seeds, `ranking_never` as a CHECK = the anti-pattern rule as a physical constraint), engine reader `store::indexes::index_registry`, `GET /indexes` (registry, no 404 arm, whole-row byte budget), the additive `/summary` `indexes` count, engine `ku::knowledge_unit` + `GET /ku/<fact_id>` (fact + evidence + versions + both-ends symbols + the `trace` verdict, budgeted with the envelope as floor), usage kinds `/indexes` + `/ku`, `CANONICAL_TABLES` 31→32, migration count 16→17, docs in-unit (`docs/install.md` §13, `docs/plan.md` §9 round 5 + §7 KAG citation). Evidence: `crates/engine/tests/indexes.rs` (3), `crates/engine/tests/ku.rs` (4), `crates/daemon/tests/indexes.rs` (9); workspace suite green, zero rustc warnings (clippy is not installed in this environment). CHANGELOG block left to the parent.

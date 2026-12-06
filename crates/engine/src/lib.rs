@@ -90,6 +90,15 @@
 //! ([`knowledge::redact_declared_private`]) runs before the insert, and status
 //! moves only through the explicit transition. Waiting incidents are counted as
 //! the `incident` review-queue kind, so the developer reads one queue.
+//!
+//! v1.6.0 (round `kag-lite-v16` [S2,S3,S5]) formalizes the STRUCTURE KAG names,
+//! deterministically: [`store::indexes`] reads migration 017's declared index
+//! registry — one row per index naming its key shape, the query it serves, its
+//! freshness contract and, as a schema CHECK, that it never feeds ranking — and
+//! [`ku`] is the Knowledge Unit reader: one budgeted payload carrying a fact
+//! plus its evidence, its version history, the code symbols bridged to it and
+//! the [`trace`] verdict. No reasoning engine, no embedding (D8/D9): the Solver
+//! stays out of the daemon and semantic retrieval keeps its own v2 trigger.
 
 pub mod changelog;
 pub mod codegraph;
@@ -99,6 +108,7 @@ pub mod gitmeta;
 pub mod hook;
 pub mod incidents;
 pub mod knowledge;
+pub mod ku;
 pub mod query;
 pub mod registry;
 pub mod scope;

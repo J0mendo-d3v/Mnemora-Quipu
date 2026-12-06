@@ -365,7 +365,7 @@ fn schema_version_inside_access_fails_fast() {
         Ok(version) => panic!("schema_version inside a write returned {version}, not a fail-fast"),
         Err(other) => panic!("expected StoreError::ReentrantAccess, got: {other:?}"),
     }
-    assert_eq!(again, 16, "a version probe outside any access still works");
+    assert_eq!(again, 17, "a version probe outside any access still works");
 }
 
 /// Re-entrancy rule (JD-B-003): the raw accessor and its `with_connection` alias
@@ -474,13 +474,13 @@ fn fast_path_reopens_migrated_database() {
 
     // First open runs every migration (slow path, under `migrate.lock`).
     let first = Store::open(&path).expect("first open");
-    assert_eq!(first.schema_version().expect("schema version"), 16);
+    assert_eq!(first.schema_version().expect("schema version"), 17);
     first.close().expect("close");
 
     // Second open finds the database already current: nothing to migrate, so
     // the store must configure the connection on the fast path instead.
     let reopened = Store::open(&path).expect("reopen migrated database");
-    assert_eq!(reopened.schema_version().expect("schema version"), 16);
+    assert_eq!(reopened.schema_version().expect("schema version"), 17);
     let (journal, busy_timeout) = reopened
         .with_connection(|conn| {
             let journal: String = conn.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
@@ -506,23 +506,23 @@ fn migrate_twice_is_idempotent_and_schema_version_stable() {
     let (_dir, path) = temp_db();
 
     let first = Store::open(&path).expect("first open");
-    assert_eq!(first.schema_version().expect("schema version"), 16);
+    assert_eq!(first.schema_version().expect("schema version"), 17);
     let rows = first
         .with_connection(|conn| {
             conn.query_row("SELECT COUNT(*) FROM mq_schema_migrations", [], |r| r.get::<_, i64>(0))
         })
         .expect("count applied migrations");
-    assert_eq!(rows, 16, "migrations 001 through 016 applied exactly once each");
+    assert_eq!(rows, 17, "migrations 001 through 017 applied exactly once each");
     first.close().expect("close");
 
     let second = Store::open(&path).expect("second open");
-    assert_eq!(second.schema_version().expect("schema version"), 16);
+    assert_eq!(second.schema_version().expect("schema version"), 17);
     let rows = second
         .with_connection(|conn| {
             conn.query_row("SELECT COUNT(*) FROM mq_schema_migrations", [], |r| r.get::<_, i64>(0))
         })
         .expect("count applied migrations");
-    assert_eq!(rows, 16, "idempotent second migration run");
+    assert_eq!(rows, 17, "idempotent second migration run");
     second.close().expect("close");
 }
 
@@ -556,7 +556,7 @@ fn concurrent_open_migrate_is_serialized_by_migrate_lock() {
         })
         .collect();
     for handle in handles {
-        assert_eq!(handle.join().expect("worker thread"), 16);
+        assert_eq!(handle.join().expect("worker thread"), 17);
     }
 
     // Every contender observed the fully migrated schema; migration 001 ran
@@ -567,7 +567,7 @@ fn concurrent_open_migrate_is_serialized_by_migrate_lock() {
             conn.query_row("SELECT COUNT(*) FROM mq_schema_migrations", [], |r| r.get(0))
         })
         .expect("count applied migrations");
-    assert_eq!(rows, 16);
+    assert_eq!(rows, 17);
     let tables: i64 = store
         .with_connection(|conn| {
             conn.query_row(
@@ -583,12 +583,12 @@ fn concurrent_open_migrate_is_serialized_by_migrate_lock() {
     // tables each (data/idx/docsize/config: a contentless FTS5 table has no
     // _content shadow table), the T12 metric-event table, the C1 usage
     // counters, the three cold-archive tables of migration 013, the 014
-    // co-occurrence table, the 015 free-form usage-kind table and the 016
-    // incident ledger.
-    // Migrations 010/011/012/015/016 add no further ALTERed table (010 only adds
-    // a COLUMN to mq_files, the scan's stat gate; 015 and 016 ADD the tables
-    // counted above).
-    assert_eq!(tables, 43, "schema provides the T1-T8 tables, the three T10 FTS5 indexes, the 009 metric table, the mq_usage + mq_usage_free counters, the 013 archive tables, the 014 co-occurrence table and the 016 incident ledger");
+    // co-occurrence table, the 015 free-form usage-kind table, the 016
+    // incident ledger and the 017 declared index registry.
+    // Migrations 010/011/012/015/016/017 add no further ALTERed table (010 only
+    // adds a COLUMN to mq_files, the scan's stat gate; 015, 016 and 017 ADD the
+    // tables counted above).
+    assert_eq!(tables, 44, "schema provides the T1-T8 tables, the three T10 FTS5 indexes, the 009 metric table, the mq_usage + mq_usage_free counters, the 013 archive tables, the 014 co-occurrence table, the 016 incident ledger and the 017 index registry");
     store.close().expect("close");
 
     assert!(
@@ -620,7 +620,7 @@ fn existing_data_dir_mode_is_untouched_and_db_file_restricted() {
     let db_mode = fs::metadata(&path).expect("db file metadata").permissions().mode() & 0o777;
     assert_eq!(dir_mode, 0o755, "a pre-existing data directory keeps its mode");
     assert_eq!(db_mode, 0o600, "the database file is owner-only");
-    assert_eq!(store.schema_version().expect("schema version"), 16, "the store is still migrated");
+    assert_eq!(store.schema_version().expect("schema version"), 17, "the store is still migrated");
     store.close().expect("close");
 }
 
@@ -641,7 +641,7 @@ fn created_data_dir_and_db_file_permissions_are_restricted() {
     let db_mode = fs::metadata(&path).expect("db file metadata").permissions().mode() & 0o777;
     assert_eq!(dir_mode, 0o700, "a directory the store created is owner-only");
     assert_eq!(db_mode, 0o600, "the database file is owner-only");
-    assert_eq!(store.schema_version().expect("schema version"), 16, "the store is still migrated");
+    assert_eq!(store.schema_version().expect("schema version"), 17, "the store is still migrated");
     store.close().expect("close");
 }
 
@@ -712,7 +712,7 @@ fn migrate_lock_is_keyed_by_database_file() {
     // contention, so an uncontended open is not time-boxed here).
     let store_b = Store::open_with_migrate_lock_timeout(&b, Duration::from_millis(500))
         .expect("db B must open while db A's lock is held");
-    assert_eq!(store_b.schema_version().expect("schema version"), 16);
+    assert_eq!(store_b.schema_version().expect("schema version"), 17);
     store_b.close().expect("close");
     assert!(
         lock_path(&a).exists(),
@@ -741,7 +741,7 @@ fn migrate_lock_is_keyed_by_database_file() {
         })
         .collect();
     for handle in handles {
-        assert_eq!(handle.join().expect("worker thread"), 16);
+        assert_eq!(handle.join().expect("worker thread"), 17);
     }
 }
 
@@ -1016,7 +1016,7 @@ fn open_waits_while_a_live_lock_is_held_then_proceeds() {
     fs::remove_file(&lock).expect("release the live lock");
     let store = Store::open_with_migrate_lock_timeout(&path, Duration::from_millis(150))
         .expect("the same path opens once the holder released the lock");
-    assert_eq!(store.schema_version().expect("schema version"), 16, "the open then migrates");
+    assert_eq!(store.schema_version().expect("schema version"), 17, "the open then migrates");
     store.close().expect("close");
     assert!(!lock.exists(), "the open released the startup lock it acquired");
 }

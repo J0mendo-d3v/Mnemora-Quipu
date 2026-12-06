@@ -542,3 +542,108 @@ nothing promotes a row automatically.
 
 **Out of scope for this round (S5).** Exporting an incident to a GitHub issue. The ledger comes first; distribution is
 a later decision with its own round, so no incident is ever sent anywhere by this build.
+
+## 13. The deterministic multi-index
+
+The graph does not have one index: it has five. They were built one at a time, each for the query that needed it, and
+until this round they were only *implied* by the schema. Version 1.6 makes them a declared thing — the structural half
+of KAG's multi-index, without its reasoning engine (see "What is deliberately NOT adopted" at the end of this
+section).
+
+### The registry (`GET /indexes`, migration 017)
+
+`mq_indexes` holds one row per declared index, and each row answers four questions: what key it orders by
+(`key_shape`), which query it serves (`serves_query`), when it is fresh (`freshness_contract`), and that it never
+feeds ranking (`ranking_never`). The five shipped declarations are the indexes that already existed:
+
+| index | orders/looks up by | serves | fresh |
+|---|---|---|---|
+| `entity_cooccurrence` | the materialized unordered node pair, canonicalized `node_a < node_b` (migration 014) | `/entity/<id>/partners` | on fact-write, one increment per inserted fact row |
+| `source_versions` | `mq_source_versions` rows keyed by `(source_id, content_hash, version_label)` | `version_drift` coupling and a unit's version history | on changelog sync (same content, no new row) |
+| `bridge` | `mq_edges` ends, either side: knowledge node ↔ projected `code_symbol` node | `/trace` edges and a unit's linked symbols | on capture — `quipu_link` writes, readers never mint |
+| `subject` | `mq_facts.subject_node_id` (the B-tree `idx_mq_facts_subject` of migration 001) | `/graph/query` node walk, `/trace` | on fact-write: the fact row *is* the index |
+| `object` | `mq_facts.object_node_id` (the B-tree `idx_mq_facts_object` of migration 001) | `/graph/query` node walk, a unit's linked edges | on fact-write: the fact row *is* the index |
+
+```bash
+curl -s 127.0.0.1:7461/indexes | jq .
+# {"count":5,"indexes":[{"name":"bridge","key_shape":"…","serves_query":"…",
+#                        "freshness_contract":"…","ranking_never":true}, …],
+#  "truncated":false,"max_bytes":8192}
+```
+
+`/indexes` is a registry, not a lookup: it has **no 404 arm** and answers the same five rows for every scope, because
+the declarations are schema data rather than per-scope data. It pays the D28-P5 byte budget like every reading surface
+(`max_bytes`, default 8192, trimming whole declarations and reporting `truncated`), and `/summary` carries one
+additive key — `indexes`, the count of declared indexes — beside the frozen `totals` block. Per-index state belongs to
+`/indexes`, never to the totals.
+
+**One index, one home.** A declared index is written by a migration and read by `engine::store::indexes`; nothing else
+in the daemon re-lists it. Adding an index in a later round means a migration (the row) plus the read that uses it —
+never a second hand-maintained list in code, which is exactly the duplication this round removed.
+
+### The `ranking_never` rule is LAW, not a convention
+
+This is the one rule the schema enforces rather than describes:
+
+```sql
+ranking_never BOOLEAN NOT NULL DEFAULT 1 CHECK (ranking_never = 1)
+```
+
+No index row may ever declare itself a ranking input. A hand-written `INSERT` with `0` is refused, an `UPDATE` to `0`
+is refused, and omitting the column takes the default, which *is* the rule — there is no configuration key, no flag
+and no code path that lifts it. The reason is the same one that keeps the co-occurrence table out of the scores (its
+migration's "honesty note"): an index that shaped a ranking would stop being a deterministic lookup over stored keys
+and become a relevance mechanism, which is a different thing with a different admission bar (D8: retrieval is FTS5 +
+graph traversal + RRF + the ACT-R salience term). If such a mechanism is ever proposed, it arrives as its own round
+with its own evidence — not as a row in this table.
+
+### The Knowledge Unit reader (`GET /ku/<fact_id>`)
+
+A **Knowledge Unit** is not a new table. `mq_facts` already carries subject, predicate, object, the bitemporal columns,
+the provenance and the lifecycle; the unit is the declaration of that shape as the unit of *retrieval*. `GET
+/ku/<fact_id>` serves it as ONE budgeted payload:
+
+```bash
+curl -s "127.0.0.1:7461/ku/12?scope=mnemora-quipu@318b177d" | jq 'keys'
+# ["evidences","fact","max_bytes","object","reason","scope","symbols","topic","truncated","verdict","versions"]
+```
+
+- `fact` — the fact row (predicate, text, lifecycle, derived freshness, expiry, supersede link, recorded_at,
+  attributes);
+- `evidences` — its `mq_fact_evidence` rows, each with the state the trace classifies (`present`, `stale_source`,
+  `orphan`, `missing`);
+- `versions` — the version history of the sources it cites (`mq_source_versions`: verbatim label, file hash, line
+  range, bullet count, footer destination) — empty when it cites nothing;
+- `symbols` — the code symbols bridged to it, resolved through `mq_edges` to `mq_code_symbols` at **either** end
+  (`end: "source"|"target"`, plus the file path, kind and declaration lines); a projected node whose symbol row is
+  gone still reports its identity, so a link is never hidden;
+- `verdict` + `reason` — the freshness verdict, produced by the same `engine::trace` call `/trace` makes, so a unit
+  and a trace of one fact can never disagree (including the honesty line that a fact with no evidence is never
+  `active` — it is `needs_review` / `no_evidence`);
+- `topic`, `object`, `scope` — the context: the subject node, the object node or scalar value, and the canonical scope
+  id.
+
+This is the multi-index **entry point**: one fact is reachable from any of the five declared indexes (its subject, its
+object, the pairs it forms, the versions it cites, the symbols it is bridged to), and the unit hands back all of those
+at once instead of making the caller run five reads. It is a read, full stop: no edge is minted (D24-H3 — `quipu_link`
+stays the only bridge author, pinned by a test), no access-log row is written, no freshness transition happens.
+
+An unknown fact id is a `404` naming the fact and the scope; a non-integer id is a `400`. Budget: the collectable rows
+are trimmed in a documented order — linked symbols first, then version rows, then evidence rows, whole rows only —
+until the payload fits `max_bytes` (default 8192) with `truncated: true`. The fact row and its verdict are the answer
+and are never dropped, so a budget below the envelope returns the envelope, exactly like `/decisions`.
+
+Both reads are served reads in the D28-P5 sense and accrue under their own kinds: `/indexes` and `/ku` appear in the
+per-kind listing of `/summary` and `/status` (`usage.kinds`), measured on the payload the caller received.
+
+### What is deliberately NOT adopted
+
+KAG ships three things; this round took one.
+
+- **The Solver (a reasoning engine) — never.** D8/D9 exclude it from the daemon for good: multi-step querying is the
+  host agent's pattern, not a resident service's. Nothing in this round plans multi-step reasoning here.
+- **Semantic embeddings — v2 candidate, with its own trigger.** `docs/plan.md` §9 registers it as v2's L3(c) design
+  with the explicit `>50k facts` trigger (or a measured cross-repo lexical failure). Not a default, not an option in
+  this build: retrieval today is FTS5 + graph traversal + RRF + ACT-R, all deterministic.
+- **Knowledge Units as a new store — no.** The unit is a reader over rows that already existed; the multi-index is a
+  declaration of indexes that already existed. That is the whole point of calling this the *structural* piece.

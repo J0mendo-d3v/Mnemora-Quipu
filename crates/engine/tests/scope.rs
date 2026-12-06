@@ -313,7 +313,7 @@ fn migration_002_upgrades_an_existing_001_database() {
     let store = Store::open(&path).expect("open upgrades the database");
     assert_eq!(
         store.schema_version().expect("schema version"),
-        16,
+        17,
         "002 plus the later additive migrations apply to a 001 database"
     );
     let (migrations, scopes, bindings_table, scope_columns) = store
@@ -335,7 +335,7 @@ fn migration_002_upgrades_an_existing_001_database() {
             Ok((migrations, scopes, bindings_table, scope_columns))
         })
         .expect("inspect upgraded schema");
-    assert_eq!(migrations, 16, "001 through 016 are each recorded once");
+    assert_eq!(migrations, 17, "001 through 017 are each recorded once");
     assert_eq!(scopes, 1, "pre-existing 001 data survives the upgrade");
     assert_eq!(bindings_table, 1, "migration 002 created mq_scope_bindings");
     assert_eq!(scope_columns, 1, "migration 002 added mq_scopes.scope_id");
