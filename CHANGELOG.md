@@ -13,6 +13,15 @@ describes the stage (round `v1.3-dogfood`, S1).
 
 Nothing yet — the next release writes here.
 
+## [1.6.0] - 2026-12-05
+
+### Added
+
+ * The deterministic multi-index (KAG-lite, first structural entry): migration 017 `mq_indexes` declares every index with `ranking_never` as a physical CHECK — no index may ever feed retrieval ranking (the anti-pattern rule as schema law).
+ * `GET /indexes`: the budgeted registry (5 declared: cooccurrence, source_versions, bridge, subject, object).
+ * `GET /ku/<fact_id>`: the Knowledge Unit reader — fact + evidence + version history + linked code symbols (both bridge ends) + freshness verdict in ONE budgeted payload; the multi-index entry point.
+ * Deliberately NOT adopted (D8/D9): the KAG Solver (reasoning engine) and semantic embeddings (v2 L3(c) with its >50k-facts trigger).
+
 ## [1.5.1] - 2026-12-05
 
 ### Added
