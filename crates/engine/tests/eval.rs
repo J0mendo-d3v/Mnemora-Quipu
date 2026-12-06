@@ -54,7 +54,7 @@ fn acme() -> ScopeId {
 /// the engine assigns), then the curated nodes, facts and edges in corpus order.
 fn fixture_store() -> (TempDir, Store, i64) {
     let dir = tempfile::tempdir().expect("system temp dir");
-    let store = Store::open(&dir.path().join("mnemora.db")).expect("open");
+    let store = Store::open(dir.path().join("mnemora.db")).expect("open");
     let scope = acme();
     let root = fixture_root();
     let scan = scan_changed_files(&root, &[]).expect("scan the fixture repository");
