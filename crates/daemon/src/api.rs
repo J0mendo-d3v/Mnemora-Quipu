@@ -73,6 +73,20 @@
 //!   and the trace verdict — the multi-index entry point, with the same legible
 //!   404 an unknown fact has on `/trace`.
 //!
+//!   `GET /source/<id>/facts?scope=<id>&max_rows=&max_bytes=` and
+//!   `GET /file/facts?path=<repo-relative>&scope=<id>&max_rows=&max_bytes=` are
+//!   the REVERSE index (round v1.8.0, T2 [S5]): which facts cite a source, and
+//!   which facts a path reaches through its evidence locators and its
+//!   bridge-linked symbols. Both are read-only, budgeted, and accrue under their
+//!   own usage kinds; the source arm has a legible 404, the path arm answers an
+//!   empty page because a path is not an identity of the store.
+//!
+//!   `POST /review` accepts one new candidate kind, `ontology_term` (round
+//!   v1.8.0, T3 [S6]): accepting it DECLARES the predicate/node-type term, or —
+//!   with `synonym_of` — records it as a declared synonym of the term it names.
+//!   `POST /capture` reports the proposals it queued under the additive
+//!   `ontology_review_ids` key, per item and at the top level.
+//!
 //! Observability surfaces (T12 hardening):
 //!
 //! - `GET /metrics?since=<rfc3339>` reports persisted behaviour aggregates
@@ -243,6 +257,20 @@ fn knowledge_error(error: engine::knowledge::KnowledgeError) -> ApiError {
     }
 }
 
+/// Declared-vocabulary rejections (round v1.8.0, S6): a synonym that names no
+/// declared term, and a proposal whose payload does not name a term, are `400`s
+/// that say why — a reviewer's decision is never silently approximated.
+fn ontology_error(error: engine::ontology::OntologyError) -> ApiError {
+    use engine::ontology::OntologyError;
+    let message = error.to_string();
+    match error {
+        OntologyError::Sqlite(_) | OntologyError::Store(_) => ApiError::Internal(message),
+        OntologyError::NotAnOntologyCandidate(_)
+        | OntologyError::MalformedPayload(_)
+        | OntologyError::UnknownSynonym(..) => ApiError::BadRequest(message),
+    }
+}
+
 /// Cold-archive rejections (S2/S4): a fact of another scope is a `404`, and
 /// every deterministic refusal (a live fact, a fact still referenced by a hot
 /// row, a revert with nothing to revert) is a `400` whose body says why.
@@ -286,6 +314,10 @@ pub fn route(request: &Request, state: &DaemonState) -> Response {
             .and_then(|()| trace_fact(request, state, path.trim_start_matches("/trace/"))),
         path if path.starts_with("/ku/") => method(request, "GET")
             .and_then(|()| knowledge_unit(request, state, path.trim_start_matches("/ku/"))),
+        path if path.starts_with("/source/") => {
+            method(request, "GET").and_then(|()| source_facts(request, state, path))
+        }
+        "/file/facts" => method(request, "GET").and_then(|()| file_facts(request, state)),
         path if path.starts_with("/entity/") => {
             method(request, "GET").and_then(|()| entity_partners(request, state, path))
         }
@@ -364,6 +396,8 @@ const ENDPOINT_KEYS: &[&str] = &[
     "/metrics",
     "/doctor",
     "/indexes",
+    "/source",
+    "/file",
 ];
 
 fn endpoint_key(path: &str) -> &'static str {
@@ -375,6 +409,12 @@ fn endpoint_key(path: &str) -> &'static str {
     }
     if path.starts_with("/ku/") {
         return "/ku";
+    }
+    if path.starts_with("/source/") {
+        return "/source";
+    }
+    if path == "/file/facts" {
+        return "/file";
     }
     ENDPOINT_KEYS
         .iter()
@@ -1273,6 +1313,152 @@ fn entity_partners(
     // never fails a read, and the 404 arms above never reach this line.
     state.record_usage(&scope, UsageKind::EntityPartners, &value);
     Ok(value)
+}
+
+// ---------------------------------------------------------------------------
+// GET /source/<id>/facts and GET /file/facts — the reverse index (T2, v1.8.0)
+// ---------------------------------------------------------------------------
+
+/// `GET /source/<id>/facts?scope=<id>&max_rows=<n>&max_bytes=<n>` — which facts
+/// cite one source (round v1.8.0, T2 [S5]; KAG §5.5's fragment → knowledge
+/// direction, read from the evidence rows this graph already stores).
+///
+/// The answer is the inverse of `/trace`'s evidence list and `/ku`'s unit: every
+/// fact whose `mq_fact_evidence.source_id` is this source, with the locators that
+/// cited it. An id that names no source of the resolved scope is a `404` naming
+/// both — never an empty page that would read as "nothing cites it".
+///
+/// Budgets are the D28-P5 pair every reading surface carries: `max_rows`
+/// (default 25) caps the list, `max_bytes` (default 8192) trims whole rows from
+/// the serialized page — a row is dropped, never sliced — and `truncated`
+/// reports every cut, from either budget.
+fn source_facts(request: &Request, state: &DaemonState, path: &str) -> Result<Value, ApiError> {
+    let Some(id_text) = path
+        .strip_prefix("/source/")
+        .and_then(|rest| rest.strip_suffix("/facts"))
+    else {
+        return Err(ApiError::NotFound(format!("unknown endpoint {path}")));
+    };
+    let source_id = id_text.parse::<i64>().map_err(|_| {
+        ApiError::BadRequest(format!(
+            "source id must be an integer, got {id_text:?}"
+        ))
+    })?;
+    let scope = scope_for(request, None, state)?;
+    let canonical = scope.to_string();
+    let max_rows = usizefield(request, &["max_rows"], query::consts::DEFAULT_MAX_ROWS)?;
+    let max_bytes = usizefield(request, &["max_bytes"], query::consts::DEFAULT_MAX_BYTES)?;
+
+    let found = state
+        .store
+        .read(|conn| engine::reverse::facts_for_source(conn, &canonical, source_id))?;
+    let Some(found) = found else {
+        return Err(ApiError::NotFound(format!(
+            "source {source_id} does not exist in scope {canonical}"
+        )));
+    };
+    let value = reverse_page(
+        &canonical,
+        json!({
+            "id": found.source.id,
+            "source_type": found.source.source_type,
+            "uri": found.source.uri,
+        }),
+        found.page,
+        max_rows,
+        max_bytes,
+    );
+    state.record_usage(&scope, UsageKind::SourceFacts, &value);
+    Ok(value)
+}
+
+/// `GET /file/facts?path=<repo-relative path>&scope=<id>&max_rows=&max_bytes=`
+/// — which facts a file reaches, through BOTH stored relations (round v1.8.0,
+/// T2 [S5]): the evidence rows whose source uri is that path, and the bridge
+/// edges of the symbols the file declares.
+///
+/// A path is not an identity of the store, so a path nothing reaches answers an
+/// empty page instead of a `404` — the inventory of what a repo contains belongs
+/// to `/sync`, not here. A missing `path` is a `400` naming the parameter.
+fn file_facts(request: &Request, state: &DaemonState) -> Result<Value, ApiError> {
+    let Some(path) = request.query("path").map(str::to_owned) else {
+        return Err(ApiError::BadRequest(
+            "path is required for /file/facts (a repo-relative path)".to_owned(),
+        ));
+    };
+    let path = path.trim_start_matches('/').to_owned();
+    if path.is_empty() || path.split('/').any(|segment| segment == "..") {
+        return Err(ApiError::BadRequest(format!(
+            "path must be a repo-relative path, got {path:?}"
+        )));
+    }
+    let scope = scope_for(request, None, state)?;
+    let canonical = scope.to_string();
+    let max_rows = usizefield(request, &["max_rows"], query::consts::DEFAULT_MAX_ROWS)?;
+    let max_bytes = usizefield(request, &["max_bytes"], query::consts::DEFAULT_MAX_BYTES)?;
+
+    let page = state
+        .store
+        .read(|conn| engine::reverse::facts_for_path(conn, &canonical, &path))?;
+    let value = reverse_page(&canonical, json!({ "path": path }), page, max_rows, max_bytes);
+    state.record_usage(&scope, UsageKind::FileFacts, &value);
+    Ok(value)
+}
+
+/// The shared envelope of the two reverse reads: the reached facts, the row cap
+/// and the byte budget applied in that order (whole rows only), and the
+/// truncation flag either cut sets.
+fn reverse_page(
+    canonical: &str,
+    target: Value,
+    page: engine::reverse::FactsPage,
+    max_rows: usize,
+    max_bytes: usize,
+) -> Value {
+    let mut truncated = page.truncated;
+    let mut rows: Vec<Value> = page.rows.iter().map(citing_fact_json).collect();
+    if rows.len() > max_rows {
+        rows.truncate(max_rows);
+        truncated = true;
+    }
+    while !rows.is_empty() {
+        let bytes = rows_bytes(&rows).unwrap_or(usize::MAX);
+        if bytes <= max_bytes {
+            break;
+        }
+        rows.pop();
+        truncated = true;
+    }
+    let mut envelope = json!({
+        "scope": canonical,
+        "count": rows.len(),
+        "total": page.total,
+        "facts": rows,
+        "truncated": truncated,
+        "max_rows": max_rows,
+        "max_bytes": max_bytes,
+    });
+    if let (Some(object), Value::Object(target)) = (envelope.as_object_mut(), target) {
+        for (key, value) in target {
+            object.insert(key, value);
+        }
+    }
+    envelope
+}
+
+/// One reached fact as the wire renders it. The two proof arrays are kept apart
+/// on purpose: `locators` come from the evidence rows, `symbols` from the bridge,
+/// and a caller can tell which relation reached the fact.
+fn citing_fact_json(row: &engine::reverse::CitingFact) -> Value {
+    json!({
+        "fact_id": row.fact_id,
+        "predicate": row.predicate,
+        "fact_text": row.fact_text,
+        "lifecycle_state": row.lifecycle_state,
+        "derived_freshness": row.derived_freshness,
+        "locators": row.locators,
+        "symbols": row.symbols,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -2396,6 +2582,7 @@ fn capture(request: &Request, state: &DaemonState) -> Result<Value, ApiError> {
                 "derived_freshness": result.derived_freshness,
                 "occurrence_count": result.occurrence_count,
                 "review_candidate_id": result.review_candidate_id,
+                "ontology_review_ids": result.ontology_candidate_ids,
                 "counts_written": usize::from(result.created),
                 "dedup_outcome": dedup_outcome(result),
                 "subject_node_id": subject_node_id,
@@ -2423,6 +2610,7 @@ fn capture(request: &Request, state: &DaemonState) -> Result<Value, ApiError> {
         "derived_freshness": first.map(|(_, _, result)| Value::from(result.derived_freshness.clone())).unwrap_or(Value::Null),
         "occurrence_count": first.map(|(_, _, result)| Value::from(result.occurrence_count)).unwrap_or(Value::Null),
         "review_candidate_id": first.map(|(_, _, result)| Value::from(result.review_candidate_id)).unwrap_or(Value::Null),
+        "ontology_review_ids": first.map(|(_, _, result)| Value::from(result.ontology_candidate_ids.clone())).unwrap_or(Value::Null),
         "counts_written": created_count,
         "dedup_outcome": outcome,
         "subject_node_id": first.map(|(_, subject, _)| Value::from(*subject)).unwrap_or(Value::Null),
@@ -3301,24 +3489,47 @@ fn review(request: &Request, state: &DaemonState) -> Result<Value, ApiError> {
         };
         let decided_by = string_field(&body, "decided_by").unwrap_or_else(|| "reviewer".to_owned());
         let canonical = scope.to_string();
-        let owner: Option<String> = state.store.with_connection(|conn| {
+        let owner: Option<(String, String)> = state.store.with_connection(|conn| {
             conn.query_row(
-                "SELECT scope_id FROM mq_review_candidates WHERE id = ?1",
+                "SELECT scope_id, kind FROM mq_review_candidates WHERE id = ?1",
                 params![id],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()
         })?;
-        if owner.as_deref() != Some(canonical.as_str()) {
+        if owner.as_ref().map(|(owner, _)| owner.as_str()) != Some(canonical.as_str()) {
             return Err(ApiError::NotFound(format!(
                 "review candidate {id} not found in this scope"
             )));
         }
-        let candidate = state
-            .store
-            .write(|tx| {
-                engine::store::freshness::decide_candidate(tx, id, mapped, &decided_by)
-            })?;
+        // S6 (round v1.8.0): accepting an ontology proposal DECLARES the term —
+        // or, with `synonym_of`, records it as a declared synonym of an existing
+        // one (D15: the human decides which). Every other kind keeps the shared
+        // decision path untouched.
+        let is_ontology = owner
+            .as_ref()
+            .is_some_and(|(_, kind)| kind == "ontology_term");
+        let synonym_of = string_field(&body, "synonym_of");
+        let candidate = if is_ontology {
+            state
+                .store
+                .write_ontology(|tx| {
+                    engine::ontology::decide(
+                        tx,
+                        id,
+                        mapped,
+                        &decided_by,
+                        synonym_of.as_deref(),
+                    )
+                })
+                .map_err(ontology_error)?
+        } else {
+            state
+                .store
+                .write(|tx| {
+                    engine::store::freshness::decide_candidate(tx, id, mapped, &decided_by)
+                })?
+        };
         return Ok(json!({
             "reviewed": 1,
             "candidate": candidate_json(&candidate),

@@ -23,10 +23,11 @@ use common::{Daemon, MiniRepo, expect_ok};
 use rusqlite::{Connection, params};
 use serde_json::json;
 
-/// The five declared indexes of the shipped registry, in name order.
-const SEEDED: [&str; 5] = [
+/// The six declared indexes of the shipped registry, in name order.
+const SEEDED: [&str; 6] = [
     "bridge",
     "entity_cooccurrence",
+    "evidence_inverse",
     "object",
     "source_versions",
     "subject",
@@ -112,7 +113,7 @@ fn indexes_serves_the_declared_registry() {
         ["count", "indexes", "max_bytes", "truncated"].into_iter().collect(),
         "registry shape: {page}"
     );
-    assert_eq!(page["count"], 5, "{page}");
+    assert_eq!(page["count"], 6, "{page}");
     assert_eq!(page["truncated"], false, "{page}");
     assert_eq!(page["max_bytes"], 8192, "the documented default budget: {page}");
 
@@ -156,7 +157,7 @@ fn indexes_serves_the_declared_registry() {
     // nothing was captured in (named here) gets the declared list instead of a
     // 404.
     let named = expect_ok(daemon.get("/indexes?scope=elsewhere-fixture@89abcdef"));
-    assert_eq!(named["count"], 5, "{named}");
+    assert_eq!(named["count"], 6, "{named}");
 }
 
 /// T1/S4: the registry pays the D28-P5 budget like every reading surface — rows
@@ -198,7 +199,7 @@ fn summary_adds_the_indexes_count_and_keeps_the_totals_shape() {
     );
 
     assert_eq!(
-        summary["indexes"], 5,
+        summary["indexes"], 6,
         "the count of declared indexes, and nothing per index: {summary}"
     );
     // Per-index state belongs to the reader, not to the totals payload.

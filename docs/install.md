@@ -545,16 +545,16 @@ a later decision with its own round, so no incident is ever sent anywhere by thi
 
 ## 13. The deterministic multi-index
 
-The graph does not have one index: it has five. They were built one at a time, each for the query that needed it, and
-until this round they were only *implied* by the schema. Version 1.6 makes them a declared thing — the structural half
-of KAG's multi-index, without its reasoning engine (see "What is deliberately NOT adopted" at the end of this
-section).
+The graph does not have one index: it has six. They were built one at a time, each for the query that needed it, and
+until version 1.6 they were only *implied* by the schema, which made them a declared thing — the structural half of
+KAG's multi-index, without its reasoning engine (see "What is deliberately NOT adopted" at the end of this section).
+Version 1.8 adds the sixth (`evidence_inverse`, §18), declared exactly like the other five.
 
 ### The registry (`GET /indexes`, migration 017)
 
 `mq_indexes` holds one row per declared index, and each row answers four questions: what key it orders by
 (`key_shape`), which query it serves (`serves_query`), when it is fresh (`freshness_contract`), and that it never
-feeds ranking (`ranking_never`). The five shipped declarations are the indexes that already existed:
+feeds ranking (`ranking_never`). The five declarations of version 1.6 are the indexes that already existed:
 
 | index | orders/looks up by | serves | fresh |
 |---|---|---|---|
@@ -563,15 +563,16 @@ feeds ranking (`ranking_never`). The five shipped declarations are the indexes t
 | `bridge` | `mq_edges` ends, either side: knowledge node ↔ projected `code_symbol` node | `/trace` edges and a unit's linked symbols | on capture — `quipu_link` writes, readers never mint |
 | `subject` | `mq_facts.subject_node_id` (the B-tree `idx_mq_facts_subject` of migration 001) | `/graph/query` node walk, `/trace` | on fact-write: the fact row *is* the index |
 | `object` | `mq_facts.object_node_id` (the B-tree `idx_mq_facts_object` of migration 001) | `/graph/query` node walk, a unit's linked edges | on fact-write: the fact row *is* the index |
+| `evidence_inverse` | `mq_fact_evidence.source_id` read backwards, plus the bridge ends (migration 021, version 1.8) | `/source/<id>/facts` and `/file/facts` | on capture: the evidence row *is* the index |
 
 ```bash
 curl -s 127.0.0.1:7461/indexes | jq .
-# {"count":5,"indexes":[{"name":"bridge","key_shape":"…","serves_query":"…",
+# {"count":6,"indexes":[{"name":"bridge","key_shape":"…","serves_query":"…",
 #                        "freshness_contract":"…","ranking_never":true}, …],
 #  "truncated":false,"max_bytes":8192}
 ```
 
-`/indexes` is a registry, not a lookup: it has **no 404 arm** and answers the same five rows for every scope, because
+`/indexes` is a registry, not a lookup: it has **no 404 arm** and answers the same six rows for every scope, because
 the declarations are schema data rather than per-scope data. It pays the D28-P5 byte budget like every reading surface
 (`max_bytes`, default 8192, trimming whole declarations and reporting `truncated`), and `/summary` carries one
 additive key — `indexes`, the count of declared indexes — beside the frozen `totals` block. Per-index state belongs to
@@ -623,9 +624,9 @@ curl -s "127.0.0.1:7461/ku/12?scope=mnemora-quipu@318b177d" | jq 'keys'
 - `topic`, `object`, `scope` — the context: the subject node, the object node or scalar value, and the canonical scope
   id.
 
-This is the multi-index **entry point**: one fact is reachable from any of the five declared indexes (its subject, its
-object, the pairs it forms, the versions it cites, the symbols it is bridged to), and the unit hands back all of those
-at once instead of making the caller run five reads. It is a read, full stop: no edge is minted (D24-H3 — `quipu_link`
+This is the multi-index **entry point**: one fact is reachable from any of the declared indexes (its subject, its
+object, the pairs it forms, the versions it cites, the symbols it is bridged to, and its evidence — §18 reads that last
+one backwards), and the unit hands back all of those at once instead of making the caller run five reads. It is a read, full stop: no edge is minted (D24-H3 — `quipu_link`
 stays the only bridge author, pinned by a test), no access-log row is written, no freshness transition happens.
 
 An unknown fact id is a `404` naming the fact and the scope; a non-integer id is a `400`. Budget: the collectable rows
@@ -771,3 +772,182 @@ curl -s 127.0.0.1:7461/status | jq .telemetry
 `telemetry` is an additive sibling of `usage`, `jobs` and `engram`; every key `/status` had before keeps its name,
 type and meaning. The counts describe the calls served *before* this read (the payload is built first), exactly like
 the `usage` counters — so `/status` never counts itself.
+
+## 17. Reference and module resolution (`mq_unresolved_refs`)
+
+Until version 1.8 the code graph *stored* imports and resolved none of them: every import is a `pending` row in
+`mq_unresolved_refs`, and "pending" was the whole story. Version 1.8 adds the pass that answers where each import
+points, using the project's own declared rules rather than a string concatenation — Mejoras 1 and 18 of
+`docs/review/`, which is the "big bet" the earlier rounds deferred.
+
+### The four verdicts (migration 019)
+
+Migration 019 rebuilds the ref table (a `CHECK` cannot be `ALTER`ed) with the widened state vocabulary and the evidence
+columns. Every ref lands in exactly one state:
+
+| state | meaning | recorded evidence |
+|---|---|---|
+| `resolved` | one destination, proven by the project's rules | `target_path`, plus `target_symbol_id` when the import names a binding that the resolved file declares |
+| `external` | the dependency is outside this repository — **not a failure** | `resolution_reason` (`declared_dependency`, `outside_the_module`, `standard_library`) |
+| `ambiguous` | several plausible destinations; nothing is chosen | one `mq_ref_candidates` row per destination |
+| `failed` | no destination | `resolution_reason` (`module_not_found`, `ambiguous`-free cases, `no_module_provider:<lang>`, …) |
+
+Every verdict also records the rule that produced it (`resolution_rule`: `ts.relative`, `tsconfig.paths`,
+`tsconfig.baseUrl`, `package.exports`, `package.imports`, `package.dependency`, `cargo.module`, `cargo.member`,
+`cargo.dependency`, `go.module_path`, `relative`), the attempts, and the resolver version.
+
+```bash
+sqlite3 ~/.mnemora/data/mnemora.db \
+  "SELECT f.path, r.ref_name, r.status, r.resolution_rule, r.target_path, r.resolution_reason
+     FROM mq_unresolved_refs r JOIN mq_files f ON f.id = r.from_file_id
+    ORDER BY f.path, r.id;"
+# src/main.ts|@lib/util|resolved|tsconfig.paths|src/lib/util.ts|
+# src/main.ts|left-pad|external|package.dependency||declared_dependency
+```
+
+A name is never a relation: a binding that merely *matches* a declaration somewhere proves nothing (Mejora 18's
+acceptance criterion 2). A `resolved` verdict always names the file it proved; the symbol id is filled only when the
+declaring file really holds the binding — a side-effect import, a Go package and a re-export prove the module and claim
+nothing more. Overloads share a name by design, so the lowest symbol id wins (the same rule `POST /link` applies).
+
+### Who resolves what (S4)
+
+| pack | rules |
+|---|---|
+| TypeScript / TSX / JS | relative paths; `tsconfig.json`/`jsconfig.json` `paths` (most specific pattern wins, every target probed) and `baseUrl`; `package.json` `exports`/`imports` (every declared condition is a candidate) and its dependency lists |
+| Rust | `crate`/`self`/`super` module paths, crate-root items, workspace members from the root `Cargo.toml` (literal members and one trailing `/*` glob), each member's `[dependencies]`, `std`/`core`/`alloc` |
+| Go | the `go.mod` module path (the longest matching module wins), nested modules included |
+| every other pack | **relative specifiers only**; anything else is `failed` with `no_module_provider:<lang>` |
+
+That last row is deliberate: Mejora 18 says a provider lands "sólo cuando exista evidencia suficiente", so a pack
+without one reports the absence instead of filing a Python/Java/C# module as `external`, which nothing in the tree
+proves.
+
+Two honest limits, stated rather than discovered: a *conditional* `exports` branch that exists on disk is a candidate,
+not a pick (the compiler resolves differently from the runtime/bundler, and this pass does not guess which one is
+speaking); and a nested `tsconfig.json`/`package.json` is not read in v1.8 — only the repository root's.
+
+### When it runs, and when it goes stale
+
+Resolution runs inside `/sync` right after the parse phase, and only over the refs that are **due**:
+
+- the ref is `pending` (a new or rewritten import);
+- its stored `resolver_version` is not this build's (`RESOLVER_VERSION` in `crates/engine/src/codegraph/resolution.rs`);
+- the manifests that govern *its* ecosystem changed (`config_fingerprint`: `tsconfig.json`/`jsconfig.json`/
+  `package.json` for TS, the root and member `Cargo.toml`s for Rust, every `go.mod` for Go) — so editing a tsconfig
+  re-resolves the TypeScript refs and leaves the Go ones alone;
+- or a `resolved` verdict's destination stopped being true (the target file is no longer indexed, or the symbol row it
+  named is gone).
+
+A sync with nothing due resolves nothing: `resolution.attempted` is `0` and no attempt counter moves, so the warm-sync
+skip of version 1.7 keeps intact. The phase reports itself additively:
+
+```bash
+curl -s -XPOST 127.0.0.1:7461/sync -d '{"root":"/path/to/repo"}' | jq '{timings, resolution}'
+# {"timings":{"resolve_ms":1,…},
+#  "resolution":{"attempted":4,"unchanged":0,"resolved":1,"external":1,"failed":2,"ambiguous":0,"candidates":0}}
+```
+
+**The resolver identity is not the extractor identity.** Version 1.7 records *what parsed the bytes* (`parser_id`,
+`grammar_revision`, `extractor_version`); resolution is a second question — *what decided where the import points* — so
+it carries its own version in its own column. Bumping `RESOLVER_VERSION` re-resolves every stored ref **without
+re-parsing a single file**: no content hash, parser id or extractor version is touched, and the file phase still skips
+unchanged files. A pre-019 row holds `legacy/unknown`, which matches no running resolver, so the first pass after the
+upgrade converges instead of trusting a verdict nobody wrote.
+
+**Resolution writes code-ref state only.** No `mq_edges` row is minted, no node is created, no fact changes: `quipu_link`
+remains the sole author of bridge edges (D24-H3), and `crates/engine/tests/resolution.rs` pins the edge count across a
+pass.
+
+## 18. The reverse index (`GET /source/<id>/facts`, `GET /file/facts`)
+
+KAG keeps typed cross-links between the structured knowledge and the fragment that produced it, so retrieval runs in
+both directions (§5.5 of `docs/review/MNEMORA_QUIPU_KAG_REVERSE_ENGINEERING.md`). This graph already stored both
+directions — a fact cites its sources through `mq_fact_evidence`, and `quipu_link` bridges knowledge nodes to code
+symbols — but nothing answered the inverse question. Version 1.8 declares it (migration 021 adds the
+`evidence_inverse` row to `mq_indexes`, `ranking_never = 1`) and serves it:
+
+```bash
+curl -s "127.0.0.1:7461/source/12/facts?max_rows=10" | jq .
+# {"scope":"…","id":12,"source_type":"file","uri":"docs/ledger.md","count":1,"total":1,
+#  "facts":[{"fact_id":3,"predicate":"written_to","locators":["lines 12-20"],"symbols":[],…}],
+#  "truncated":false,"max_rows":10,"max_bytes":8192}
+
+curl -s "127.0.0.1:7461/file/facts?path=src/ledger.ts" | jq '.facts[] | {fact_id, locators, symbols}'
+```
+
+A repo-relative path reaches knowledge through **both** stored relations, and the two proof arrays keep them apart:
+
+- `locators` — the evidence rows whose source `uri` is that path (what capture and the changelog reader write);
+- `symbols` — the `mq_code_symbols` the file declares, projected onto `code_symbol` nodes, the `mq_edges` touching
+  them, and the facts at the other end of such an edge.
+
+A fact reached by both is **one** row carrying both proofs. Rows are ordered by fact id, capped at `FACT_CAP` (200) in
+the engine and at `max_rows` (default 25) on the wire, and byte-budgeted (`max_bytes`, default 8192) with whole rows
+dropped and `truncated` reporting every cut.
+
+A source id that is not of the resolved scope is a `404` naming both. A path is not an identity of the store, so a path
+nothing reaches answers an empty page (what a repo contains belongs to `/sync`, not here). Both reads are served reads
+under D28-P5 and accrue under their own kinds (`/source`, `/file`); neither mints an edge or records an access. Cold
+facts (migration 013's archive) are not in the answer: a "which facts cite this" read names live claims.
+
+## 19. The declared ontology (`ontology_term` review kind, migration 020)
+
+KAG's schema-constrained extractor feeds a project schema to a model pipeline so the model emits only allowed types
+(§5.2). There is no model here, and the agent — not a pipeline — authors facts. So version 1.8 adopts the *declaration*
+and its consequence is a review, never a rejection:
+
+> a capture whose predicate or node type is outside the vocabulary is still written (a novel predicate is exactly the
+> Complementary case: `lifecycle_state = candidate`) and an `ontology_term` proposal is queued. Accepting it declares
+> the term, or records it as a synonym of the term it names — the human decides which (D15).
+
+`mq_ontology_terms` holds one row per declared term: `kind` (`predicate` | `node_type`), the normalized `term`,
+`declared_by` (`seed` | `capture` | `review`) and `synonym_of` for a declared equivalence.
+
+### The seed, and the two modes
+
+The vocabulary is seeded from what the graph already says — every predicate in `mq_facts` and every `node_type` in
+`mq_nodes` — and the seed runs **at every store open** (`ontology::seed_vocabulary`, idempotent), not once inside the
+migration: a seed baked into the DDL would declare only the terms that existed at the upgrade instant.
+
+KAG §5.2's own lesson is that a project needs both modes, and the empty case is what expresses the first one:
+
+- a kind with **no declared term** is **open** (discovery mode): nothing is declared, so no capture can be "outside"
+  it. A brand-new store is here, so it is not buried in proposals;
+- a kind with **at least one declared term** is **closed**: a novel term is outside and queues one proposal.
+
+```bash
+sqlite3 ~/.mnemora/data/mnemora.db "SELECT kind, term, declared_by FROM mq_ontology_terms ORDER BY kind, term;"
+# node_type|entity|seed
+# node_type|topic|seed
+# predicate|requires|seed
+# predicate|uses|seed
+```
+
+### Capture and the review
+
+An in-vocabulary capture is byte-for-byte what it always was. An out-of-vocabulary one gains
+`ontology_review_ids` (additive, on the response and per item) and one pending proposal:
+
+```bash
+curl -s -XPOST 127.0.0.1:7461/capture -d '{"anchors":[{"node":"Invoice","predicate":"requires","object":"review"}]}' \
+  | jq '{fact_id, lifecycle_state, ontology_review_ids}'
+# {"fact_id":4,"lifecycle_state":"candidate","ontology_review_ids":[7]}
+```
+
+One open proposal per `(scope, kind, term)`: a second capture of the same undeclared term reuses it, so a novel
+predicate costs a reviewer one decision, not one per fact. The queue is the same `/review` endpoint, filtered by kind:
+
+```bash
+curl -s -XPOST 127.0.0.1:7461/review -d '{"kind":"ontology_term"}' | jq '.candidates[] | {id, proposed_a, reason}'
+# {"id":7,"proposed_a":"requires","reason":"outside_declared_vocabulary"}
+
+# declare it…
+curl -s -XPOST 127.0.0.1:7461/review -d '{"id":7,"decision":"approve","decided_by":"me"}'
+# …or record it as a declared synonym of an existing term:
+curl -s -XPOST 127.0.0.1:7461/review -d '{"id":7,"decision":"approve","synonym_of":"uses","decided_by":"me"}'
+```
+
+`reject`/`dismiss` leave the vocabulary untouched (a decision about the proposal, not about the knowledge), and a
+`synonym_of` that names no declared term is a `400` naming the term — a synonym that points nowhere is not recorded.
+Nothing computes a synonym (D8): the only way a term enters the vocabulary is the seed or a reviewer's decision.

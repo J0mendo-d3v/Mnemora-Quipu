@@ -208,8 +208,8 @@ fn migration_003_upgrades_an_existing_002_database() {
     let store = Store::open(&path).expect("open upgrades the database");
     assert_eq!(
         store.schema_version().expect("schema version"),
-        18,
-        "003 plus the later additive 004-018 all apply to a 002 database"
+        21,
+        "003 plus the later additive 004-021 all apply to a 002 database"
     );
     let (migrations, scopes, nodes, facts, tables, occurrence_columns) = store
         .with_connection(|conn| {
@@ -235,7 +235,7 @@ fn migration_003_upgrades_an_existing_002_database() {
             Ok((migrations, scopes, nodes, facts, tables, occurrence_columns))
         })
         .expect("inspect upgraded schema");
-    assert_eq!(migrations, 18, "001 through 018 are each recorded once");
+    assert_eq!(migrations, 21, "001 through 021 are each recorded once");
     assert_eq!(scopes, 1, "pre-existing 002 scope survives the upgrade");
     assert_eq!(nodes, 1, "pre-existing node survives the upgrade");
     assert_eq!(facts, 1, "pre-existing fact survives the upgrade");

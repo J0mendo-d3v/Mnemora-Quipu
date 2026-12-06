@@ -283,8 +283,8 @@ fn migration_005_lands_on_top_of_004() {
     let (_dir, store) = open_store();
     assert_eq!(
         store.schema_version().expect("schema version"),
-        18,
-        "005 is applied (later additive migrations such as 006/007/008/009/010/011/012/013/014/015/016/017/018 also land on this open)"
+        21,
+        "005 is applied (later additive migrations such as 006/007/008/009/010/011/012/013/014/015/016/017/018/019/020/021 also land on this open)"
     );
 
     let (migrations, tables, mutation_indexes, stat_columns) = store
@@ -315,7 +315,7 @@ fn migration_005_lands_on_top_of_004() {
             Ok((migrations, tables, mutation_indexes, stat_columns))
         })
         .expect("inspect code-graph schema");
-    assert_eq!(migrations, 18, "001 through 018 are each recorded once");
+    assert_eq!(migrations, 21, "001 through 021 are each recorded once");
     assert_eq!(tables, 3, "migration 005 created mq_files, mq_code_symbols, mq_unresolved_refs");
     assert_eq!(mutation_indexes, 4, "migration 005 created its four lookup indexes");
     assert_eq!(
@@ -1370,8 +1370,8 @@ fn migration_018_records_the_extractor_identity_of_every_file() {
 
     assert_eq!(
         store.schema_version().expect("schema version"),
-        18,
-        "migration 018 is the latest applied version"
+        21,
+        "migration 019 is the latest applied version"
     );
     assert_eq!(
         stored_identity(&store, &acme(), "src/app.ts"),

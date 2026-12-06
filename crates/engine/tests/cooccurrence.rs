@@ -168,7 +168,7 @@ fn partners(
 #[test]
 fn migration_014_creates_the_cooccurrence_table() {
     let (_dir, store) = open_store();
-    assert_eq!(store.schema_version().expect("schema version"), 18);
+    assert_eq!(store.schema_version().expect("schema version"), 21);
     let columns: Vec<String> = store
         .with_connection(|conn| {
             let mut statement = conn.prepare("PRAGMA table_info(mq_entity_cooccurrence)")?;

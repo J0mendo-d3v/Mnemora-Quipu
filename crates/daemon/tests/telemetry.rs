@@ -191,7 +191,7 @@ fn status_keeps_its_frozen_shape_and_adds_telemetry() {
     assert_eq!(status["scope_origin"], json!("daemon_default"));
     assert_eq!(
         status["migrations_applied"],
-        json!(18),
+        json!(21),
         "the payload reports the schema it runs"
     );
     let jobs: BTreeSet<&str> = status["jobs"]

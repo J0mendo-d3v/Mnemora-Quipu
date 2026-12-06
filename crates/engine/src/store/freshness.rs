@@ -76,6 +76,10 @@ pub enum CandidateKind {
     FactRevalidation,
     /// A symbol/file was renamed and identity must be re-merged.
     RenameMerge,
+    /// A capture used a predicate or node type the declared vocabulary does not
+    /// hold (round v1.8.0, S6): the reviewer declares the term or records it as a
+    /// synonym. Never a rejection — the fact is already written.
+    OntologyTerm,
 }
 
 impl CandidateKind {
@@ -87,6 +91,7 @@ impl CandidateKind {
             CandidateKind::ObservedIn => "observed_in",
             CandidateKind::FactRevalidation => "fact_revalidation",
             CandidateKind::RenameMerge => "rename_merge",
+            CandidateKind::OntologyTerm => "ontology_term",
         }
     }
 }

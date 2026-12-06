@@ -506,6 +506,10 @@ pub struct CaptureResult {
     pub occurrence_count: i64,
     /// `mq_review_candidates.id` queued by a conflict, when any.
     pub review_candidate_id: Option<i64>,
+    /// `ontology_term` candidates this capture queued (round v1.8.0, S6): the
+    /// predicate or node types the declared vocabulary does not hold. Empty for
+    /// an in-vocabulary capture, which is what keeps every existing pin green.
+    pub ontology_candidate_ids: Vec<i64>,
 }
 
 /// Canonical node-name form: lowercased, trimmed, internal whitespace runs
@@ -796,6 +800,7 @@ pub fn capture_fact(
                     ConflictClass::Duplicate,
                     false,
                     None,
+                    Vec::new(),
                 )?);
             }
             return Err(KnowledgeError::OperationConflict {
@@ -855,12 +860,21 @@ pub fn capture_fact(
             params![target_id, fact_id],
         )?;
         bind_evidence(conn, scope, scope_row, fact_id, &fact.evidence, true)?;
+        let ontology_candidate_ids = check_vocabulary(
+            conn,
+            scope,
+            fact_id,
+            &predicate,
+            fact.subject_node_id,
+            object_node_id,
+        )?;
         return Ok(read_result(
             conn,
             fact_id,
             ConflictClass::Superseding,
             true,
             None,
+            ontology_candidate_ids,
         )?);
     }
 
@@ -876,6 +890,7 @@ pub fn capture_fact(
             ConflictClass::Duplicate,
             false,
             None,
+            Vec::new(),
         )?);
     }
 
@@ -892,6 +907,7 @@ pub fn capture_fact(
             ConflictClass::Supporting,
             false,
             None,
+            Vec::new(),
         )?);
     }
 
@@ -946,7 +962,23 @@ pub fn capture_fact(
         None => None,
     };
 
-    Ok(read_result(conn, fact_id, class, true, review_candidate_id)?)
+    let ontology_candidate_ids = check_vocabulary(
+        conn,
+        scope,
+        fact_id,
+        &predicate,
+        fact.subject_node_id,
+        object_node_id,
+    )?;
+
+    Ok(read_result(
+        conn,
+        fact_id,
+        class,
+        true,
+        review_candidate_id,
+        ontology_candidate_ids,
+    )?)
 }
 
 /// One stored claim of the same subject+predicate, as classification sees it.
@@ -1275,6 +1307,7 @@ fn read_result(
     class: ConflictClass,
     created: bool,
     review_candidate_id: Option<i64>,
+    ontology_candidate_ids: Vec<i64>,
 ) -> rusqlite::Result<CaptureResult> {
     conn.query_row(
         "SELECT lifecycle_state, derived_freshness, occurrence_count
@@ -1289,9 +1322,51 @@ fn read_result(
                 derived_freshness: row.get(1)?,
                 occurrence_count: row.get(2)?,
                 review_candidate_id,
+                ontology_candidate_ids,
             })
         },
     )
+}
+
+/// The capture-time vocabulary check (round v1.8.0, S6): the predicate and the
+/// node types this capture used are compared against the declared vocabulary, and
+/// every term it does not hold queues one `ontology_term` review candidate.
+///
+/// The fact is NEVER rejected for it — this runs after the fact row and its
+/// evidence exist, and a novel predicate is exactly the Complementary case
+/// (`lifecycle_state = candidate`). A kind the vocabulary declares nothing for is
+/// open (KAG §5.2's discovery mode, `crate::ontology` docs), so a brand-new store
+/// is not buried in proposals; and an in-vocabulary capture queues nothing at all,
+/// which is the promise that keeps every existing capture behavior identical.
+fn check_vocabulary(
+    conn: &Connection,
+    scope: &ScopeId,
+    fact_id: i64,
+    predicate: &str,
+    subject_node_id: i64,
+    object_node_id: Option<i64>,
+) -> Result<Vec<i64>, KnowledgeError> {
+    let subject_type: String = conn.query_row(
+        "SELECT node_type FROM mq_nodes WHERE id = ?1",
+        params![subject_node_id],
+        |row| row.get(0),
+    )?;
+    let object_type: Option<String> = match object_node_id {
+        Some(node_id) => Some(conn.query_row(
+            "SELECT node_type FROM mq_nodes WHERE id = ?1",
+            params![node_id],
+            |row| row.get(0),
+        )?),
+        None => None,
+    };
+    let mut node_types = vec![subject_type.as_str()];
+    if let Some(object_type) = &object_type {
+        node_types.push(object_type);
+    }
+    let outside = crate::ontology::outside_vocabulary(conn, predicate, &node_types)?;
+    Ok(crate::ontology::queue_outside_terms(
+        conn, scope, fact_id, &outside,
+    )?)
 }
 
 /// Ownership check (D5: scope is a partitioning key on every write path).

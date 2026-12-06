@@ -14,6 +14,15 @@
 //!    from the hashes the scan already computed — one hash pass per request,
 //!    inside a single `BEGIN IMMEDIATE` transaction (rename-tolerant symbols,
 //!    deferred refs, `files_persisted`/`files_skipped`).
+//!
+//! 3b. Resolution (round v1.8.0, T1 [S3,S4]): [`resolution::plan_resolution`]
+//!    decides, per ecosystem's declared rules, where every DUE ref points
+//!    (pending, stale resolver version, changed governing manifest, or a
+//!    destination that stopped being true); [`resolution::apply_resolution`]
+//!    writes those verdicts in one short transaction. Planning is read-only and
+//!    reads the manifests from disk, so no file I/O runs inside the write
+//!    transaction; a warm sync leaves every stored verdict alone. Resolution
+//!    writes code-ref state only — never a bridge edge (D24-H3).
 //! 4. Every manifest the registry parses is synced through
 //!    [`registry::sync_manifest`] — adoption history plus the in-transaction
 //!    `version_drift` propagation and the post-commit `evidence_fetch` enqueue.
@@ -37,8 +46,8 @@
 //!
 //! Every `/sync` answer carries `timings`, one wall-clock measurement per
 //! sequential phase (`scan_ms`, `parse_ms`, `persist_ms`, `drift_ms`,
-//! `manifests_ms`, `git_ms`, `engram_sweep_ms`, `engram_promote_ms`,
-//! `jobs_ms`) plus `total_ms`.
+//! `resolve_ms`, `manifests_ms`, `git_ms`, `engram_sweep_ms`,
+//! `engram_promote_ms`, `jobs_ms`) plus `total_ms`.
 //! `scan_ms` covers the plan (stored-row read + stat-gated scan), `parse_ms`
 //! the files this run actually parsed — a warm sync that skips every unchanged
 //! file reports `0`, which is what makes the saving visible — and `drift_ms`
@@ -239,6 +248,7 @@ struct PhaseTimings {
     parse: Duration,
     persist: Duration,
     drift: Duration,
+    resolve: Duration,
     manifests: Duration,
     git: Duration,
     engram_sweep: Duration,
@@ -259,6 +269,7 @@ impl PhaseTimings {
             "parse_ms": Self::millis(self.parse) as u64,
             "persist_ms": Self::millis(self.persist) as u64,
             "drift_ms": Self::millis(self.drift) as u64,
+            "resolve_ms": Self::millis(self.resolve) as u64,
             "manifests_ms": Self::millis(self.manifests) as u64,
             "git_ms": Self::millis(self.git) as u64,
             "engram_sweep_ms": Self::millis(self.engram_sweep) as u64,
@@ -347,6 +358,19 @@ pub fn run_sync(
     timings.persist = apply_started.elapsed().saturating_sub(applied.drift_time);
     let summary = applied.summary;
     let drift = applied.drift;
+
+    // 3b. Resolve: the refs this run made due, decided by the project's own
+    // rules. Planning reads the manifests (file I/O outside every transaction)
+    // and the apply writes the verdicts in one short transaction; a warm sync
+    // finds nothing due and resolves nothing.
+    let resolve_started = Instant::now();
+    let resolution_plan = state
+        .store
+        .read_codegraph(|conn| codegraph::resolution::plan_resolution(conn, scope, root, paths))?;
+    let resolution = state.store.write_codegraph(|tx| {
+        codegraph::resolution::apply_resolution(tx, scope, &resolution_plan)
+    })?;
+    timings.resolve = resolve_started.elapsed();
 
     // 4. Manifests: adoption history + version_drift + job enqueue (one tx each).
     let manifests_started = Instant::now();
@@ -594,6 +618,10 @@ pub fn run_sync(
         "sync.phase.persist.duration_ms",
         PhaseTimings::millis(timings.persist),
     );
+    state.record_metric(
+        "sync.phase.resolve.duration_ms",
+        PhaseTimings::millis(timings.resolve),
+    );
     state.record_metric("sync.phase.drift.duration_ms", PhaseTimings::millis(timings.drift));
     state.record_metric(
         "sync.phase.manifests.duration_ms",
@@ -632,6 +660,15 @@ pub fn run_sync(
         "files_skipped": summary.files_skipped,
         "symbols": summary.symbols,
         "unresolved": summary.unresolved,
+        "resolution": {
+            "attempted": resolution.attempted,
+            "unchanged": resolution.unchanged,
+            "resolved": resolution.resolved,
+            "external": resolution.external,
+            "ambiguous": resolution.ambiguous,
+            "failed": resolution.failed,
+            "candidates": resolution.candidates,
+        },
         "drift": {
             "current": drift.current,
             "changed": drift.changed,

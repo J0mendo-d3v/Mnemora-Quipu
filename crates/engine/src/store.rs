@@ -222,6 +222,7 @@ impl Store {
         // no startup lock needed (already WAL, so the journal switch is a no-op).
         if migrations::schema_version(&conn)? >= migrations::latest_version() {
             configure_dsn(&conn)?;
+            seed_ontology(&mut conn)?;
             restrict_db_permissions(db_path)?;
             return Ok(Store { conn: Mutex::new(conn) });
         }
@@ -239,6 +240,7 @@ impl Store {
         // Re-read under the lock: the contender may have migrated while we
         // waited; `run_pending` no-ops when everything is already applied.
         migrations::run_pending(&mut conn)?;
+        seed_ontology(&mut conn)?;
         restrict_db_permissions(db_path)?;
         Ok(Store { conn: Mutex::new(conn) })
     }
@@ -584,6 +586,23 @@ impl Store {
         Ok(value)
     }
 
+    /// Write channel for the declared ontology (migration 020): same
+    /// `BEGIN IMMEDIATE` / one-writer discipline as [`Store::write`], carrying the
+    /// ontology's typed domain error so a refused synonym (a target that is not a
+    /// declared term) survives the transaction boundary as itself instead of as a
+    /// SQLite failure.
+    pub fn write_ontology<T>(
+        &self,
+        f: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T, crate::ontology::OntologyError>,
+    ) -> Result<T, crate::ontology::OntologyError> {
+        let _access = AccessGuard::enter()?;
+        let mut conn = self.connection()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let value = f(&tx)?;
+        tx.commit()?;
+        Ok(value)
+    }
+
     /// Write channel for the code-graph indexer: same `BEGIN IMMEDIATE` /
     /// one-writer discipline as [`Store::write`], carrying the indexer's typed
     /// domain error ([`crate::codegraph::CodeGraphError`]) so a rejected sync
@@ -604,6 +623,21 @@ impl Store {
     fn connection(&self) -> Result<MutexGuard<'_, rusqlite::Connection>, StoreError> {
         self.conn.lock().map_err(|_| StoreError::Poisoned)
     }
+}
+
+/// Declare the vocabulary the graph already uses (round v1.8.0, T3 [S6]).
+///
+/// Runs at every open, after the migrations, in its own short transaction: the
+/// seed is idempotent (`ontology::seed_vocabulary` uses `INSERT OR IGNORE`), so an
+/// open that finds nothing new writes nothing. It lives here rather than inside
+/// migration 020 because a migration runs exactly once — a seed baked into the DDL
+/// would declare only the terms that existed at upgrade time and never the ones the
+/// graph has used since (see that migration's header).
+fn seed_ontology(conn: &mut rusqlite::Connection) -> Result<(), StoreError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    crate::ontology::seed_vocabulary(&tx)?;
+    tx.commit()?;
+    Ok(())
 }
 
 /// Set only the busy handler window: it must be in place before the first

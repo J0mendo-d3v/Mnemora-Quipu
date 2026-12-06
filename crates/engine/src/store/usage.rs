@@ -77,6 +77,10 @@ pub enum UsageKind {
     Indexes,
     /// `GET /ku/{fact_id}` — the Knowledge Unit reader (round v1.6.0).
     KnowledgeUnit,
+    /// `GET /source/{id}/facts` — the reverse index by source (round v1.8.0).
+    SourceFacts,
+    /// `GET /file/facts?path=` — the reverse index by path (round v1.8.0).
+    FileFacts,
 }
 
 impl UsageKind {
@@ -93,6 +97,8 @@ impl UsageKind {
             UsageKind::EntityPartners => "/entity",
             UsageKind::Indexes => "/indexes",
             UsageKind::KnowledgeUnit => "/ku",
+            UsageKind::SourceFacts => "/source",
+            UsageKind::FileFacts => "/file",
         }
     }
 
@@ -111,9 +117,11 @@ impl UsageKind {
             | UsageKind::Review
             | UsageKind::Status
             | UsageKind::Decisions => FROZEN_KINDS_TABLE,
-            UsageKind::EntityPartners | UsageKind::Indexes | UsageKind::KnowledgeUnit => {
-                FREE_KINDS_TABLE
-            }
+            UsageKind::EntityPartners
+            | UsageKind::Indexes
+            | UsageKind::KnowledgeUnit
+            | UsageKind::SourceFacts
+            | UsageKind::FileFacts => FREE_KINDS_TABLE,
         }
     }
 }

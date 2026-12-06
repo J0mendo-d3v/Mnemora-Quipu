@@ -21,10 +21,11 @@ use tempfile::{TempDir, tempdir};
 use engine::Store;
 use engine::store::indexes::{DeclaredIndex, index_registry};
 
-/// The five declared indexes of the shipped registry, in reader order.
-const SEEDED: [&str; 5] = [
+/// The six declared indexes of the shipped registry, in reader order.
+const SEEDED: [&str; 6] = [
     "bridge",
     "entity_cooccurrence",
+    "evidence_inverse",
     "object",
     "source_versions",
     "subject",
@@ -51,16 +52,17 @@ fn registry(store: &Store) -> Vec<DeclaredIndex> {
         .expect("read the index registry")
 }
 
-/// S2: migration 017 declares the five indexes the graph already holds — one row
-/// per index, each naming its key shape, the query it serves and its freshness
-/// contract — and the reader hands them back in name order.
+/// S2: migration 017 declares the indexes the graph already held and migration
+/// 021 adds the reverse one — one row per index, each naming its key shape, the
+/// query it serves and its freshness contract — and the reader hands them back
+/// in name order.
 #[test]
-fn migration_017_seeds_the_five_declared_indexes() {
+fn migration_017_seeds_the_declared_indexes_and_021_adds_the_reverse_one() {
     let (_dir, store) = open_store();
     assert_eq!(
         store.schema_version().expect("schema version"),
-        18,
-        "migration 017 (the registry) is applied and 018 is the latest"
+        21,
+        "migration 017 (the registry) is applied and 019 is the latest"
     );
 
     let declared = registry(&store);
@@ -193,7 +195,7 @@ fn the_reader_serves_whatever_the_registry_holds_in_name_order() {
         .expect("declare one more index");
 
     let declared = registry(&store);
-    assert_eq!(declared.len(), 6, "the registry is data: {declared:?}");
+    assert_eq!(declared.len(), 7, "the registry is data: {declared:?}");
     let names: Vec<&str> = declared.iter().map(|index| index.name.as_str()).collect();
     assert_eq!(
         names,
@@ -201,6 +203,7 @@ fn the_reader_serves_whatever_the_registry_holds_in_name_order() {
             "alias_lookup",
             "bridge",
             "entity_cooccurrence",
+            "evidence_inverse",
             "object",
             "source_versions",
             "subject"
@@ -221,7 +224,7 @@ fn the_reader_serves_whatever_the_registry_holds_in_name_order() {
         .expect("count the ranking rows");
     assert_eq!(ranking_rows, 0, "the schema forbids a ranking index");
 
-    // The stored columns are exactly the five the declaration names.
+    // The stored columns are exactly the ones the declaration names.
     let columns: Vec<String> = store
         .read(|conn| {
             let mut statement = conn.prepare("PRAGMA table_info(mq_indexes)")?;

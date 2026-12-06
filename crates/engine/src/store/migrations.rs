@@ -98,6 +98,21 @@ const MIGRATIONS: &[(i64, &str, &str)] = &[
         "018_extractor_identity",
         include_str!("migrations/018_extractor_identity.sql"),
     ),
+    (
+        19,
+        "019_reference_resolution",
+        include_str!("migrations/019_reference_resolution.sql"),
+    ),
+    (
+        20,
+        "020_ontology",
+        include_str!("migrations/020_ontology.sql"),
+    ),
+    (
+        21,
+        "021_reverse_index",
+        include_str!("migrations/021_reverse_index.sql"),
+    ),
 ];
 
 /// Highest migration version compiled into this binary.

@@ -8,6 +8,14 @@
 //! detection, and the `fileDrift` reconcile. Nothing here resolves an import
 //! or draws an edge — resolution is deferred (D13).
 //!
+//! Round v1.8.0 (task T1 [S3,S4,S7]) adds the resolution pass over the pending
+//! queue: [`resolution::plan_resolution`] decides, per ecosystem's own rules,
+//! whether a ref is resolved / external / ambiguous / failed, and
+//! [`resolution::apply_resolution`] writes that verdict — code-ref state only,
+//! never a bridge edge (D24-H3). See the module docs for the four states, the
+//! per-ecosystem providers, and the resolver identity that makes a rule change
+//! re-resolve without re-parsing.
+//!
 //! Task T6 (F3b/c) adds the remaining D14 language packs beside the anchor:
 //! [`langs`] holds the shared extraction state ([`Pack`], canonical body,
 //! comments/docstrings, qualified names) plus one extractor per pack — Rust,
@@ -84,6 +92,8 @@ use rusqlite::{Connection, OptionalExtension, params};
 use tree_sitter::{Node, Parser, Tree};
 
 mod langs;
+
+pub mod resolution;
 
 pub use crate::codegraph::langs::Lang;
 use crate::codegraph::langs::{ANONYMOUS, Pack, body_of, collect_comments, unquote};

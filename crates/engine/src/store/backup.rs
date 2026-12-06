@@ -52,11 +52,18 @@ use rusqlite::{OpenFlags, params};
 /// brain that cannot say which indexes it holds — `GET /indexes` would answer
 /// empty and `/summary` would report zero declarations the schema did seed.
 ///
+/// The declared ontology (migration 020) is listed too: its rows are the
+/// vocabulary a reviewer accepted, and a copy that lost them would restore a brain
+/// whose vocabulary is empty again — every capture would then be "outside" nothing
+/// and the reviewer's decisions would have to be re-made from memory. The 019 ref
+/// candidate list rides with `mq_unresolved_refs` (one verdict, one explaining
+/// list).
+///
 /// FTS shadow tables (`*_data`, `*_idx`, `*_docsize`, `*_config`) and
 /// `sqlite_sequence` are deliberately absent: SQLite owns and recreates them,
 /// and a copy that lost one is caught by the integrity check instead of a
 /// name-by-name comparison.
-pub const CANONICAL_TABLES: [&str; 32] = [
+pub const CANONICAL_TABLES: [&str; 34] = [
     "mq_schema_migrations",
     "mq_scopes",
     "mq_nodes",
@@ -73,6 +80,7 @@ pub const CANONICAL_TABLES: [&str; 32] = [
     "mq_files",
     "mq_code_symbols",
     "mq_unresolved_refs",
+    "mq_ref_candidates",
     "mq_libraries",
     "mq_library_adoptions",
     "mq_sync_jobs",
@@ -89,6 +97,7 @@ pub const CANONICAL_TABLES: [&str; 32] = [
     "mq_usage_free",
     "mq_incidents",
     "mq_indexes",
+    "mq_ontology_terms",
 ];
 
 #[derive(Debug, thiserror::Error)]
