@@ -9,19 +9,40 @@ mod common;
 use std::path::Path;
 use std::time::Duration;
 
-use common::{Daemon, MiniRepo, expect_ok, start_json_mock, urlencode};
+use common::{Daemon, MiniRepo, expect_ok, start_context7_mock, start_json_mock, urlencode};
 use engine::scope::ScopeId;
 use rusqlite::Connection;
 use serde_json::{Value, json};
 
-/// context7 docs wire shape (the request is served by a local mock only).
-const CONTEXT7_DOC_BODY: &str = r#"{"error_code":0,"error_message":null,"data":{
-  "id":"/left-pad","title":"left-pad","topic":"padding","version":"2.0.0",
-  "chunks":[
-    {"title":"Padding","code":"leftPad('x', 3)","code_language":"js",
-     "source_locator":"README.md","github_url":"https://github.com/left-pad/left-pad"},
-    {"code":"leftPad('y', 5)","code_language":"js"}
-  ]}}"#;
+/// context7 v2 docs wire shape (`GET /v2/context?type=json`, served by a local
+/// mock only; two ranked code snippets plus a verified version block so a
+/// successful fetch stores real content and a real served version).
+const CONTEXT7_DOC_BODY: &str = r#"{"libraryId":"/left-pad/left-pad",
+  "codeSnippets":[
+    {"codeTitle":"Padding","codeDescription":"leftPad('x', 3)","codeLanguage":"js",
+     "codeTokens":40,"codeId":"https://github.com/left-pad/left-pad",
+     "pageTitle":"left-pad","codeList":[{"language":"js","code":"leftPad('x', 3)"}],"rank":1},
+    {"codeTitle":"Usage","codeDescription":"leftPad('y', 5)","codeLanguage":"js",
+     "codeTokens":30,"codeId":"https://github.com/left-pad/left-pad",
+     "pageTitle":"left-pad","codeList":[{"language":"js","code":"leftPad('y', 5)"}],"rank":2}],
+  "infoSnippets":[],
+  "version":{"libraryId":"/left-pad/left-pad","requested":"2.0.0","served":"2.0.0",
+             "status":"verified"}}"#;
+
+/// context7 resolve (`/v1/search`) wire shape: one library whose id is in the
+/// documented `username/library` resource form the docs endpoint takes.
+const CONTEXT7_SEARCH_BODY: &str = r#"{"results":[
+  {"id":"/left-pad/left-pad","title":"left-pad","description":"Padding helper",
+   "trust_score":9,"code_snippets":12,"versions":["2.0.0","1.3.0"]}
+]}"#;
+
+/// Resolve results where the library the manifest names is NOT the first hit:
+/// provider order ranks the fork above the exact title, so a test can tell the
+/// deterministic exact-title rule apart from "take whatever came first".
+const CONTEXT7_SEARCH_FORK_FIRST: &str = r#"{"results":[
+  {"id":"/someone/left-pad-ng","title":"left-pad-ng","description":"A fork"},
+  {"id":"/left-pad/left-pad","title":"left-pad","description":"Padding helper"}
+]}"#;
 
 fn summary_totals(daemon: &Daemon) -> Value {
     expect_ok(daemon.get("/summary"))["totals"].clone()
@@ -413,10 +434,10 @@ fn jobs_run_executes_an_evidence_fetch_without_creating_facts() {
     let facts_before = summary_totals(&daemon)["facts_total"].clone();
     let sources_before = summary_totals(&daemon)["sources"].as_i64().expect("sources");
 
-    let mock_port = start_json_mock(200, CONTEXT7_DOC_BODY);
+    let mock = start_context7_mock(CONTEXT7_SEARCH_BODY, CONTEXT7_DOC_BODY);
     let run = expect_ok(daemon.post(
         "/jobs/run",
-        json!({"base_url": format!("http://127.0.0.1:{mock_port}"), "topic": "padding"}),
+        json!({"base_url": mock.base_url(), "topic": "padding"}),
     ));
     assert_eq!(run["executed"], 1, "{run}");
     assert_eq!(run["job"]["status"], "done", "{run}");
@@ -439,6 +460,181 @@ fn jobs_run_executes_an_evidence_fetch_without_creating_facts() {
     // The queue is empty: a second run executes nothing.
     let idle = expect_ok(daemon.post("/jobs/run", json!({})));
     assert_eq!(idle["executed"], 0, "{idle}");
+}
+
+/// Durable payload of one queued/finished job (`mq_sync_jobs.payload_json`).
+fn job_payload(daemon: &Daemon, job_id: i64) -> Value {
+    let raw: String = store(daemon)
+        .query_row(
+            "SELECT payload_json FROM mq_sync_jobs WHERE id = ?1",
+            [job_id],
+            |row| row.get(0),
+        )
+        .expect("read the stored job payload");
+    serde_json::from_str(&raw).expect("the stored job payload is JSON")
+}
+
+/// Sync + one manifest bump + sync: exactly one `evidence_fetch` job queued in
+/// the daemon's own scope, whose payload names the manifest library.
+fn sync_with_one_bump(daemon: &Daemon, repo: &MiniRepo) {
+    sync(daemon, &repo.root);
+    repo.bump_version("2.0.0");
+    let bumped = sync(daemon, &repo.root);
+    assert_eq!(bumped["jobs_enqueued"], 1, "version bump queues a fetch: {bumped}");
+}
+
+/// Defect pin (live `400 invalid_format`): the `evidence_fetch` job RESOLVES the
+/// manifest library name into a context7 library id and only then fetches the
+/// docs. The mock sees exactly one resolve call BEFORE the docs call, and the
+/// docs request is the resolved `username/library` resource — never the bare
+/// manifest name the live API rejects.
+#[test]
+fn jobs_run_resolves_the_library_id_before_fetching_the_docs() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let repo = MiniRepo::new(temp.path());
+    let daemon = Daemon::spawn(temp.path());
+    sync_with_one_bump(&daemon, &repo);
+
+    let mock = start_context7_mock(CONTEXT7_SEARCH_BODY, CONTEXT7_DOC_BODY);
+    let run = expect_ok(daemon.post(
+        "/jobs/run",
+        json!({"base_url": mock.base_url(), "topic": "padding"}),
+    ));
+    assert_eq!(run["job"]["status"], "done", "{run}");
+
+    // Call order: the resolve call goes first, the docs fetch second.
+    let urls = mock.urls();
+    assert_eq!(urls.len(), 2, "one resolve + one fetch, no extra call: {urls:?}");
+    assert!(
+        urls[0].starts_with("/v1/search?query=left-pad"),
+        "the resolve call goes FIRST and queries the manifest name: {urls:?}"
+    );
+    assert!(
+        urls[1].starts_with("/v2/context?query=padding")
+            && urls[1].contains("libraryId=%2Fleft-pad%2Fleft-pad")
+            && urls[1].contains("type=json"),
+        "the v2 fetch uses the resolved id, not the manifest name: {urls:?}"
+    );
+
+    // The resolved id is recorded twice: durably in the job payload and in the
+    // run's outcome, so a resolved-then-fetched job is distinguishable from the
+    // old one that failed on `invalid_format`.
+    let job_id = run["job"]["id"].as_i64().expect("job id");
+    let payload = job_payload(&daemon, job_id);
+    assert_eq!(payload["library"], "left-pad", "the manifest name is kept: {payload}");
+    assert_eq!(
+        payload["resolved_library_id"], "/left-pad/left-pad",
+        "the payload records the resolved id: {payload}"
+    );
+    assert_eq!(run["result"]["resolved_library_id"], "/left-pad/left-pad", "{run}");
+}
+
+/// Deterministic resolution rule: an EXACT title match wins over provider order.
+/// The fork is ranked first by the provider here, and the job still fetches the
+/// library the manifest actually names.
+#[test]
+fn an_exact_title_match_wins_over_the_first_resolve_result() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let repo = MiniRepo::new(temp.path());
+    let daemon = Daemon::spawn(temp.path());
+    sync_with_one_bump(&daemon, &repo);
+
+    let mock = start_context7_mock(CONTEXT7_SEARCH_FORK_FIRST, CONTEXT7_DOC_BODY);
+    let run = expect_ok(daemon.post(
+        "/jobs/run",
+        json!({"base_url": mock.base_url(), "topic": "padding"}),
+    ));
+    assert_eq!(run["job"]["status"], "done", "{run}");
+    assert_eq!(
+        run["result"]["resolved_library_id"], "/left-pad/left-pad",
+        "the exact title wins over the first (fork) hit: {run}"
+    );
+    let urls = mock.urls();
+    assert_eq!(urls.len(), 2, "{urls:?}");
+    assert!(
+        urls[1].contains("libraryId=%2Fleft-pad%2Fleft-pad"),
+        "the fetch never touches the fork: {urls:?}"
+    );
+    assert!(
+        !urls.iter().any(|url| url.contains("left-pad-ng")),
+        "provider order loses to the exact title: {urls:?}"
+    );
+}
+
+/// A resolve with no candidate fails the job LEGIBLY (the library named, what
+/// was tried named) and fetches nothing: no silent fallback to the raw manifest
+/// name, which is exactly the `400 invalid_format` the live API answered.
+#[test]
+fn an_empty_resolution_fails_the_job_legibly_and_fetches_nothing() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let repo = MiniRepo::new(temp.path());
+    let daemon = Daemon::spawn(temp.path());
+    sync_with_one_bump(&daemon, &repo);
+    let sources_before = summary_totals(&daemon)["sources"].as_i64().expect("sources");
+
+    let mock = start_context7_mock(r#"{"results":[]}"#, CONTEXT7_DOC_BODY);
+    let run = expect_ok(daemon.post(
+        "/jobs/run",
+        json!({"base_url": mock.base_url(), "topic": "padding"}),
+    ));
+    assert_eq!(run["job"]["status"], "failed", "the job fails, it never lies: {run}");
+    let error = run["error"].as_str().expect("a legible error string");
+    assert!(error.contains("left-pad"), "the error names the library: {error}");
+    assert!(
+        error.contains("resolve") && error.contains("0 result"),
+        "the error names what was tried: {error}"
+    );
+
+    // No docs call was made: the only request is the resolve query.
+    let urls = mock.urls();
+    assert_eq!(urls.len(), 1, "no fetch after an empty resolve: {urls:?}");
+    assert!(urls[0].starts_with("/v1/search?query=left-pad"), "{urls:?}");
+
+    assert_eq!(expect_ok(daemon.get("/status"))["jobs"]["failed"], 1);
+    assert_eq!(
+        summary_totals(&daemon)["sources"],
+        sources_before,
+        "a failed resolution stores no source row"
+    );
+    let job_id = run["job"]["id"].as_i64().expect("job id");
+    assert!(
+        job_payload(&daemon, job_id).get("resolved_library_id").is_none(),
+        "nothing resolved, so nothing is recorded as resolved"
+    );
+}
+
+/// The live `400 invalid_format` guard: a resolved id that is not the
+/// documented `username/library[/version]` resource must never reach the docs
+/// endpoint. The job fails legibly, naming the library, the offending id and the
+/// format the provider requires.
+#[test]
+fn an_id_without_the_library_resource_format_fails_legibly_before_fetching() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let repo = MiniRepo::new(temp.path());
+    let daemon = Daemon::spawn(temp.path());
+    sync_with_one_bump(&daemon, &repo);
+
+    let mock = start_context7_mock(
+        r#"{"results":[{"id":"left-pad","title":"left-pad"}]}"#,
+        CONTEXT7_DOC_BODY,
+    );
+    let run = expect_ok(daemon.post(
+        "/jobs/run",
+        json!({"base_url": mock.base_url(), "topic": "padding"}),
+    ));
+    assert_eq!(run["job"]["status"], "failed", "{run}");
+    let error = run["error"].as_str().expect("a legible error string");
+    assert!(error.contains("left-pad"), "the error names the library: {error}");
+    assert!(
+        error.contains("username/library"),
+        "the error names the format the provider requires: {error}"
+    );
+    assert_eq!(
+        mock.urls().len(),
+        1,
+        "an invalid id never reaches the docs endpoint: {:?}",
+        mock.urls()
+    );
 }
 
 /// (13) Stopping the daemon during a non-empty queue preserves the rows: a new

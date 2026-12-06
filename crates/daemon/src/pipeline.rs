@@ -90,15 +90,23 @@
 //! the two surfaces can never disagree. A repo without release notes leaves no
 //! status row at all and both surfaces report zeros.
 //!
-//! ## `/jobs/run` — `evidence_fetch` against context7
+//! ## `/jobs/run` — `evidence_fetch` against context7 (resolve, then fetch)
 //!
-//! Takes the oldest queued job, fetches the topic through the context7 public
-//! client (outside any transaction), then stores the classified source entry in
-//! `mq_sources` + `mq_source_versions` and closes the job. **No fact is
-//! created or mutated** (D24-H3: the reader feeds evidence, humans/agents
-//! capture knowledge). The honest v1 scope is the full-topic document record;
-//! per-chunk `mq_fact_evidence` binding for facts that already cite the library
-//! is the T11-suffix follow-up.
+//! Takes the oldest queued job, RESOLVES the manifest library name to a context7
+//! library id ([`resolve_library`]), fetches the docs for that id through
+//! the context7 public client (both calls outside any transaction), then stores
+//! the classified source entry in `mq_sources` + `mq_source_versions` and closes
+//! the job. **No fact is created or mutated** (D24-H3: the reader feeds
+//! evidence, humans/agents capture knowledge). The honest v1 scope is the
+//! full-topic document record; per-chunk `mq_fact_evidence` binding for facts
+//! that already cite the library is the T11-suffix follow-up.
+//!
+//! Resolving first is not optional: context7's docs endpoint takes a library
+//! RESOURCE (`username/library[/version]`), so the bare manifest name (`serde`,
+//! `left-pad`) is answered with `400 invalid_format` — the live defect this
+//! flow fixes. The id the job resolved to is written back into the job payload
+//! (`resolved_library_id`) and reported in the run's outcome, so a
+//! resolved-then-fetched job stays distinguishable from the old failed one.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -804,9 +812,18 @@ pub fn run_next_job(
         Some(base_url) => Context7Client::with_base_url(base_url),
         None => Context7Client::new(),
     };
-    // Network work happens here, outside every transaction (D27-PA3).
+    // Network work happens here, outside every transaction (D27-PA3): the
+    // resolve call, then the docs fetch for the id it returned.
     let call_started = Instant::now();
-    let fetched = client.get_library_docs(&library, &topic, requested_version.clone(), tokens);
+    let (resolved_id, rule) = match resolve_library(&client, &library) {
+        Resolution::Resolved { library_id, rule } => (library_id, rule),
+        Resolution::Unresolved(message) => {
+            // Measured like the fetch: a refused resolve still cost its latency.
+            state.record_metric("context7.call_ms", call_started.elapsed().as_millis() as f64);
+            return fail_job(state, &job, &payload, None, &message, started);
+        }
+    };
+    let fetched = client.get_library_docs(&resolved_id, &topic, requested_version.clone(), tokens);
     // Measured on both outcomes: a failed call still cost its latency.
     state.record_metric("context7.call_ms", call_started.elapsed().as_millis() as f64);
     match fetched {
@@ -881,6 +898,7 @@ pub fn run_next_job(
                             params![source_id, &content_hash, &served_version],
                         )?;
                     }
+                    record_resolved_library_id(tx, job.id, &payload, &resolved_id)?;
                     let completed =
                         registry::complete_job(tx, job.id, JobCompletion::Succeeded)?;
                     Ok((source_id, completed))
@@ -892,6 +910,7 @@ pub fn run_next_job(
                 "result": {
                     "source_id": source_id,
                     "library": library,
+                    "resolved_library_id": resolved_id,
                     "topic": topic,
                     "requested_version": requested_version,
                     "served_version": served_version,
@@ -901,19 +920,17 @@ pub fn run_next_job(
                 },
             }))
         }
-        Err(error) => {
-            let message = error.to_string();
-            let failed = state.store.write(|tx| {
-                registry::complete_job(tx, job.id, JobCompletion::Failed(&message))
-            })?;
-            state.record_metric("context7.error", 1.0);
-            record_job_metrics(state, started, true);
-            Ok(json!({
-                "executed": 1,
-                "job": job_json(&failed),
-                "error": message,
-            }))
-        }
+        Err(error) => fail_job(
+            state,
+            &job,
+            &payload,
+            Some(&resolved_id),
+            &format!(
+                "context7 docs fetch failed for `{library}` resolved to `{resolved_id}` \
+                 (via {rule}): {error}"
+            ),
+            started,
+        ),
     }
 }
 
@@ -922,5 +939,208 @@ fn record_job_metrics(state: &DaemonState, started: Instant, failed: bool) {
     state.record_metric("job.run_ms", started.elapsed().as_millis() as f64);
     if failed {
         state.record_metric("job.failed", 1.0);
+    }
+}
+
+/// Close a dequeued job as `failed` with one legible message, recording the
+/// resolved library id when the job got that far. The HTTP answer stays 200: a
+/// provider failure is the job's outcome, not a daemon error.
+fn fail_job(
+    state: &DaemonState,
+    job: &SyncJob,
+    payload: &Value,
+    resolved_library_id: Option<&str>,
+    message: &str,
+    started: Instant,
+) -> Result<Value, ApiError> {
+    let failed = state.store.write(|tx| {
+        if let Some(library_id) = resolved_library_id {
+            record_resolved_library_id(tx, job.id, payload, library_id)?;
+        }
+        registry::complete_job(tx, job.id, JobCompletion::Failed(message))
+    })?;
+    state.record_metric("context7.error", 1.0);
+    record_job_metrics(state, started, true);
+    Ok(json!({
+        "executed": 1,
+        "job": job_json(&failed),
+        "error": message,
+    }))
+}
+
+/// One job's library resolution: the context7 id to fetch (plus the rule that
+/// chose it), or the legible reason no fetch may happen.
+enum Resolution {
+    Resolved { library_id: String, rule: &'static str },
+    Unresolved(String),
+}
+
+/// Resolve the manifest library name through context7's search endpoint and
+/// apply [`pick_resolved_library`], then refuse any id the docs endpoint cannot
+/// take ([`is_documented_library_id`]). Every refusal names the library, what
+/// was tried and what the provider requires — a legible failure, never a silent
+/// fallback to the raw manifest name the live API rejects with
+/// `400 invalid_format`.
+fn resolve_library(client: &Context7Client, library: &str) -> Resolution {
+    let candidates = match client.resolve_library_id(library) {
+        Ok(candidates) => candidates,
+        Err(error) => {
+            return Resolution::Unresolved(format!(
+                "context7 could not resolve `{library}` to a library id: the search query \
+                 `{library}` failed ({error}), so nothing was fetched"
+            ));
+        }
+    };
+    let Some((picked, rule)) = pick_resolved_library(library, &candidates) else {
+        return Resolution::Unresolved(format!(
+            "context7 could not resolve `{library}` to a library id: the search query \
+             `{library}` returned 0 results, so nothing was fetched"
+        ));
+    };
+    let library_id = picked.library_id.trim().to_owned();
+    if !is_documented_library_id(&library_id) {
+        return Resolution::Unresolved(format!(
+            "context7 resolved `{library}` to `{library_id}` (via {rule}), which is not a \
+             usable library id: the docs endpoint requires `username/library[/version]`, \
+             so nothing was fetched"
+        ));
+    }
+    Resolution::Resolved { library_id, rule }
+}
+
+/// The deterministic resolution rule — the job has no human in the loop, so the
+/// choice is stated once, here:
+///
+/// 1. An EXACT title match wins: context7's display title is the library the
+///    manifest names (`left-pad`), compared case-insensitively with surrounding
+///    whitespace trimmed. The FIRST such result wins a tie.
+/// 2. Otherwise the FIRST result is taken: search ranks by the query's relevance
+///    (README lines 108-114), so the provider's order IS the deterministic
+///    answer to an inexact name.
+///
+/// Reason: the manifest names a PACKAGE, the provider lists REPOSITORIES; the
+/// title is the package-ish name a manifest can spell exactly, while provider
+/// order already carries the relevance ranking we would otherwise re-invent.
+fn pick_resolved_library<'a>(
+    library: &str,
+    candidates: &'a [context7::ResolvedLibrary],
+) -> Option<(&'a context7::ResolvedLibrary, &'static str)> {
+    let query = library.trim();
+    if let Some(exact) = candidates.iter().find(|candidate| {
+        candidate
+            .title
+            .as_deref()
+            .is_some_and(|title| title.trim().eq_ignore_ascii_case(query))
+    }) {
+        return Some((exact, "exact title match"));
+    }
+    candidates.first().map(|first| (first, "provider order"))
+}
+
+/// Is `library_id` the `username/library[/version]` resource context7's docs
+/// endpoint accepts? Any other form is answered with
+/// `400 {"error":"invalid_format","message":"Invalid library format.
+/// Expected: username/library[/version]"}` (live), which is the defect this
+/// flow exists to stop — so such an id is never requested.
+fn is_documented_library_id(library_id: &str) -> bool {
+    let trimmed = library_id.trim().trim_start_matches('/');
+    let parts: Vec<&str> = trimmed.split('/').collect();
+    matches!(parts.len(), 2 | 3) && parts.iter().all(|part| !part.is_empty())
+}
+
+/// Persist the resolved context7 id into the job payload — durable
+/// observability, so a job that resolved before fetching is distinguishable
+/// from the one that never got a library id (today's failure). One UPDATE inside
+/// the transaction that closes the job; every other payload key is preserved.
+fn record_resolved_library_id(
+    conn: &Connection,
+    job_id: i64,
+    payload: &Value,
+    library_id: &str,
+) -> rusqlite::Result<()> {
+    let mut merged = payload.clone();
+    if let Value::Object(fields) = &mut merged {
+        fields.insert("resolved_library_id".to_owned(), json!(library_id));
+    }
+    conn.execute(
+        "UPDATE mq_sync_jobs SET payload_json = ?2 WHERE id = ?1",
+        params![job_id, merged.to_string()],
+    )?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use context7::ResolvedLibrary;
+
+    /// One resolve candidate with just the identity + title the rule reads.
+    fn candidate(library_id: &str, title: Option<&str>) -> ResolvedLibrary {
+        ResolvedLibrary {
+            library_id: library_id.to_owned(),
+            title: title.map(str::to_owned),
+            description: None,
+            trust_score: None,
+            code_snippets: None,
+            versions: Vec::new(),
+        }
+    }
+
+    /// The documented rule, branch by branch: an exact title match beats
+    /// provider order (case-insensitively, whitespace trimmed, first one wins a
+    /// tie), and with no exact title the provider's first result is the answer.
+    #[test]
+    fn pick_resolved_library_applies_the_documented_rule() {
+        let fork_first = [
+            candidate("/someone/left-pad-ng", Some("left-pad-ng")),
+            candidate("/left-pad/left-pad", Some("left-pad")),
+        ];
+        let (picked, rule) = pick_resolved_library("left-pad", &fork_first).expect("a pick");
+        assert_eq!(picked.library_id, "/left-pad/left-pad");
+        assert_eq!(rule, "exact title match");
+
+        let padded = [
+            candidate("/a/x", Some("  LEFT-PAD ")),
+            candidate("/left-pad/left-pad", Some("left-pad")),
+        ];
+        let (picked, _) = pick_resolved_library(" left-pad ", &padded).expect("a pick");
+        assert_eq!(
+            picked.library_id, "/a/x",
+            "case-insensitive and trimmed; the first match wins the tie"
+        );
+
+        let inexact = [
+            candidate("/a/first", Some("something else")),
+            candidate("/b/second", Some("left-pad")),
+        ];
+        let (picked, rule) = pick_resolved_library("left-pad-for-js", &inexact).expect("a pick");
+        assert_eq!(picked.library_id, "/a/first", "no exact title → provider order");
+        assert_eq!(rule, "provider order");
+
+        assert!(
+            pick_resolved_library("left-pad", &[]).is_none(),
+            "no candidate is not a pick"
+        );
+        // A result without a title cannot be an exact title match.
+        let untitled = [candidate("/a/x", None), candidate("/b/y", None)];
+        let (picked, _) = pick_resolved_library("x", &untitled).expect("a pick");
+        assert_eq!(picked.library_id, "/a/x");
+    }
+
+    /// The live `400 invalid_format` guard: only `username/library[/version]`
+    /// passes (a leading `/` allowed, empty segments not).
+    #[test]
+    fn is_documented_library_id_accepts_only_the_resource_form() {
+        for accepted in [
+            "/left-pad/left-pad",
+            "left-pad/left-pad",
+            "/vercel/next.js/v15",
+            " /a/b ",
+        ] {
+            assert!(is_documented_library_id(accepted), "{accepted}");
+        }
+        for rejected in ["left-pad", "serde", "/left-pad", "", "/", "a//b", "/a/b/c/d"] {
+            assert!(!is_documented_library_id(rejected), "{rejected}");
+        }
     }
 }

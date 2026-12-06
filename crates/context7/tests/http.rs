@@ -7,6 +7,14 @@
 //! (`/mongodb/docs`, `/vercel/next.js` — README lines 104/112) and the
 //! documented bearer form (`Authorization: Bearer YOUR_API_KEY` — README
 //! line 59) are used verbatim in the served examples.
+//!
+//! TWO ENDPOINTS (live + OpenAPI, `src/model.rs` header): resolve is
+//! `GET /v1/search?query=` (unchanged), docs are
+//! `GET /v2/context?query=&libraryId=[&version][&type=json]`. The v1 docs
+//! endpoint answers `text/plain` now and is gone from the client, so every docs
+//! fixture below is the v2 snippet shape (derived from the live
+//! `/serde-rs/serde` response the parent captured on 2026-12-06: same keys,
+//! same ordering space, trimmed content).
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -22,19 +30,43 @@ const SEARCH_BODY: &str = r#"{"results":[
    "trust_score":9,"code_snippets":1000,"versions":["16","15"]}
 ]}"#;
 
-/// README-documented docs example: served version present (`version` field).
-const DOC_BODY: &str = r#"{"error_code":0,"error_message":null,"data":{
-  "id":"/mongodb/docs","title":"MongoDB Docs","topic":"connecting","version":"8.0",
-  "chunks":[
-    {"title":"Queries","code":"db.find({})","code_language":"mongosh",
-     "source_locator":"docs/queries.md","github_url":"https://github.com/mongodb/docs"},
-    {"code":"let uri = \"mongodb://localhost:27017\";","code_language":"rust"}
-  ]}}"#;
+/// v2 docs example: two ranked code snippets, one ranked prose snippet in the
+/// SAME rank space (ranks 1, 2, 3), the second code snippet carrying no
+/// `codeId` (locator-template path), and a VERIFIED version block whose served
+/// version equals the requested one.
+const DOC_BODY: &str = r#"{"libraryId":"/mongodb/docs",
+  "codeSnippets":[
+    {"codeTitle":"Queries","codeDescription":"Find documents with db.find({}).",
+     "codeLanguage":"mongosh","codeTokens":120,"codeId":"https://github.com/mongodb/docs",
+     "pageTitle":"Querying","codeList":[{"language":"mongosh","code":"db.find({})"}],
+     "generationDate":"2026-11-10T00:19:30.080Z","rank":1},
+    {"codeTitle":"Connection string","codeDescription":"Connect with the Rust driver.",
+     "codeLanguage":"rust","codeTokens":90,
+     "pageTitle":"Connecting","codeList":[{"language":"rust","code":"let uri = \"mongodb://localhost:27017\";"}],
+     "rank":2}],
+  "infoSnippets":[
+    {"pageId":"https://github.com/mongodb/docs","breadcrumb":"Connecting overview",
+     "content":"The driver opens one connection pool per client.","contentTokens":60,"rank":3}],
+  "version":{"libraryId":"/mongodb/docs","requested":"8.0","served":"8.0",
+             "status":"verified"}}"#;
 
-/// Same shape WITHOUT the documented `version` field → version-unknown path.
-const DOC_BODY_NO_VERSION: &str = r#"{"error_code":0,"error_message":null,"data":{
-  "id":"/mongodb/docs","title":"MongoDB Docs","topic":"connecting",
-  "chunks":[{"title":"Queries","code":"db.find({})"}]}}"#;
+/// The same v2 shape with NO `version` block → the version-unknown path.
+const DOC_BODY_NO_VERSION: &str = r#"{"libraryId":"/mongodb/docs",
+  "codeSnippets":[
+    {"codeTitle":"Queries","codeDescription":"Find documents with db.find({}).",
+     "codeLanguage":"mongosh","codeTokens":120,"codeId":"https://github.com/mongodb/docs",
+     "pageTitle":"Querying","codeList":[{"language":"mongosh","code":"db.find({})"}],"rank":1}],
+  "infoSnippets":[]}"#;
+
+/// A reported but UNVERIFIED version → the mismatch banner, never a pin.
+const DOC_BODY_UNVERIFIED: &str = r#"{"libraryId":"/mongodb/docs",
+  "codeSnippets":[
+    {"codeTitle":"Queries","codeDescription":"Find documents with db.find({}).",
+     "codeLanguage":"mongosh","codeTokens":120,"codeId":"https://github.com/mongodb/docs",
+     "codeList":[{"language":"mongosh","code":"db.find({})"}],"rank":1}],
+  "infoSnippets":[],
+  "version":{"libraryId":"/mongodb/docs","requested":"8.0.1","served":"8.0",
+             "status":"unverified"}}"#;
 
 /// Malformed body (3KiB of an HTML error page) for the SchemaMismatch case.
 fn malformed_body() -> String {
@@ -175,7 +207,10 @@ fn resolve_parses_documented_shape() {
     assert_eq!(captured[0].authorization, None, "no Authorization header by default");
 }
 
-/// 2. docs fetch → VersionedDoc fields complete; fetched_at is RFC3339.
+/// 2. v2 docs fetch → VersionedDoc fields complete: both snippet lists merged in
+///    provider rank order (`ordinal = rank - 1`), `codeList[0].code` as the
+///    code, `codeId`/`pageId` as the locator, `codeDescription` for a snippet
+///    with no code block, and the `version` block feeding the served pin.
 #[test]
 fn docs_fetch_maps_versioned_doc_fields() {
     let mock = start_mock(vec![(200, DOC_BODY.to_string())]);
@@ -188,47 +223,91 @@ fn docs_fetch_maps_versioned_doc_fields() {
     assert_eq!(doc.topic, "connecting");
     assert_eq!(doc.requested_version.as_deref(), Some("8.0"));
     assert_eq!(doc.served_version.as_deref(), Some("8.0"));
-    assert_eq!(doc.chunks.len(), 2);
+    assert_eq!(doc.served_version_status.as_deref(), Some("verified"));
+    assert_eq!(doc.chunks.len(), 3, "two code snippets + one prose snippet");
+
+    // Ranked code snippet: title, first code block, language, locator + URL.
     assert_eq!(doc.chunks[0].ordinal, 0);
     assert_eq!(doc.chunks[0].title.as_deref(), Some("Queries"));
     assert_eq!(doc.chunks[0].code.as_deref(), Some("db.find({})"));
     assert_eq!(doc.chunks[0].code_language.as_deref(), Some("mongosh"));
-    assert_eq!(doc.chunks[0].source_locator, "docs/queries.md");
-    assert_eq!(doc.chunks[0].github_url.as_deref(), Some("https://github.com/mongodb/docs"));
-    // Tolerant provider chunk: missing fields stay honest (None / template).
+    assert_eq!(doc.chunks[0].source_locator, "https://github.com/mongodb/docs");
+    assert_eq!(
+        doc.chunks[0].github_url.as_deref(),
+        Some("https://github.com/mongodb/docs")
+    );
+
+    // Second code snippet ships no `codeId` → documented locator-template
+    // fallback (a retrieval pointer, never invented content).
     assert_eq!(doc.chunks[1].ordinal, 1);
-    assert_eq!(doc.chunks[1].title, None);
+    assert_eq!(doc.chunks[1].title.as_deref(), Some("Connection string"));
+    assert_eq!(
+        doc.chunks[1].code.as_deref(),
+        Some("let uri = \"mongodb://localhost:27017\";")
+    );
+    assert_eq!(doc.chunks[1].code_language.as_deref(), Some("rust"));
     assert_eq!(
         doc.chunks[1].source_locator,
         "context7:///mongodb/docs/connecting#1",
         "locator template fallback (documented, never invented content)"
     );
+    assert_eq!(doc.chunks[1].github_url, None);
+
+    // Prose snippet: breadcrumb is the title, `content` the body, `pageId` the
+    // locator, no code language and no URL (it is not a code block).
+    assert_eq!(doc.chunks[2].ordinal, 2, "the prose snippet is rank 3");
+    assert_eq!(doc.chunks[2].title.as_deref(), Some("Connecting overview"));
+    assert_eq!(
+        doc.chunks[2].code.as_deref(),
+        Some("The driver opens one connection pool per client.")
+    );
+    assert_eq!(doc.chunks[2].code_language, None);
+    assert_eq!(doc.chunks[2].source_locator, "https://github.com/mongodb/docs");
+    assert_eq!(doc.chunks[2].github_url, None);
     assert_rfc3339(&doc.fetched_at);
 }
 
-/// 3. served_version present → accessor exposes it; None → the documented
-///    version-unknown banner.
+/// 3. The v2 `version` block decides the banner: a VERIFIED pin (served ==
+///    requested) reports the served version with no mismatch/unknown banner, an
+///    UNVERIFIED served version is disclosed as a mismatch, and an absent
+///    version block stays the documented version-unknown banner.
 #[test]
 fn served_version_banner_both_paths() {
     let mock = start_mock(vec![
         (200, DOC_BODY.to_string()),
+        (200, DOC_BODY_UNVERIFIED.to_string()),
         (200, DOC_BODY_NO_VERSION.to_string()),
     ]);
     let docs_client = client(mock.port);
 
     let doc = docs_client
         .get_library_docs("/mongodb/docs", "connecting", Some("8.0".to_string()), None)
-        .expect("served-version docs fetch");
+        .expect("verified docs fetch");
     assert_eq!(doc.served_version.as_deref(), Some("8.0"));
     assert_eq!(
         doc.served_version_banner(),
-        "context7 /mongodb/docs [connecting]: served version 8.0 (requested 8.0)"
+        "context7 /mongodb/docs [connecting]: served version 8.0 (requested 8.0)",
+        "a verified pin reports the served version, never a mismatch banner"
+    );
+    assert!(!doc.served_version_banner().contains("UNVERIFIED"));
+
+    let doc_unverified = docs_client
+        .get_library_docs("/mongodb/docs", "connecting", Some("8.0.1".to_string()), None)
+        .expect("unverified docs fetch");
+    assert_eq!(doc_unverified.served_version.as_deref(), Some("8.0"));
+    assert_eq!(doc_unverified.served_version_status.as_deref(), Some("unverified"));
+    assert_eq!(
+        doc_unverified.served_version_banner(),
+        "context7 /mongodb/docs [connecting]: served version 8.0 is UNVERIFIED (requested \
+         8.0.1); treat contents as latest-at-fetch, not pinned",
+        "an unverified served version is never presented as pinned"
     );
 
     let doc_unknown = docs_client
         .get_library_docs("/mongodb/docs", "connecting", Some("8.0.1".to_string()), None)
         .expect("version-less docs fetch");
     assert_eq!(doc_unknown.served_version, None);
+    assert_eq!(doc_unknown.served_version_status, None);
     assert_eq!(
         doc_unknown.served_version_banner(),
         "context7 /mongodb/docs [connecting]: VERSION UNKNOWN - provider did not report \
@@ -236,8 +315,10 @@ fn served_version_banner_both_paths() {
     );
 }
 
-/// 4. Payload discipline: docs requests carry ONLY the allowlisted params
-///    (topic, tokens, version-when-provided), in the documented shape.
+/// 4. Payload discipline: docs requests carry ONLY the v2 allowlist (`query`,
+///    `libraryId`, `type=json`, plus `version` when one is pinned), on the v2
+///    path. The token budget is a CLIENT-side cap now, so it never travels —
+///    and the library id goes in the `libraryId` parameter, not the path.
 #[test]
 fn docs_payload_carries_only_allowed_params() {
     let mock = start_mock(vec![
@@ -256,22 +337,24 @@ fn docs_payload_carries_only_allowed_params() {
     let captured = mock.captured.lock().expect("captured lock").clone();
     assert_eq!(captured.len(), 2);
     let (path, params) = split_captured_url(&captured[0].url);
-    assert_eq!(path, "/v1/mongodb/docs");
+    assert_eq!(path, "/v2/context");
     assert_eq!(
         params,
         vec![
-            ("topic".to_string(), "connecting".to_string()),
-            ("tokens".to_string(), "4096".to_string()),
+            ("query".to_string(), "connecting".to_string()),
+            ("libraryId".to_string(), "%2Fmongodb%2Fdocs".to_string()),
+            ("type".to_string(), "json".to_string()),
         ],
-        "no version requested → no version param"
+        "no version requested → no version param, and the token budget is not a wire parameter"
     );
     let (path, params) = split_captured_url(&captured[1].url);
-    assert_eq!(path, "/v1/mongodb/docs");
+    assert_eq!(path, "/v2/context");
     assert_eq!(
         params,
         vec![
-            ("topic".to_string(), "connecting".to_string()),
-            ("tokens".to_string(), "512".to_string()),
+            ("query".to_string(), "connecting".to_string()),
+            ("libraryId".to_string(), "%2Fmongodb%2Fdocs".to_string()),
+            ("type".to_string(), "json".to_string()),
             ("version".to_string(), "8.0".to_string()),
         ],
         "version requested → exact version param appended"
@@ -298,6 +381,10 @@ fn auth_header_absent_by_default_bearer_when_injected() {
 
     let captured = mock.captured.lock().expect("captured lock").clone();
     assert_eq!(captured.len(), 2);
+    for request in &captured {
+        let (path, _params) = split_captured_url(&request.url);
+        assert_eq!(path, "/v2/context", "both calls use the v2 docs endpoint");
+    }
     assert_eq!(
         captured[0].authorization, None,
         "no Authorization header unless an api_key was injected"

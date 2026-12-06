@@ -12,18 +12,30 @@ mod common;
 
 use std::path::Path;
 
-use common::{Daemon, MiniRepo, expect_ok, start_json_mock};
+use common::{Daemon, MiniRepo, expect_ok, start_context7_mock};
 use serde_json::{Value, json};
 
-/// context7 docs wire shape (served by a local mock only; two chunks so a
-/// successful fetch stores real content).
-const CONTEXT7_DOC_BODY: &str = r#"{"error_code":0,"error_message":null,"data":{
-  "id":"/left-pad","title":"left-pad","topic":"padding","version":"2.0.0",
-  "chunks":[
-    {"title":"Padding","code":"leftPad('x', 3)","code_language":"js",
-     "source_locator":"README.md","github_url":"https://github.com/left-pad/left-pad"},
-    {"code":"leftPad('y', 5)","code_language":"js"}
-  ]}}"#;
+/// context7 resolve (`/v1/search`) wire shape: the manifest library resolves to
+/// its documented `username/library` resource id, the only form the docs
+/// endpoint accepts.
+const CONTEXT7_SEARCH_BODY: &str = r#"{"results":[
+  {"id":"/left-pad/left-pad","title":"left-pad","description":"Padding helper"}
+]}"#;
+
+/// context7 v2 docs wire shape (`GET /v2/context?type=json`, served by a local
+/// mock only; two ranked code snippets plus a verified version block so a
+/// successful fetch stores real content and a real served version).
+const CONTEXT7_DOC_BODY: &str = r#"{"libraryId":"/left-pad/left-pad",
+  "codeSnippets":[
+    {"codeTitle":"Padding","codeDescription":"leftPad('x', 3)","codeLanguage":"js",
+     "codeTokens":40,"codeId":"https://github.com/left-pad/left-pad",
+     "pageTitle":"left-pad","codeList":[{"language":"js","code":"leftPad('x', 3)"}],"rank":1},
+    {"codeTitle":"Usage","codeDescription":"leftPad('y', 5)","codeLanguage":"js",
+     "codeTokens":30,"codeId":"https://github.com/left-pad/left-pad",
+     "pageTitle":"left-pad","codeList":[{"language":"js","code":"leftPad('y', 5)"}],"rank":2}],
+  "infoSnippets":[],
+  "version":{"libraryId":"/left-pad/left-pad","requested":"2.0.0","served":"2.0.0",
+             "status":"verified"}}"#;
 
 /// One `/sync` into the daemon's own canonical scope (the scope the startup
 /// drain serves), named explicitly so the root cannot resolve elsewhere.
@@ -108,8 +120,8 @@ fn a_queued_job_drains_once_on_daemon_startup() {
     stop(first);
 
     // Same data dir, same scope, context7 served by a local mock.
-    let mock_port = start_json_mock(200, CONTEXT7_DOC_BODY);
-    let second = Daemon::spawn_with_context7(temp.path(), &format!("http://127.0.0.1:{mock_port}"));
+    let mock = start_context7_mock(CONTEXT7_SEARCH_BODY, CONTEXT7_DOC_BODY);
+    let second = Daemon::spawn_with_context7(temp.path(), &mock.base_url());
 
     assert_eq!(
         job_counts(&second),
@@ -164,8 +176,8 @@ fn a_refused_fetch_stays_retryable_across_restarts() {
     stop(offline);
 
     // The next drain (a second start) executes it exactly once.
-    let mock_port = start_json_mock(200, CONTEXT7_DOC_BODY);
-    let online = Daemon::spawn_with_context7(temp.path(), &format!("http://127.0.0.1:{mock_port}"));
+    let mock = start_context7_mock(CONTEXT7_SEARCH_BODY, CONTEXT7_DOC_BODY);
+    let online = Daemon::spawn_with_context7(temp.path(), &mock.base_url());
     assert_eq!(job_counts(&online), (0, 0, 0), "the retry drained the queue");
     assert_eq!(sources(&online), sources_before + 1, "one source stored");
     assert_eq!(
@@ -197,8 +209,8 @@ fn the_startup_drain_and_a_manual_run_do_not_double_execute() {
     let sources_before = sources(&first);
     stop(first);
 
-    let mock_port = start_json_mock(200, CONTEXT7_DOC_BODY);
-    let base = format!("http://127.0.0.1:{mock_port}");
+    let mock = start_context7_mock(CONTEXT7_SEARCH_BODY, CONTEXT7_DOC_BODY);
+    let base = mock.base_url();
     let second = Daemon::spawn_with_context7(temp.path(), &base);
 
     // The same base the drain used, so a double execution would be a real
@@ -224,8 +236,8 @@ fn the_startup_drain_honours_its_cap() {
     assert_eq!(job_counts(&first), (9, 0, 0), "nine queued jobs");
     stop(first);
 
-    let mock_port = start_json_mock(200, CONTEXT7_DOC_BODY);
-    let base = format!("http://127.0.0.1:{mock_port}");
+    let mock = start_context7_mock(CONTEXT7_SEARCH_BODY, CONTEXT7_DOC_BODY);
+    let base = mock.base_url();
     let second = Daemon::spawn_with_context7(temp.path(), &base);
 
     assert_eq!(

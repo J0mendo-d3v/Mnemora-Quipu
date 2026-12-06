@@ -288,6 +288,60 @@ pub fn start_json_mock(status: u16, body: impl Into<String>) -> u16 {
     port
 }
 
+/// Local tiny_http mock standing in for context7's two REST endpoints: the
+/// resolve endpoint (`/v1/search`) answers `search`, every other path (the docs
+/// resource) answers `docs`. Every request URL is recorded in arrival order, so
+/// a test can assert the resolve-then-fetch call ORDER (zero network).
+pub struct Context7Mock {
+    pub port: u16,
+    urls: Arc<Mutex<Vec<String>>>,
+}
+
+impl Context7Mock {
+    /// `http://127.0.0.1:<port>` — the base a daemon is pointed at.
+    pub fn base_url(&self) -> String {
+        format!("http://127.0.0.1:{}", self.port)
+    }
+
+    /// Request URLs (path + query) the mock served, in arrival order.
+    pub fn urls(&self) -> Vec<String> {
+        self.urls
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+}
+
+/// Serve `search` for the resolve endpoint and `docs` for the docs resource.
+pub fn start_context7_mock(search: &str, docs: &str) -> Context7Mock {
+    let search = search.to_string();
+    let docs = docs.to_string();
+    let server = tiny_http::Server::http(("127.0.0.1", 0)).expect("bind the local context7 mock");
+    let port = server
+        .server_addr()
+        .to_ip()
+        .expect("mock listens on TCP")
+        .port();
+    let urls = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&urls);
+    thread::spawn(move || {
+        for request in server.incoming_requests() {
+            let url = request.url().to_string();
+            recorded
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(url.clone());
+            let body = if url.starts_with("/v1/search") {
+                search.clone()
+            } else {
+                docs.clone()
+            };
+            let _ = request.respond(tiny_http::Response::from_string(body));
+        }
+    });
+    Context7Mock { port, urls }
+}
+
 /// Minimal fixture repo: one manifest + two TS files with a cross-file import.
 pub struct MiniRepo {
     pub root: PathBuf,
