@@ -13,6 +13,19 @@ describes the stage (round `v1.3-dogfood`, S1).
 
 Nothing yet — the next release writes here.
 
+## [1.8.0] - 2026-12-06
+
+### Added
+
+ * Reference and module resolution (migration 019): pending code references resolve to resolved / external / ambiguous (candidates listed) / failed (reason recorded), with per-ecosystem providers for TypeScript (relative, tsconfig paths/baseUrl, package.json exports), Rust (workspace members, mod/use) and Go (go.mod); other languages report that no provider exists instead of guessing. Resolution has its own resolver identity: a resolver bump re-resolves without re-parsing. It never writes bridge edges (D24-H3).
+ * Reverse index (KAG piece 1, migration 021): `GET /source/<id>/facts` and `GET /file/facts` answer which facts cite a source or a file; declared as the sixth index with `ranking_never`.
+ * Declared ontology (KAG piece 2, migration 020): a vocabulary of predicates and node types; a capture outside it is still written and queues an `ontology_term` review — accept declares the term or records it as a synonym.
+
+### Notes
+
+ * Migrations 019 and 020 rebuild two existing tables; verified lossless on a copy of real data (row counts, ids and full rows identical).
+ * A backup taken before 1.8.0 is refused by `restore --verify-only` on a 1.8 binary (two new canonical tables); restore it with the 1.7.0 binary if ever needed.
+
 ## [1.7.0] - 2026-12-06
 
 ### Added
